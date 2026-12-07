@@ -16,8 +16,6 @@ from core.models import CHINA
 from workbench import tasks as T
 from workbench.review import drop_worktree, git, head_branch
 
-PROTECTED = {"public/main"}
-
 
 def repositories(project, tasks=None):
     """The project's own repository, or the repositories its task deliveries name."""
@@ -148,8 +146,6 @@ def plan(project):
                 reason = "主目录当前检出的分支"
             elif release and branch == release:
                 reason = "发布分支（审核设置「发布到」）"
-            elif branch in PROTECTED:
-                reason = "对外发布分支"
             elif branch.startswith("review/"):
                 reason = "组合审核临时分支"
             elif not branch.startswith("agent/"):

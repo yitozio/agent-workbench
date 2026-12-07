@@ -1,9 +1,12 @@
 """Read-only parsing of PROGRESS.md files written to the global agent rules."""
 
+import os
 import re
+import subprocess
 from pathlib import Path
 
 MAX_BYTES = 256 * 1024
+GIT_TIMEOUT = 10
 STATUSES = ("in-progress", "handed-off", "blocked", "done")
 
 
@@ -146,3 +149,35 @@ def headline(progress):
         return None
     open_tasks = [task for task in tasks if task.get("status", "").split()[0:1] != ["done"]]
     return (open_tasks or tasks)[0 if open_tasks else -1]
+
+
+def _git(root, *args):
+    """Run a read-only Git command in ``root``; None when Git is missing, times out or fails."""
+    try:
+        return subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(root), *args], capture_output=True, timeout=GIT_TIMEOUT,
+            encoding="utf-8", errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"})
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def progress_untracked(root):
+    """True when ``root`` is in a Git repository whose PROGRESS.md is kept out of Git.
+
+    That is: Git does not track PROGRESS.md and it either exists on disk or is ignored
+    (.gitignore / .git/info/exclude). Non-Git folders, tracked progress files and any Git
+    failure give False so prompt generation never breaks."""
+    root = Path(root)
+    if not root.is_dir():
+        return False
+    inside = _git(root, "rev-parse", "--is-inside-work-tree")
+    if inside is None or inside.returncode or inside.stdout.strip() != "true":
+        return False
+    tracked = _git(root, "ls-files", "--", "PROGRESS.md")
+    if tracked is None or tracked.returncode or tracked.stdout.strip():
+        return False
+    if (root / "PROGRESS.md").is_file():
+        return True
+    ignored = _git(root, "check-ignore", "-q", "--", "PROGRESS.md")
+    return ignored is not None and ignored.returncode == 0

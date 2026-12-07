@@ -47,8 +47,6 @@ def review_project(tmp_path):
 
 def test_checkout_merge_and_cleanup(review_project):
     project, git, card, tracked, tip, checkout, _ = review_project
-    with pytest.raises(ValueError, match="必须先开始审核"):
-        change_status(project, "T261205-03", "accept")
     tracked.write_text("local editing")
     with pytest.raises(ValueError, match="tracked.txt"):
         change_status(project, "T261205-03", "start_review")
@@ -72,6 +70,62 @@ def test_checkout_merge_and_cleanup(review_project):
     assert f"已删除分支 agent/T261205-03（原提交 {tip}，" in saved["sections"]["执行记录"]
     assert saved["review_message"].startswith("已合并到 main，提交 ")
     assert git("branch", "--list", "agent/T261205-03") == ""
+
+
+def test_accept_directly_without_review(review_project):
+    project, git, card, tracked, tip, checkout, _ = review_project
+    tracked.write_text("local editing")
+    with pytest.raises(ValueError, match="tracked.txt"):
+        change_status(project, "T261205-03", "accept")
+    git("restore", "tracked.txt")
+    saved = change_status(project, "T261205-03", "accept")
+    assert saved["status"] == "done" and saved["review_base"] == ""
+    assert saved["review_message"].startswith("已直接合并到 main，提交 ")
+    assert "工作台直接审核通过" in saved["sections"]["执行记录"]
+    assert git("branch", "--show-current") == "main"
+    assert tracked.read_text() == "task"
+    assert len(git("show", "-s", "--format=%P").split()) == 1
+    assert git("show", "-s", "--format=%s").endswith("T261205-03 Review")
+    assert git("branch", "--list", "agent/T261205-03") == "" and not checkout.exists()
+
+
+def test_accept_directly_rebases_and_returns_to_other_branch(review_project):
+    project, git, _, tracked, tip, _, _ = review_project
+    (tracked.parent / "other.txt").write_text("other")
+    git("add", "other.txt")
+    git("commit", "-m", "other")
+    git("switch", "-c", "side")
+    saved = change_status(project, "T261205-03", "accept")
+    assert saved["status"] == "done"
+    assert "已把 agent/T261205-03 rebase 到 main@" in saved["sections"]["执行记录"]
+    assert "主目录仍在 side" in saved["review_warning"]
+    assert git("branch", "--show-current") == "side"
+    assert git("show", "main:tracked.txt") == "task" and git("show", "main:other.txt") == "other"
+
+
+def test_accept_directly_conflict_and_guards(review_project):
+    project, git, card, tracked, tip, checkout, _ = review_project
+    tracked.write_text("conflict")
+    git("commit", "-am", "conflict")
+    head = git("rev-parse", "HEAD")
+    conflicted = change_status(project, "T261205-03", "accept")
+    assert conflicted["status"] == "review"
+    assert conflicted["review_conflict_files"] == ["tracked.txt"]
+    assert git("rev-parse", "HEAD") == head and git("branch", "--show-current") == "main"
+    assert git("rev-parse", "--short", "agent/T261205-03") == tip
+    (checkout / "more.txt").write_text("more")
+    git("-C", str(checkout), "add", "more.txt")
+    git("-C", str(checkout), "commit", "-m", "more")
+    with pytest.raises(ValueError, match="交付记录之后又有提交"):
+        change_status(project, "T261205-03", "accept")
+
+
+def test_accept_directly_refused_while_another_task_is_in_review(review_project):
+    project, git, card, *_ , delivery = review_project
+    card("T261205-04")
+    change_status(project, "T261205-04", "start_review")
+    with pytest.raises(ValueError, match="T261205-04 正在审核"):
+        change_status(project, "T261205-03", "accept")
 
 
 def test_stop_reject_and_conflict(review_project):

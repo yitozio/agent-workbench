@@ -12,7 +12,9 @@ from hashlib import sha256
 from pathlib import Path
 
 from core.models import CHINA
-from workbench.review import MergeConflict, after_review_switch, finish_review, review_repository, start_review
+from workbench.progress import progress_untracked
+from workbench.review import (MergeConflict, accept_directly, after_review_switch, finish_review, review_repository,
+                              start_review)
 
 TASK_DIR = Path(".workbench") / "tasks"
 TASK_ID = re.compile(r"^T\d{6}-\d{2,3}$")
@@ -427,8 +429,8 @@ def change_status(project, identifier, action, feedback="", *, schedule_review=N
     text = path.read_text(encoding="utf-8-sig")
     event, warning, message = None, "", ""
     started = {"conflict": None}
-    if action == "accept" and task["status"] == "review" and task["review_delivery"]:
-        raise ValueError("有交付记录的任务必须先开始审核")
+    if action == "accept" and task["status"] == "review" and not task["review_delivery"]             and delivery_lines(task["sections"]["执行记录"]):
+        raise ValueError("交付记录格式无效，无法直接审核通过，请先开始审核或修正交付记录")
     if action == "start_review" and not task["review_delivery"]:
         # Tasks without a delivery (older or non-code tasks) are reviewed in place:
         # no checkout, but the project's review settings still restart and open.
@@ -454,6 +456,27 @@ def change_status(project, identifier, action, feedback="", *, schedule_review=N
             conflict = started["conflict"]
             warning = f"{conflict}；先按原交付审核，审核通过前需要退回解决冲突"
         event = "start"
+    elif action == "accept" and task["status"] == "review" and task["review_delivery"]:
+        # 直接审核通过: merge without checking the delivery out first.
+        repo = review_repository(project, task["review_delivery"])
+        for other in list_tasks(project):
+            delivery = other["review_delivery"]
+            if (other["status"] == "reviewing" and delivery and other["review_base"]
+                    and Path(delivery["repository"]).resolve() == repo):
+                raise ValueError(f"{other['id']} 正在审核，主目录在它的审核提交上，先结束或完成它")
+        try:
+            records, warning, merged = accept_directly(project, repo, task, merge_target(project))
+        except MergeConflict as conflict:
+            text = set_field(text, "review_conflict", f"{conflict.branch}: " + ", ".join(conflict.files))
+            text = set_field(text, "updated", stamp())
+            write_atomic(path, text)
+            saved = read_task(path)
+            saved["review_warning"] = str(conflict)
+            return saved
+        for record in records:
+            text = append_section(text, "执行记录", "- " + record)
+        message = f"已直接合并到 {merged['branch']}，提交 {merged['commit']}"
+        event = action
     elif task["status"] == "reviewing" and not (task["review_delivery"] and task["review_base"]):
         event = "stop" if action == "stop_review" else action
     elif task["status"] == "reviewing":
@@ -720,6 +743,47 @@ def task_lines(tasks, *, show_dependencies=False):
     return "\n".join(blocks)
 
 
+def untracked_progress_projects(tasks, projects=()):
+    """(name, path) of listed projects whose PROGRESS.md lives only on the main folder's disk."""
+    seen, found = set(), []
+    pairs = [(task.get("project_name", ""), task.get("project_path", "")) for task in tasks]
+    pairs += [(project.get("name", ""), project.get("path", "")) for project in projects]
+    for name, path in pairs:
+        if not path or path in seen:
+            continue
+        seen.add(path)
+        if progress_untracked(path):
+            found.append((name, path))
+    return found
+
+
+def progress_paths(path):
+    root = Path(path)
+    return str(root / "PROGRESS.md"), str(root / "progress")
+
+
+def executor_progress_rules(tasks):
+    """Extra rule for projects whose progress files are not in Git; empty when there are none."""
+    found = untracked_progress_projects(tasks)
+    if not found:
+        return ""
+    lines = ["- 以下项目的进度文件不纳入 Git，只在项目主目录的磁盘上：在任务工作树里不要新建或提交 PROGRESS.md 和 progress/，"
+             "读写一律用主目录的绝对路径；只改自己任务的 progress/<任务编号>.md 和索引中自己的那一行。"]
+    for name, path in found:
+        index, folder = progress_paths(path)
+        lines.append(f"  - {name}：索引 {index}，任务进度 {folder}\\<任务编号>.md")
+    return "\n" + "\n".join(lines)
+
+
+def planner_progress_note(projects, tasks):
+    """Point planners at the main folder's progress files for projects that keep them out of Git."""
+    found = untracked_progress_projects(tasks, projects)
+    if not found:
+        return ""
+    return "\n" + "\n".join(f"   {name} 的 PROGRESS.md 不纳入 Git，读主目录的 {progress_paths(path)[0]}。"
+                            for name, path in found)
+
+
 def planner_prompt(projects, tasks):
     day = datetime.now(CHINA).strftime("%y%m%d")
     pending = [task for task in tasks if task["status"] in {"todo", "planning"}]
@@ -741,7 +805,7 @@ def planner_prompt(projects, tasks):
 {listed}
 {("其他可以新建任务的项目：" + chr(10) + extra + chr(10)) if extra else ""}
 {("对每个列出的任务：" if review else "对每个待规划任务：")}
-1. 阅读对应项目的代码、README 和 PROGRESS.md，理解现状。不清楚的地方先问我。
+1. 阅读对应项目的代码、README 和 PROGRESS.md，理解现状。不清楚的地方先问我。{planner_progress_note(projects, tasks)}
 2. 在同一个任务文件里补全「目标」「完成标准」「说明」，必要时改写 title、填写 depends（依赖的任务编号）。按无人值守执行来写，完成标准须能由执行者自行验证。需要用户事先决定的问题，在规划时问清楚。一件事太大时，可以拆成多个任务文件。
 3. 写完把 status 改为 draft（待确认），author 写你自己的名称（例如 Claude、Codex、ChatGPT），更新 updated。
 status 为 todo 或 planning 且「审核意见」里有我的退回意见的任务，是被退回重新规划的：先读执行记录和退回意见，按意见改写，写完同样改为 draft。
@@ -837,4 +901,4 @@ def executor_prompt(tasks):
 
 {RULES}
 - 任务文件中的 ![](assets/…) 图片位于同目录的 assets/ 下，需要时可打开查看；规划者也可用同样格式引用图片。
-{executor_worktree_rules(tasks)}"""
+{executor_worktree_rules(tasks)}{executor_progress_rules(tasks)}"""

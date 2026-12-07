@@ -1360,7 +1360,7 @@ def test_branch_cleanup_deletes_only_merged_branches(tmp_path):
     reasons = {item["branch"]: item["reason"] for item in entry["keep"]}
     assert reasons == {
         "agent/T261206-72": "未合并进 dev", "agent/T261206-73": "任务 T261206-73 状态为待审核",
-        "dev": "集成分支", "main": "不是 agent/* 任务分支，不自动清理", "public/main": "对外发布分支",
+        "dev": "集成分支", "main": "不是 agent/* 任务分支，不自动清理", "public/main": "不是 agent/* 任务分支，不自动清理",
         "review/261206-2200": "组合审核临时分支",
     }
     assert [Path(item["worktree"]).name for item in entry["detached"]] == ["T261206-75"]

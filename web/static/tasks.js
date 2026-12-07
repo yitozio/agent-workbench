@@ -132,17 +132,22 @@ function taskNextActions(task) {
     queued: ["repeat", "undispatch", "close"],
     "in-progress": ["redispatch", "halt", "close"],
     blocked: ["approve", "approveCopy", "plan", "edit", "reject", "close"],
-    review: task.review_delivery ? ["start_review", "reject"] : ["start_review", "accept", "reject"],
+    review: ["start_review", "accept", "reject"],
     reviewing: ["accept", "reject", "stop_review"],
     done: ["archive", "reopen"],
     closed: ["archive", "reopen"],
   }[task.status] || []);
   return names.filter(name => name !== "edit" || task.editable).map((name, index) => ({
     name, label: name === "toTodo" ? taskActionLabels.toTodo + "（1）" : name === "approve" && task.status === "blocked" ? "重新批准" :
-      task.review_group && groupActionLabels[name] || taskActionLabels[name],
+      directAccept(task, name) ? "直接审核通过" : task.review_group && groupActionLabels[name] || taskActionLabels[name],
     kind: name === "close" ? "danger" : index === 0 && task.status !== "in-progress" ? "primary" : "normal",
-    icon: taskActionIcons[name], title: task.status === "in-progress" ? "请先确认执行者已经停止" : null,
+    icon: taskActionIcons[name], title: task.status === "in-progress" ? "请先确认执行者已经停止" :
+      directAccept(task, name) ? "不切换主目录，直接把任务分支压缩成一个提交合并到集成分支" : null,
   }));
+}
+// 待审核 tasks with a delivery can skip 开始审核: the merge runs without checking the delivery out.
+function directAccept(task, name) {
+  return name === "accept" && task.status === "review" && Boolean(task.review_delivery);
 }
 // Tasks in one 组合审核 share a temporary branch, so their actions apply to the whole group.
 const groupActionLabels = {accept: "一起通过", stop_review: "一起结束", reject: "退回（整组结束）"};

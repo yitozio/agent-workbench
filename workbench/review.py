@@ -392,6 +392,50 @@ def finish_review(project, repo, task, action, configured=""):
     return records + removed, "；".join(warnings), {"branch": main, "commit": merged}
 
 
+def accept_directly(project, repo, task, configured=""):
+    """审核通过 without 开始审核: squash the delivery onto the integration branch from where
+    the main checkout stands. Returns (records, warning, merged) like finish_review.
+
+    The main checkout only moves for the commit itself: when it is on another branch it is
+    switched to the integration branch and back afterwards. A conflict raises MergeConflict
+    before anything in the main checkout changes.
+    """
+    delivery = task["review_delivery"]
+    require_clean(repo, "请先处理主目录中已跟踪文件的修改")
+    original = head_branch(repo)
+    original_commit = resolve_commit(repo, "HEAD")
+    main = integration_branch(repo, delivery, configured, original)
+    commit = verify_delivery(repo, delivery)
+    tip = resolve_commit(repo, "refs/heads/" + delivery["branch"])
+    if tip != commit:
+        raise ValueError("任务分支在交付记录之后又有提交，请先更新交付记录或开始审核")
+    if delivery["branch"] == main:
+        raise ValueError(f"交付分支就是集成分支 {main}，无法直接审核通过，请改交付为任务分支")
+    records = []
+    base = resolve_commit(repo, "refs/heads/" + main)
+    if not is_ancestor(repo, base, tip):
+        tip, resolved = rebase_task_branch(repo, delivery["branch"], main)
+        note = "，自动保留 " + "、".join(resolved) + " 两边的行" if resolved else ""
+        records += [f"已把 {delivery['branch']} rebase 到 {main}@{short(repo, base)}{note}",
+                    f"交付：仓库 {delivery['repository']}，分支 {delivery['branch']}，提交 {short(repo, tip)}，"
+                    f"基于 {main}@{short(repo, base)}"]
+    message = squash_message(repo, task, base, tip)
+    if original != main:
+        git(repo, "switch", "--", main, mutate=True)
+    try:
+        landed = squash_commit(repo, tip, message)
+    finally:
+        if original != main:
+            args = ("--detach", original_commit) if original == "detached" else ("--", original)
+            git(repo, "switch", *args, mutate=True, check=False)
+    merged = short(repo, landed)
+    records.append(f"合并：{main} {merged}（工作台直接审核通过，未切换审核；rebase 后压缩为 1 个提交）")
+    removed, warnings = remove_task_branch(repo, delivery["branch"], tip, landed)
+    if original != main:
+        warnings.append(f"主目录仍在 {original}，没有切到 {main}")
+    return records + removed, "；".join(warnings), {"branch": main, "commit": merged}
+
+
 def after_review_switch(project, task, event, schedule=None):
     """Schedule side effects after the HTTP response has been sent."""
     if schedule is not None:
