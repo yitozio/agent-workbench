@@ -1708,6 +1708,9 @@ function usable(node) {
 function saveTarget(origin) {
   const modal = document.querySelector("dialog[open]#item-dialog") || document.querySelector("dialog[open]#dialog");
   if (modal) return [...modal.querySelectorAll("[data-save]")].filter(usable).pop() || null;
+  const form = origin?.closest?.("form");
+  const formSave = form && [...form.querySelectorAll("[data-save]")].find(usable);
+  if (formSave) return formSave;
   // An inline editor on screen (a hidden page may still hold one in its markup).
   const editor = origin?.closest?.("[data-editor]") || [...document.querySelectorAll("[data-editor]")].find(usable);
   if (editor) return [...editor.querySelectorAll("[data-save]")].filter(usable).pop() || null;

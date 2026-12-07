@@ -822,7 +822,8 @@ function addTodoForm(project) {
   const text = input("text", wb.drafts.get(project.id) || "",
     {placeholder: "给这个项目加一条待办", "aria-label": "新增 " + project.name + " 的待办", "data-draft": project.id});
   text.addEventListener("input", () => text.value ? wb.drafts.set(project.id, text.value) : wb.drafts.delete(project.id));
-  const form = el("form", {class: "wb-add"}, text, el("button", {type: "submit", class: "outline"}, "添加"));
+  const add = el("button", {type: "submit", class: "outline", "data-save": "", title: saveHint("添加")}, "添加");
+  const form = el("form", {class: "wb-add"}, text, add);
   form.addEventListener("submit", event => {
     event.preventDefault();
     if (!text.value.trim()) return;

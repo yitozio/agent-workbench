@@ -662,10 +662,65 @@ async function checkNavOrder(browser, url, folder) {
   }
 }
 
+async function verifyBoardTodoSave(browser, url, screenshot) {
+  const page = await browser.newPage({baseURL: url, viewport: {width: 1360, height: 900}});
+  try {
+    const {projects} = await (await page.request.get("/api/projects")).json();
+    const project = projects.find(item => item.name === "smoke");
+    const activated = await page.request.post("/api/projects", {data: {ids: [project.id], status: "active"}});
+    assert.ok(activated.ok(), await activated.text());
+    await page.goto("/#board");
+    const draft = page.getByRole("textbox", {name: "新增 smoke 的待办", exact: true});
+    const title = page.locator("#board-view .inline-title-input");
+    const posts = [];
+    page.on("request", request => {
+      if (request.method() === "POST" && /\/api\/projects\/[^/]+\/todos$/.test(request.url())) {
+        posts.push(request.postDataJSON().title);
+      }
+    });
+
+    await draft.evaluate(input => {
+      window.addEventListener("keydown", event => {
+        if (event.key.toLowerCase() === "s") input.dataset.savePrevented = String(event.defaultPrevented);
+      });
+    });
+    await draft.press("Control+s");
+    assert.equal(await draft.getAttribute("data-save-prevented"), "true");
+    assert.deepEqual(posts, []);
+
+    await draft.fill("快捷键添加的待办");
+    await draft.dispatchEvent("keydown", {key: "s", ctrlKey: true, isComposing: true, bubbles: true});
+    await draft.press("Control+s");
+    await title.waitFor();
+    assert.equal(await title.inputValue(), "快捷键添加的待办");
+    assert.equal(await draft.inputValue(), "");
+    assert.deepEqual(posts, ["快捷键添加的待办"]);
+    if (screenshot) await page.screenshot({path: screenshot});
+
+    await title.fill("快捷键保存的待办");
+    await page.getByRole("navigation").getByRole("button", {name: "项目看板", exact: true}).focus();
+    const saved = page.waitForResponse(response => response.request().method() === "PATCH" &&
+      response.url().includes("/api/project-todos/"));
+    await page.keyboard.press("Control+s");
+    assert.ok((await saved).ok());
+    await page.getByText("快捷键保存的待办", {exact: true}).waitFor();
+
+    await draft.fill("回车添加的待办");
+    await draft.press("Enter");
+    await title.waitFor();
+    assert.equal(await title.inputValue(), "回车添加的待办");
+    assert.deepEqual(posts, ["快捷键添加的待办", "回车添加的待办"]);
+    console.log("Board todo save shortcuts OK");
+  } finally {
+    await page.close();
+  }
+}
+
 async function smoke(url) {
   const browser=await chromium.launch({channel:process.env.WORKBENCH_BROWSER || "msedge"});
   try {
     if (!process.env.WORKBENCH_SMOKE_READONLY) {
+      await verifyBoardTodoSave(browser, url, process.env.WORKBENCH_BOARD_TODO_SCREENSHOT);
       await verifyCalendarRecords(browser, url, process.env.WORKBENCH_RECORD_SCREENSHOTS);
       if (process.env.WORKBENCH_RECORD_SMOKE_ONLY) return;
       await verifyCalendarSuggestions(browser, url, process.env.WORKBENCH_SUGGEST_SCREENSHOTS);
