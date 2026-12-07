@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<job id="AgentWorkbench">
+  <script language="JScript"><![CDATA[
+    var shell = WScript.CreateObject("WScript.Shell");
+    var files = WScript.CreateObject("Scripting.FileSystemObject");
+    var project = files.GetParentFolderName(WScript.ScriptFullName);
+    shell.CurrentDirectory = project;
+    // Data and settings live in the data home, as in workbench/home.py:
+    // %AGENT_WORKBENCH_HOME%, else %USERPROFILE%\AgentWorkbench. start-workbench.ps1 passes it as
+    // the first argument because processes it creates through WMI do not inherit its environment.
+    var env = shell.Environment("PROCESS");
+    var home = WScript.Arguments.length ? WScript.Arguments(0) : env("AGENT_WORKBENCH_HOME");
+    home = home.replace(/^\s+|\s+$/g, "");
+    if (!home) home = files.BuildPath(env("USERPROFILE"), "AgentWorkbench");
+    // The Python launcher reads the same variable, so both always agree on the folder.
+    env("AGENT_WORKBENCH_HOME") = home;
+    function ensureFolder(path) {
+        if (files.FolderExists(path)) return;
+        var parent = files.GetParentFolderName(path);
+        if (parent && !files.FolderExists(parent)) ensureFolder(parent);
+        try {
+            files.CreateFolder(path);
+        } catch (error) {
+            if (!files.FolderExists(path)) throw error;
+        }
+    }
+    var data = files.BuildPath(home, "data");
+    ensureFolder(data);
+    var log = files.BuildPath(data, "launcher.log");
+    // Same port as web/launcher.py: 28766 unless config.json sets "port". Before the first
+    // migration the data home has no config.json yet, so the older one is used: the previous
+    // default data home (%LOCALAPPDATA%\AgentWorkbench), else this folder.
+    var port = 28766;
+    var config = files.BuildPath(home, "config.json");
+    if (!files.FileExists(config)) config = files.BuildPath(env("LOCALAPPDATA"), "AgentWorkbench\\config.json");
+    if (!files.FileExists(config)) config = files.BuildPath(project, "config.json");
+    if (files.FileExists(config)) {
+        try {
+            var text = files.OpenTextFile(config, 1).ReadAll();
+            var match = /"port"\s*:\s*(\d+)/.exec(text);
+            if (match) port = parseInt(match[1], 10);
+        } catch (error) {}
+    }
+    var page = "http://127.0.0.1:" + port + "/";
+    // A second launch cannot append to the log the running service holds open,
+    // so reuse a service that is already answering (or about to) instead.
+    function running() {
+        try {
+            var request = WScript.CreateObject("MSXML2.ServerXMLHTTP.6.0");
+            request.setTimeouts(1000, 1000, 1000, 1000);
+            request.open("GET", page + "api/runtime", false);
+            request.send();
+            return request.status === 200 && request.responseText.indexOf("launcher_id") >= 0;
+        } catch (error) {
+            return false;
+        }
+    }
+    function openRunning(waitMs) {
+        for (var waited = 0; ; waited += 500) {
+            if (running()) {
+                shell.Run(page);
+                return true;
+            }
+            if (waited >= waitMs) return false;
+            WScript.Sleep(500);
+        }
+    }
+    if (openRunning(0)) WScript.Quit(0);
+    var command = '"' + shell.ExpandEnvironmentStrings("%ComSpec%") +
+        '" /d /c "set PYTHONIOENCODING=utf-8&&uv run --locked --default-index https://pypi.org/simple python -m web.launcher >>"' + log + '" 2>&1"';
+    var result = shell.Run(command, 0, true);
+    if (result !== 0 && openRunning(15000)) result = 0;
+    if (result !== 0) {
+        shell.Popup("启动失败。请查看 " + log + "。", 0, "AI Agent 工作台", 16);
+    }
+    WScript.Quit(result);
+  ]]></script>
+</job>

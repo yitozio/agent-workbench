@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <link rel="icon" href="data:,">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>AI Agent 工作台</title>
+  <link rel="stylesheet" href="/static/vendor/tabulator.min.css">
+  <link rel="stylesheet" href="/static/styles.css">
+  <link rel="stylesheet" href="/static/apple.css">
+  <script defer src="/static/vendor/tabulator.min.js"></script>
+  <script defer src="/static/lunar.js"></script>
+  <script defer src="/static/calendar-selection.js"></script>
+  <script defer src="/static/views.js"></script>
+  <script defer src="/static/contacts.js"></script>
+  <script defer src="/static/categories.js"></script>
+  <script defer src="/static/drag-scroll.js"></script>
+  <script defer src="/static/workbench.js"></script>
+  <script defer src="/static/multi-filter.js"></script>
+  <script defer src="/static/todo-filters.js"></script>
+  <script defer src="/static/projects.js"></script>
+  <script defer src="/static/markdown.js"></script>
+  <script defer src="/static/tasks.js"></script>
+  <script defer src="/static/quick.js"></script>
+  <link rel="stylesheet" href="/static/workload.css">
+  <script defer src="/static/workload.js"></script>
+  <link rel="stylesheet" href="/static/calendar-records.css">
+  <script defer src="/static/calendar-records.js"></script>
+  <script defer src="/static/calendar-suggest.js"></script>
+  <script defer src="/static/app.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="topbar">
+      <a class="brand" href="/" aria-label="AI Agent 工作台">
+        <span class="brand-icon" aria-hidden="true"><i></i><i></i><i></i><i></i></span> Agent 工作台
+      </a>
+      <nav aria-label="主导航">
+        <button class="nav active" data-view="home" aria-current="page">今天</button>
+        <button class="nav" data-view="board">项目看板</button>
+        <button class="nav" data-view="projects">项目管理</button>
+        <button class="nav" data-view="calendar">日历</button>
+        <button class="nav" data-view="todo">待办</button>
+        <button class="nav" data-view="contacts">联系人</button>
+        <button class="nav" data-view="workload">工作量</button>
+      </nav>
+      <div class="top-actions">
+        <button class="outline" data-outlook-action="pull">拉取</button>
+        <button class="outline" data-outlook-action="push">推送</button>
+        <button class="outline" data-outlook-action="sync">同步</button>
+        <span id="outlook-job-status" role="status"></span>
+        <button id="open-sync" class="outline"><span class="sync-mark" aria-hidden="true">↻</span> Outlook <span id="pending-dot" hidden></span></button>
+        <button id="new-item" class="primary"><span aria-hidden="true">＋</span> 新建</button>
+        <button id="exit-app" class="outline" disabled>退出</button>
+      </div>
+    </div>
+  </header>
+  <p id="service-reconnect" role="status" hidden>本机服务已停止，正在等待恢复…（双击 agent-workbench.bat 重新启动）</p>
+
+  <main>
+    <section class="page-heading">
+      <div>
+        <h1 id="view-title">日历</h1>
+        <p id="view-summary"></p>
+      </div>
+      <div id="calendar-controls" class="view-controls">
+        <div class="segmented calendar-modes" role="group" aria-label="日历视图">
+          <button data-mode="day" aria-pressed="false">日</button>
+          <button data-mode="week" aria-pressed="true">周</button>
+          <button data-mode="month" aria-pressed="false">月</button>
+        </div>
+        <button class="outline" id="calendar-today">今天</button>
+        <div class="segmented">
+          <button id="calendar-prev" title="上一周" aria-label="上一周">‹</button>
+          <button id="calendar-next" title="下一周" aria-label="下一周">›</button>
+        </div>
+      </div>
+      <div id="table-controls" class="view-controls" hidden>
+        <button id="open-trash" class="outline">回收站</button>
+        <button id="open-import" class="outline">批量导入</button>
+      </div>
+      <div id="board-controls" class="view-controls" hidden>
+        <div id="board-filters" class="board-filters" role="group" aria-label="看板筛选"></div>
+        <button id="board-refresh" class="outline">刷新进度</button>
+        <button id="board-plan" class="outline">复制规划提示词</button>
+        <button id="board-execute" class="outline">复制执行提示词</button>
+        <button id="tasks-new" class="primary">新建任务</button>
+      </div>
+      <div id="projects-controls" class="view-controls" hidden>
+        <button id="projects-states" class="outline" aria-expanded="false">状态</button>
+        <button id="projects-sources" class="outline" aria-expanded="false">来源目录</button>
+        <button id="projects-rescan" class="outline">重新扫描目录</button>
+        <button id="projects-review-flow" class="outline">审核流程总览</button>
+      </div>
+      <div id="contact-controls" class="view-controls" hidden>
+        <button id="connect-contacts" class="outline">授权 Outlook 联系人</button>
+        <button id="contact-trash" class="outline">回收站</button>
+      </div>
+    </section>
+
+    <section class="workspace">
+      <div id="filters" class="filters">
+        <div id="table-kind-controls" class="segmented table-kinds" role="group" aria-label="表格类型" hidden>
+          <button data-table-kind="event" aria-pressed="true">日历事件</button>
+          <button data-table-kind="todo" aria-pressed="false">待办事项</button>
+        </div>
+        <button id="calendar-picker-toggle" class="outline" aria-controls="calendar-picker" aria-expanded="false">日历 · 全部</button>
+        <label id="calendar-filter" hidden>日历 <select id="filter-calendar"></select></label>
+        <label id="event-filter" hidden>发生状态
+          <select id="filter-event">
+            <option value="all">全部</option>
+            <option value="upcoming">未发生</option>
+            <option value="ongoing">进行中</option>
+            <option value="past">已发生</option>
+          </select>
+        </label>
+        <div id="todo-filters" hidden></div>
+        <button id="todo-calendar-suggest" class="outline calendar-suggest-entry" hidden>整理到日历</button>
+        <label id="list-filter" hidden>待办列表 <select id="filter-list"></select></label>
+        <label id="contact-folder-filter" hidden>文件夹 <select id="filter-contact-folder"></select></label>
+        <label id="category-filter">分类 <select id="filter-category"></select></label>
+        <button id="open-categories" class="outline">分类管理</button>
+        <span id="quick-buttons" class="quick-buttons" hidden></span>
+        <label id="status-filter" hidden>待办状态
+          <select id="filter-status">
+            <option value="all">全部状态</option>
+            <option value="pending">未完成</option>
+            <option value="completed">已完成</option>
+            <option value="overdue">已过期</option>
+            <option value="today">今天到期</option>
+            <option value="undated">无截止日期</option>
+          </select>
+        </label>
+        <label id="item-search" class="search"><span class="sr-only">搜索标题</span><span class="todo-search-icon" aria-hidden="true">⌕</span><input id="filter-text" type="search" placeholder="搜索标题"></label>
+        <label id="contact-search" class="search" hidden><span class="sr-only">搜索联系人</span><input id="filter-contact-query" type="search" placeholder="搜索姓名、邮箱或电话"></label>
+      </div>
+
+      <section id="quick-capture" class="quick-capture" aria-label="快速录入" hidden></section>
+      <section id="calendar-picker" class="calendar-picker" aria-label="选择显示的日历" hidden>
+        <div class="calendar-picker-actions">
+          <button id="calendar-select-all" class="outline">全选</button>
+          <button id="calendar-clear-selection" class="outline">清空</button>
+        </div>
+        <ul id="calendar-choices" class="calendar-choices"></ul>
+      </section>
+      <section id="home-view" class="home-view" aria-label="今天" hidden></section>
+      <section id="board-view" class="board-view" aria-label="项目看板" hidden></section>
+      <section id="workload-view" aria-label="工作量" hidden></section>
+      <section id="projects-view" class="projects-view" aria-label="项目管理" hidden></section>
+      <section id="calendar-view" aria-label="日历" hidden>
+        <p class="outlook-missing" hidden>未配置 Outlook，见 README『连接 Outlook』。本地日程和待办照常可用。</p>
+        <div id="calendar-selection" class="calendar-selection" hidden></div>
+        <div class="calendar-scroll"><div id="calendar-grid" class="calendar-grid"></div></div>
+      </section>
+
+      <section id="todo-view" aria-label="待办清单" hidden>
+        <p class="outlook-missing" hidden>未配置 Outlook，见 README『连接 Outlook』。本地日程和待办照常可用。</p>
+        <p class="todo-selection-hint">单击查看，Ctrl/⌘ 点选、Shift 连选，拖动可框选，Alt 拖动选择文字。</p>
+        <div id="todo-selection" class="board-selection" hidden></div>
+        <ul id="todo-items" class="todo-items"></ul>
+        <div id="todo-pager" class="todo-pager" hidden></div>
+      </section>
+
+      <section id="contacts-view" aria-label="联系人清单" hidden></section>
+
+      <section id="table-view" hidden aria-label="编辑表格">
+        <div class="table-toolbar">
+          <button id="add-table-row" class="outline">新增行</button>
+          <button id="add-table-batch" class="outline" disabled>批量新增</button>
+          <button id="edit-table-cell" class="outline" disabled>编辑单元格</button>
+          <span id="selection">已选 0 条</span>
+          <button id="copy-table-rows" class="outline" disabled>复制所选</button>
+          <button id="delete-table-rows" class="outline" disabled>删除所选</button>
+          <button id="open-bulk" class="outline" disabled>批量操作</button>
+          <button id="undo" class="outline" disabled>撤销</button>
+          <button id="discard-table" class="outline" hidden>放弃改动</button>
+          <button id="save-table" class="primary" disabled>保存改动</button>
+          <span class="table-hint">双击标题打开详情，双击其他可编辑单元格直接修改。按住 Shift 双击可直接改标题。</span>
+        </div>
+        <p id="table-pending-hint" class="table-pending-hint" hidden>待同步新增会一并显示，不受筛选条件限制。</p>
+        <div id="item-table" tabindex="0"></div>
+      </section>
+    </section>
+
+    <footer class="app-footer">
+      <span><span class="local-dot"></span> 本机 SQLite · 东八区</span>
+      <button id="footer-sync" class="link"></button>
+    </footer>
+  </main>
+  <div id="board-selection" class="board-selection" role="toolbar" aria-label="所选事项的批量操作" hidden></div>
+
+  <dialog id="dialog" aria-labelledby="dialog-title">
+    <div class="dialog-head"><h2 id="dialog-title"></h2><button id="close-dialog" aria-label="关闭" class="icon-btn">×</button></div>
+    <div id="dialog-content"></div>
+  </dialog>
+  <dialog id="confirm-dialog" aria-labelledby="confirm-title">
+    <form>
+      <h2 id="confirm-title"></h2>
+      <p id="confirm-message"></p>
+      <label id="confirm-field" hidden><span id="confirm-label"></span><input id="confirm-input" type="text"></label>
+      <div class="confirm-actions">
+        <button id="confirm-accept" type="submit" class="primary">确定</button>
+        <button id="confirm-cancel" type="button" class="outline">取消</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="item-dialog" aria-labelledby="item-dialog-title">
+    <div class="dialog-head"><h2 id="item-dialog-title"></h2><button id="close-item-dialog" aria-label="关闭" class="icon-btn">×</button></div>
+    <div id="item-dialog-content"></div>
+  </dialog>
+  <aside id="drawer" hidden aria-labelledby="drawer-title"></aside>
+  <div id="toast" role="status" aria-live="polite" popover="manual"></div>
+</body>
+</html>

@@ -1,0 +1,950 @@
+const {chromium}=require(process.env.WORKBENCH_PLAYWRIGHT || "playwright");
+const assert=require("node:assert/strict");
+const {join}=require("node:path");
+
+async function assertStyledButtons(page) {
+  const defaults = await page.locator("button:visible").evaluateAll(buttons =>
+    buttons.flatMap(button => {
+      const style = getComputedStyle(button);
+      const browserDefault = [style.borderTopStyle, style.borderRightStyle,
+        style.borderBottomStyle, style.borderLeftStyle].includes("outset") ||
+        ["buttonface", "rgb(239, 239, 239)"].includes(style.backgroundColor.toLowerCase());
+      return browserDefault ? [{text: button.textContent.trim() || button.getAttribute("aria-label"),
+        class: button.className}] : [];
+    }));
+  assert.deepEqual(defaults, [], "Buttons with browser defaults: " + JSON.stringify(defaults));
+}
+
+const views = {
+  home:"今天",board:"项目看板",projects:"项目管理",calendar:"日历",
+  todo:"待办",contacts:"联系人",workload:"工作量",
+};
+
+async function captureWorkload(browser, url, folder) {
+  const context = await browser.newContext({viewport:{width:1440, height:1000}, deviceScaleFactor:2});
+  const page = await context.newPage();
+  try {
+    const today = new Intl.DateTimeFormat("sv-SE", {timeZone:"Asia/Shanghai"}).format(new Date());
+    const rows = [];
+    for (let offset = 0; offset < 354; offset++) {
+      const sample = Math.imul(offset + 1, 0x9e3779b1) >>> 0;
+      if (offset && ((sample ^ (sample >>> 17)) >>> 0) % 29 > 16) continue;
+      const date = new Date(Date.parse(today) - offset * 86400000).toISOString().slice(0, 10);
+      for (let i = 0; i < 1 + (offset ? (sample >>> 16) % 7 : 0); i++) {
+        const kind = offset === 0 ? "task" : ["task", "event", "todo"][i % 3];
+        rows.push({id:offset + "-" + i, date, time:date + "T08:00:00+08:00", kind,
+          title:["整理实验记录", "每周研究例会", "复核测量数据"][i % 3],
+          project_id:"demo", project_name:"隔离验收项目"});
+      }
+    }
+    await page.route("**/api/workload?**", route => {
+      const query = new URL(route.request().url()).searchParams;
+      return route.fulfill({json:{entries:rows.filter(row => row.date >= query.get("start") && row.date <= query.get("end")),
+        years:[...new Set(rows.map(row => Number(row.date.slice(0,4))))].sort((a,b) => b-a)}});
+    });
+    await page.goto(url + "/#workload");
+    const day = page.locator('.workload-day[data-day="' + today + '"]');
+    await day.waitFor();
+    const todayWidth = await day.evaluate(node => node.offsetWidth);
+    assert.ok(todayWidth >= 18 && todayWidth <= 20, "Day cells are about 20px: " + todayWidth);
+    await checkWorkloadDayGrid(page, rows);
+    await page.screenshot({path:join(folder, "day-light.png"), fullPage:true});
+    await page.emulateMedia({colorScheme:"dark"});
+    assert.equal(await day.evaluate(node => getComputedStyle(node).backgroundColor), "rgb(3, 58, 22)");
+    await page.screenshot({path:join(folder, "day-dark.png"), fullPage:true});
+    await page.emulateMedia({colorScheme:"light"});
+    await day.click();
+    await page.locator(".workload-selection").waitFor();
+    assert.equal(await page.locator(".workload-entry").count(), 1);
+    await page.screenshot({path:join(folder, "selected-day.png"), fullPage:true});
+    await page.getByRole("button", {name:"清除日期选择"}).click();
+    await page.getByRole("button", {name:"显示更多"}).click();
+    assert.equal(await page.locator(".workload-month").count(), 2);
+    await page.getByRole("button", {name:"周", exact:true}).click();
+    await page.locator(".workload-column").first().waitFor();
+    await checkWorkloadBarCounts(page);
+    await page.screenshot({path:join(folder, "week.png"), fullPage:true});
+    await page.getByRole("button", {name:"月", exact:true}).click();
+    await page.locator(".workload-column").first().waitFor();
+    await checkWorkloadBarCounts(page);
+    await page.screenshot({path:join(folder, "month.png"), fullPage:true});
+    await page.locator(".workload-years button").last().click();
+    await page.locator(".workload-chart h2").filter({hasText:/年共/}).waitFor();
+    await page.setViewportSize({width:430, height:900});
+    await page.getByRole("button", {name:"最近一年", exact:true}).click();
+    await page.getByRole("button", {name:"天", exact:true}).click();
+    await day.waitFor();
+    await page.waitForFunction(() => {
+      const scroll = document.querySelector(".workload-scroll");
+      const day = scroll.querySelector(".workload-day");
+      return day.offsetWidth === 18 && scroll.scrollLeft > 0 && scroll.scrollLeft + scroll.clientWidth >= scroll.scrollWidth - 1;
+    });
+  } finally {
+    await context.close();
+  }
+}
+
+// Each day column starts on Monday (grid row 2); cells with records show their count.
+async function checkWorkloadDayGrid(page, rows = null) {
+  const cells = await page.locator(".workload-day[data-day]").evaluateAll(nodes => nodes.map(node =>
+    ({day: node.dataset.day, row: getComputedStyle(node).gridRowStart, text: node.textContent, label: node.getAttribute("aria-label")})));
+  assert.ok(cells.length > 300, "Day grid has a year of cells");
+  for (const cell of cells) {
+    const weekday = new Date(cell.day + "T00:00Z").getUTCDay();
+    assert.equal(Number(cell.row), (weekday + 6) % 7 + 2, cell.day + " sits in its weekday row");
+    const count = Number(/· (\d+) 项$/.exec(cell.label)?.[1] || 0);
+    assert.equal(cell.text, count >= 100 ? "99+" : count ? String(count) : "", cell.day + " shows its count");
+  }
+  assert.ok(cells.some(cell => cell.row === "2" && new Date(cell.day + "T00:00Z").getUTCDay() === 1), "Mondays are in the first row");
+  if (rows) {
+    const today = cells.at(-1);
+    assert.equal(today.text, String(rows.filter(row => row.date === today.day).length));
+  }
+  const labels = await page.locator(".workload-weekday").evaluateAll(nodes =>
+    nodes.map(node => [node.textContent, getComputedStyle(node).gridRowStart]));
+  assert.deepEqual(labels, [["一", "2"], ["三", "4"], ["五", "6"], ["日", "8"]]);
+}
+
+async function checkWorkloadBarCounts(page) {
+  const columns = await page.locator(".workload-column").evaluateAll(nodes => nodes.map(node => {
+    const count = node.querySelector(".workload-bar-count");
+    const bar = node.querySelector(".workload-bar").getBoundingClientRect();
+    const top = count?.getBoundingClientRect();
+    const own = node.getBoundingClientRect();
+    return {label: node.getAttribute("aria-label"), text: count?.textContent ?? "", inside: !top || top.top >= bar.top - 0.5,
+      fits: bar.width <= own.width + 0.5};
+  }));
+  assert.ok(columns.some(column => column.text), "Some bars show a total");
+  for (const column of columns) {
+    const count = Number(/· (\d+) 项$/.exec(column.label)?.[1] || 0);
+    assert.equal(column.text, count ? String(count) : "", column.label);
+    assert.ok(column.inside, "Bar total is not clipped: " + column.label);
+    assert.ok(column.fits, "Bar stays within its column: " + column.label);
+  }
+}
+
+async function verifyDragScroll(browser, url) {
+  const context = await browser.newContext({viewport: {width: 1200, height: 720}});
+  const page = await context.newPage();
+  try {
+    await context.addInitScript(() =>
+      localStorage.setItem("wb-board-project-filter", JSON.stringify(["active", "dormant"])));
+    await page.goto(url + "/#board");
+    await page.getByRole("radio", {name: "按来源目录", exact: true}).click();
+    const groups = page.locator(".board-group");
+    await groups.nth(24).waitFor({state: "attached"});
+    assert.ok(await page.evaluate(() => document.scrollingElement.scrollHeight > innerHeight * 2));
+    const order = () => groups.locator(".board-group-path").allTextContents();
+    const before = await order();
+    const handle = await groups.first().locator(".group-handle").boundingBox();
+    const startX = handle.x + handle.width / 2;
+    const startY = handle.y + handle.height / 2;
+    await page.mouse.move(startX, startY);
+    await page.mouse.down();
+    await page.mouse.move(startX + 12, startY + 12, {steps: 5});
+    await page.locator(".board-group.dragging").waitFor();
+    const position = await page.evaluate(() => scrollY);
+    await page.mouse.move(startX + 45, 708, {steps: 10});
+    await page.mouse.move(startX + 46, 708);
+    await page.waitForFunction(y => scrollY > y + 720, position);
+    const highlighted = page.locator(".board-group:is(.drop-before, .drop-after)");
+    await highlighted.waitFor();
+    const screenshots = process.env.WORKBENCH_DRAG_SCREENSHOTS;
+    if (screenshots) await page.screenshot({path: join(screenshots, "drag-scroll.png")});
+    // Move into a visible group so the browser receives a native dragover at the new drop point.
+    await page.mouse.move(startX + 45, 480);
+    await page.mouse.move(startX + 46, 480);
+    await page.waitForFunction(([x, y]) =>
+      document.elementFromPoint(x, y)?.closest(".board-group:is(.drop-before, .drop-after)"),
+      [startX + 46, 480]);
+    const saved = page.waitForResponse(response =>
+      response.url().endsWith("/api/board/layout") && response.request().method() === "PUT" && response.ok());
+    await page.mouse.up();
+    const layout = await (await saved).json();
+    assert.ok(layout.group_order.indexOf(before[0]) > 1);
+    await page.reload();
+    await groups.nth(24).waitFor({state: "attached"});
+    assert.deepEqual(await order(), layout.group_order);
+    console.log("source groups: native drag scrolled over one viewport and saved the new order");
+    const first = groups.first();
+    const title = first.locator(".board-group-title");
+    const toggle = title.locator(".board-item-group-toggle");
+    await toggle.click();
+    await first.locator(".project-card").waitFor({state: "hidden"});
+    assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+    await page.reload();
+    await groups.nth(24).waitFor({state: "attached"});
+    assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+    assert.equal(await first.locator(".project-card").count(), 0);
+    await groups.nth(1).locator(".project-card").waitFor();
+    const collapseScreenshots = process.env.WORKBENCH_COLLAPSE_SCREENSHOTS;
+    if (collapseScreenshots) await page.screenshot({path: join(collapseScreenshots, "project-groups-collapse.png")});
+
+    await title.click({button: "right"});
+    await page.getByText("展开全部分组", {exact: true}).click();
+    assert.equal(await groups.locator(".project-card").count(), 25);
+    await page.getByRole("button", {name: "折叠全部分组", exact: true}).click();
+    assert.equal(await groups.locator(".project-card").count(), 0);
+    const collapsedOrder = await order();
+    const target = groups.nth(2);
+    const targetBox = await target.boundingBox();
+    const reordered = page.waitForResponse(response =>
+      response.url().endsWith("/api/board/layout") && response.request().method() === "PUT" && response.ok());
+    await first.locator(".group-handle").dragTo(target, {targetPosition: {x: 100, y: targetBox.height - 2}});
+    const reorderedLayout = await (await reordered).json();
+    assert.equal(reorderedLayout.group_order[2], collapsedOrder[0]);
+    await page.reload();
+    await groups.nth(24).waitFor({state: "attached"});
+    assert.deepEqual(await order(), reorderedLayout.group_order);
+    assert.equal(await groups.locator(".project-card").count(), 0);
+    await page.getByRole("button", {name: "展开全部分组", exact: true}).click();
+    assert.equal(await groups.locator(".project-card").count(), 25);
+
+    await page.getByRole("radio", {name: "按任务状态", exact: true}).click();
+    const statusGroups = page.locator(".board-cross-group");
+    await statusGroups.nth(1).waitFor();
+    await statusGroups.first().locator(".board-group-title").click({position: {x: 400, y: 12}});
+    assert.equal(await statusGroups.first().locator(".board-item-group-toggle").getAttribute("aria-expanded"), "false");
+    assert.equal(await statusGroups.first().locator(":scope > li").count(), 1);
+    await page.getByRole("button", {name: "折叠全部分组", exact: true}).click();
+    const firstStatus = await statusGroups.first().getAttribute("aria-label");
+    const secondStatus = statusGroups.nth(1);
+    const statusBox = await secondStatus.boundingBox();
+    await statusGroups.first().locator(".group-handle").dragTo(secondStatus,
+      {targetPosition: {x: 100, y: statusBox.height - 2}});
+    assert.equal(await statusGroups.nth(1).getAttribute("aria-label"), firstStatus);
+    await page.reload();
+    await statusGroups.nth(1).waitFor();
+    assert.equal(await statusGroups.nth(1).getAttribute("aria-label"), firstStatus);
+    assert.equal(await statusGroups.first().locator(".board-item-group-toggle").getAttribute("aria-expanded"), "false");
+    await page.getByRole("button", {name: "展开全部分组", exact: true}).click();
+    assert.ok(await statusGroups.first().locator(":scope > li").count() > 1);
+    console.log("source and status groups: collapse, refresh, expand all and reorder while collapsed");
+  } finally {
+    await context.close();
+  }
+}
+
+async function checkTodoSelection(page, url, folder) {
+  const projectInfo = await page.request.get(url + "/api/projects?activity=false");
+  const {projects} = await projectInfo.json();
+  const project = projects.find(entry => entry.source === "Smoke" && entry.name === "smoke");
+  assert.ok(project, "Missing isolated project");
+  if (project.status !== "active") {
+    const activated = await page.request.post(url + "/api/projects", {data: {ids: [project.id], status: "active"}});
+    assert.ok(activated.ok(), await activated.text());
+  }
+  const titles = ["批量选择 01", "批量选择 02", "批量选择 03"];
+  const seeded = [];
+  for (const title of titles) {
+    const response = await page.request.post(url + "/api/items", {data: {kind: "todo", title}});
+    assert.ok(response.ok(), await response.text());
+    seeded.push(await response.json());
+  }
+  await page.reload();
+  const search = page.locator("#filter-text");
+  await search.fill("批量选择");
+  const rows = page.locator("#todo-items .outlook-list-row");
+  await rows.nth(2).waitFor();
+  const toolbar = page.locator("#todo-selection");
+  await rows.nth(0).getByRole("button").click({modifiers: ["Control"]});
+  await rows.nth(1).getByRole("button").click({modifiers: ["Control"]});
+  assert.equal(await toolbar.getByRole("status").textContent(), "已选 2 条");
+  await rows.nth(1).click({button: "right"});
+  await page.getByRole("menuitem", {name: "移到项目待办"}).waitFor();
+  await page.keyboard.press("Escape");
+  await toolbar.waitFor({state: "hidden"});
+  const first = await rows.nth(0).boundingBox();
+  const last = await rows.nth(2).boundingBox();
+  await page.mouse.move(first.x + first.width - 4, first.y + 4);
+  await page.mouse.down();
+  await page.mouse.move(last.x + last.width - 30, last.y + last.height - 4, {steps: 8});
+  await page.locator(".task-marquee").waitFor();
+  await page.mouse.up();
+  assert.equal(await toolbar.getByRole("status").textContent(), "已选 3 条");
+  await assertStyledButtons(page);
+  if (folder) await page.screenshot({path: join(folder, "todo-selection.png"), fullPage: true});
+  await toolbar.getByRole("button", {name: "移到项目待办"}).click();
+  const dialog = page.locator("#dialog");
+  await dialog.getByText(titles.join("、"), {exact: true}).waitFor();
+  await dialog.locator("select").selectOption(project.id);
+  await assertStyledButtons(page);
+  await dialog.getByRole("button", {name: "移动 3 条"}).click();
+  await dialog.waitFor({state: "hidden"});
+  const state = await (await page.request.get(url + "/api/state")).json();
+  for (const item of seeded) {
+    assert.equal(state.items.find(row => row.local_id === item.local_id).status, "completed");
+  }
+  const markdown = require("node:fs").readFileSync(
+    join(project.path, ".workbench", "todos.md"), "utf8");
+  for (const title of titles) assert.ok(markdown.includes(title), title);
+  await search.fill(titles[1]);
+  await toolbar.getByText("已选 1 条", {exact: true}).waitFor();
+  await toolbar.getByRole("button", {name: "移到项目待办"}).click();
+  await dialog.getByText("已跳过 1 条不可移动的待办。", {exact: true}).waitFor();
+  await dialog.getByRole("button", {name: "取消", exact: true}).click();
+  await page.keyboard.press("Escape");
+  await toolbar.waitFor({state: "hidden"});
+
+  for (let index = 1; index <= 31; index++) {
+    const title = "待办翻页 " + String(index).padStart(2, "0");
+    const response = await page.request.post(url + "/api/items", {data: {kind: "todo", title}});
+    assert.ok(response.ok(), await response.text());
+  }
+  await page.reload();
+  await search.fill("待办翻页");
+  await rows.nth(1).getByRole("button").click({modifiers: ["Control"]});
+  await rows.nth(3).getByRole("button").click({modifiers: ["Shift"]});
+  await toolbar.getByText("已选 3 条", {exact: true}).waitFor();
+  await page.getByRole("button", {name: "下一页"}).click();
+  await toolbar.getByText("已选 3 条", {exact: true}).waitFor();
+  await rows.first().getByRole("button").click({modifiers: ["Control"]});
+  await toolbar.getByText("已选 4 条", {exact: true}).waitFor();
+  await search.fill("待办翻页 31");
+  await toolbar.getByText("已选 1 条", {exact: true}).waitFor();
+  await page.keyboard.press("Escape");
+  await search.fill("");
+}
+
+async function verifyCalendarRecords(browser, url, folder) {
+  const context = await browser.newContext({viewport: {width: 1280, height: 840}});
+  await context.addInitScript(() => localStorage.setItem("wb-board-task-filter", JSON.stringify(["done"])));
+  const page = await context.newPage();
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  const dialog = page.locator("#dialog");
+  const report = async name => {
+    if (folder) await page.screenshot({path: join(folder, name + ".png"), animations: "disabled"});
+  };
+  const rows = page.locator("#todo-items .outlook-list-row");
+  const first = rows.filter({hasText: "校对实验方案"});
+  const second = rows.filter({hasText: "备份原始读数"});
+  const state = async () => (await page.request.get(url + "/api/state")).json();
+  const undo = async () => {
+    const response = await page.request.post(url + "/api/undo");
+    assert.ok(response.ok(), await response.text());
+    await page.reload();
+  };
+  const open = async row => {
+    await row.click({button: "right"});
+    await page.getByRole("menuitem", {name: "加入日历…"}).click();
+    await dialog.getByRole("button", {name: "确认写入"}).waitFor();
+    await dialog.locator(".calendar-record-fields").first().waitFor();
+  };
+  const confirm = async () => {
+    await dialog.getByRole("button", {name: "确认写入"}).click();
+    await dialog.waitFor({state: "hidden"});
+  };
+  try {
+    await page.goto(url + "/#todo");
+    await open(first);
+    await report("create");
+    await confirm();
+    await first.getByText("已记入", {exact: true}).waitFor();
+    await report("recorded");
+    assert.ok((await state()).items.some(item => item.kind === "event" && item.title === "校对实验方案"));
+    await undo();
+
+    await first.getByRole("button", {name: "校对实验方案"}).click({modifiers: ["Control"]});
+    await second.getByRole("button", {name: "备份原始读数"}).click({modifiers: ["Control"]});
+    await page.locator("#todo-selection").getByRole("button", {name: "加入日历…"}).click();
+    await dialog.getByRole("button", {name: "合成一条日程"}).click();
+    await dialog.getByRole("textbox", {name: "标题"}).waitFor();
+    await report("combine");
+    await confirm();
+    const combined = Object.values((await state()).calendar_records);
+    assert.equal(combined.length, 2);
+    assert.equal(new Set(combined.map(item => item.event_id)).size, 1);
+    await undo();
+
+    await open(first);
+    await dialog.getByRole("button", {name: "并入已有日程"}).click();
+    await dialog.getByRole("radio", {name: /校对实验方案会议/}).check();
+    await report("merge");
+    await confirm();
+    const event = (await state()).items.find(item => item.title === "校对实验方案会议");
+    assert.match(event.notes, /✓ 完成：校对实验方案（待办）/);
+    await undo();
+
+    const {projects} = await (await page.request.get(url + "/api/projects?activity=false")).json();
+    const project = projects.find(entry => entry.source === "Smoke" && entry.name === "smoke");
+    const activated = await page.request.post(url + "/api/projects", {data: {ids: [project.id], status: "active"}});
+    assert.ok(activated.ok(), await activated.text());
+    await page.locator('.nav[data-view="board"]').click();
+    assert.equal(await page.locator("#board-toggle-status").count(), 0);
+    const task = page.locator("#board-view .task-row").filter({hasText: "归档样品材料"});
+    const other = page.locator("#board-view .task-row").filter({hasText: "复核样品编号"});
+    await open(task);
+    await report("board");
+    await dialog.getByRole("button", {name: "取消"}).click();
+    await dialog.waitFor({state: "hidden"});
+    await page.keyboard.press("Escape");
+    await task.locator(".todo-detail").click({modifiers: ["Control"]});
+    await other.locator(".todo-detail").click({modifiers: ["Control"]});
+    await other.click({button: "right"});
+    await page.getByRole("menuitem", {name: "加入日历…"}).click();
+    await dialog.locator(".calendar-record-fields").first().waitFor();
+    await report("board-batch");
+    await dialog.getByRole("button", {name: "确认写入"}).click();
+    await dialog.waitFor({state: "hidden"});
+    await task.getByText("已记入", {exact: true}).waitFor();
+    await report("board-recorded");
+    await undo();
+    assert.deepEqual(errors, []);
+    console.log("Calendar record workflows OK");
+  } finally {
+    await context.close();
+  }
+}
+
+async function verifyCalendarSuggestions(browser, url, folder) {
+  const context = await browser.newContext({viewport: {width: 1280, height: 900}});
+  const page = await context.newPage();
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  const dialog = page.locator("#dialog");
+  const entry = page.locator("#todo-calendar-suggest");
+  const count = entry.locator(".calendar-suggest-count");
+  const skippedTitle = "备份原始读数";
+  const mergeTitle = "校对实验方案";
+  const report = async name => {
+    if (folder) await page.screenshot({path: join(folder, name + ".png"), animations: "disabled"});
+  };
+  const assertCount = expected => count.getByText(String(expected), {exact: true}).waitFor();
+  const open = async () => {
+    await entry.click();
+    await dialog.getByRole("heading", {name: "整理到日历"}).waitFor();
+  };
+  try {
+    await page.goto(url + "/#todo");
+    await assertCount(4);
+    await open();
+    for (const name of ["并入已有", "合成", "新建"]) {
+      await dialog.getByRole("heading", {name, exact: true}).waitFor();
+    }
+    await report("suggestions");
+    await assertStyledButtons(page);
+    const row = dialog.locator(".calendar-suggest-row").filter({hasText: mergeTitle});
+    await row.getByRole("button", {name: "调整"}).click();
+    await row.getByRole("button", {name: "每条新建一条日程"}).click();
+    await row.getByRole("textbox", {name: "标题"}).waitFor();
+    await report("adjust");
+    await row.getByRole("button", {name: "并入已有日程"}).click();
+    await row.getByRole("radio", {name: /校对实验方案会议/}).check();
+    await row.getByRole("button", {name: "应用修改"}).click();
+    await dialog.getByRole("checkbox", {name: "选择 " + skippedTitle}).uncheck();
+    const write = dialog.getByRole("button", {name: "写入所选（3）"});
+    await write.click();
+    await dialog.waitFor({state: "hidden"});
+    await assertCount(1);
+    const saved = Object.values((await (await page.request.get(url + "/api/state")).json()).calendar_records);
+    assert.deepEqual(saved.map(row => row.method).sort(), ["combined", "combined", "merged"]);
+
+    await open();
+    await dialog.getByRole("button", {name: "忽略 " + skippedTitle}).click();
+    await dialog.getByText("最近 14 天的已完成事项都已记入日历").waitFor();
+    await page.reload();
+    await open();
+    await dialog.getByText("已忽略 1 条").click();
+    await report("ignored");
+    await dialog.getByRole("button", {name: "恢复 " + skippedTitle}).click();
+    await dialog.getByRole("checkbox", {name: "选择 " + skippedTitle}).waitFor();
+    await dialog.getByRole("button", {name: "取消", exact: true}).click();
+    await assertCount(1);
+
+    await page.locator('.nav[data-view="board"]').click();
+    assert.equal(await page.locator("#board-toggle-status").count(), 0);
+    await page.locator("#board-calendar-suggest .calendar-suggest-count").getByText("1", {exact: true}).waitFor();
+    await report("board-entry");
+    await page.locator("#board-calendar-suggest").click();
+    await dialog.getByRole("checkbox", {name: "选择 " + skippedTitle}).waitFor();
+    const undone = await page.request.post(url + "/api/undo");
+    assert.ok(undone.ok(), await undone.text());
+    assert.deepEqual(errors, []);
+    console.log("Calendar suggestion workflows OK");
+  } finally {
+    await context.close();
+  }
+}
+
+async function until(check, timeout = 10000) {
+  const deadline = Date.now() + timeout;
+  while (!await check()) {
+    if (Date.now() > deadline) throw new Error("Timed out waiting for condition");
+    await new Promise(resolve => setTimeout(resolve, 200));
+  }
+}
+
+async function checkReviewSettings(page, folder) {
+  await page.goto("/#projects");
+  const row = page.getByRole("row").filter({has: page.getByText("smoke", {exact: true})});
+  await row.getByText("smoke", {exact: true}).click();
+  const settings = page.getByRole("button", {name: "审核设置…", exact: true});
+  await settings.click();
+  const dialog = page.getByRole("dialog", {name: /审核设置/});
+  const command = dialog.getByLabel(/重启命令/);
+  const restart = "powershell.exe\n-NoProfile\n-ExecutionPolicy\nBypass\n-File\nreview-fixture.ps1";
+  await command.fill(restart);
+  await page.screenshot({path: join(folder, "review-settings.png")});
+  await dialog.getByRole("button", {name: "保存", exact: true}).click();
+  await dialog.waitFor({state: "hidden"});
+  await settings.click();
+  assert.equal(await command.inputValue(), restart);
+  await dialog.getByRole("button", {name: "取消", exact: true}).click();
+}
+
+async function checkReview(browser, url, folder) {
+  const page = await browser.newPage({baseURL: url, viewport: {width: 1740, height: 960}});
+  const launchFolder = process.env.WORKBENCH_REVIEW_LAUNCH_SCREENSHOTS;
+  try {
+    if (launchFolder) {
+      const settingsPage = await browser.newPage({baseURL: url, viewport: {width: 1740, height: 960}});
+      try {
+        await checkReviewSettings(settingsPage, launchFolder);
+      } finally {
+        await settingsPage.close();
+      }
+    }
+    await page.addInitScript(() =>
+      localStorage.setItem("wb-board-project-filter", JSON.stringify(["active", "dormant"])));
+    await page.goto(url + "/#board");
+    assert.equal(await page.locator("#board-toggle-status").count(), 0);
+    const card = page.locator(".task-row").filter({hasText: "审核交付示例"});
+    const cardIn = label => card.filter({has: page.locator(".task-row-status").getByText(label, {exact: true})});
+    await card.click();
+    const panel = page.locator(".task-panel");
+    const start = panel.getByRole("button", {name: "开始审核", exact: true});
+    await start.waitFor();
+    assert.equal(await panel.getByRole("button", {name: "审核通过", exact: true}).count(), 0);
+    if (!folder) return;
+    const dialog = page.locator("#confirm-dialog");
+    // Starting a review switches at once; a dirty checkout is reported in the toast.
+    await start.click();
+    await page.locator("#toast").getByText(/README\.md/).waitFor();
+    assert.equal(await dialog.isVisible(), false);
+    await page.screenshot({path: join(folder, "dirty-worktree.png")});
+    const {projects} = await (await page.request.get(url + "/api/projects?activity=false")).json();
+    const project = projects.find(entry => entry.name === "smoke");
+    require("node:child_process").execFileSync("git", ["-C", project.path, "restore", "README.md"]);
+    await start.click();
+    const reviewingCard = cardIn("正审核");
+    await reviewingCard.scrollIntoViewIfNeeded();
+    if (!await panel.isVisible()) await reviewingCard.click();
+    await panel.getByText(/正在审核：agent\/demo-review@/).waitFor();
+    await page.screenshot({path: join(folder, "reviewing-column.png")});
+    if (launchFolder) {
+      await page.locator("#toast").getByText(/重启中/).waitFor();
+      await page.screenshot({path: join(launchFolder, "restart-progress.png")});
+      await page.getByRole("button", {name: "重试重启", exact: true}).waitFor();
+      await page.locator("#toast").getByText(/退出码 17/).waitFor();
+      await page.screenshot({path: join(launchFolder, "restart-failure.png")});
+      const reply = await page.request.put(url + "/api/projects/" + project.id + "/review-settings",
+        {data: {ready_url: url + "/api/runtime"}});
+      assert.equal(reply.ok(), true);
+      await page.getByRole("button", {name: "重试重启", exact: true}).click();
+      const stop = panel.getByRole("button", {name: "结束审核", exact: true});
+      await stop.click();
+      await cardIn("待审核").waitFor();
+      assert.equal(require("node:child_process").execFileSync("git",
+        ["-C", project.path, "branch", "--show-current"], {encoding: "utf8"}).trim(), "main");
+      if (!await start.isVisible()) await card.click();
+      await start.click();
+      await reviewingCard.waitFor();
+      if (!await panel.isVisible()) await reviewingCard.click();
+    }
+    // 审核通过 merges at once: no confirmation, the toast names the branch and commit.
+    await panel.getByRole("button", {name: "审核通过", exact: true}).click();
+    await page.locator("#toast").getByText(/已合并到 main，提交 [0-9a-f]{7}/).waitFor();
+    assert.equal(await dialog.isVisible(), false);
+    await page.screenshot({path: join(folder, "merge-toast.png")});
+    const taskOf = async id => (await (await page.request.get(url + "/api/tasks?project=" + project.id)).json())
+      .tasks.find(task => task.id === id);
+    await until(async () => (await taskOf("T261205-99"))?.status === "done");
+    const git = (...args) => require("node:child_process").execFileSync("git", ["-C", project.path, ...args],
+      {encoding: "utf8"}).trim();
+    assert.equal(git("branch", "--list", "agent/demo-review"), "");
+    // 清理已合并分支: the preview lists the merged branch, one confirmation deletes it.
+    const projectsPage = await browser.newPage({baseURL: url, viewport: {width: 1740, height: 960}});
+    try {
+      await projectsPage.goto(url + "/#projects");
+      await projectsPage.getByRole("row").filter({has: projectsPage.getByText("smoke", {exact: true})})
+        .getByText("smoke", {exact: true}).click();
+      await projectsPage.getByRole("button", {name: "清理已合并分支…", exact: true}).click();
+      const cleanup = projectsPage.getByRole("dialog", {name: /清理已合并分支/});
+      await cleanup.getByText(/agent\/old-merged [0-9a-f]{7}/).waitFor();
+      await projectsPage.screenshot({path: join(folder, "branch-cleanup.png")});
+      await cleanup.getByRole("button", {name: /^删除 \d+ 项$/}).click();
+      await projectsPage.locator("#toast").getByText(/已删除 1 个分支/).waitFor();
+      assert.equal(git("branch", "--list", "agent/old-merged"), "");
+    } finally {
+      await projectsPage.close();
+    }
+    // The second delivery now conflicts in README.md: it stays in review with 退回解决冲突.
+    const conflict = page.locator(".task-row").filter({hasText: "冲突交付示例"});
+    await conflict.click();
+    await panel.getByRole("button", {name: "开始审核", exact: true}).click();
+    await conflict.filter({has: page.locator(".task-row-status").getByText("正审核", {exact: true})}).waitFor();
+    // 开始审核 already tries the rebase onto main, so the conflict shows before 审核通过.
+    await page.locator("#toast").getByText(/先按原交付审核/).waitFor();
+    if (!await panel.getByRole("button", {name: "审核通过", exact: true}).isVisible()) await conflict.click();
+    await panel.locator(".task-review-conflict").getByText(/合并到 main 有冲突：README\.md/).waitFor();
+    await panel.getByRole("button", {name: "审核通过", exact: true}).click();
+    await page.locator("#toast").getByText(/^合并到 main 有冲突：README\.md$/).waitFor();
+    assert.equal(await dialog.isVisible(), false);
+    assert.equal((await taskOf("T261205-98")).status, "reviewing");
+    await page.screenshot({path: join(folder, "merge-conflict.png")});
+    await panel.getByRole("button", {name: "退回解决冲突", exact: true}).click();
+    await until(async () => (await taskOf("T261205-98"))?.status === "todo");
+    assert.match((await taskOf("T261205-98")).sections["审核意见"], /请把任务分支 rebase 到最新的 main/);
+    assert.equal(git("branch", "--show-current"), "main");
+    // 组合审核: select both delivered tasks, combine them, then pass them together.
+    const groupRows = ["组合示例 A", "组合示例 B"].map(title => page.locator(".task-row").filter({hasText: title}));
+    for (const row of groupRows) await row.locator(".board-choice").check();
+    await page.locator("#board-selection").getByRole("button", {name: "组合审核（2）", exact: true}).click();
+    await page.locator("#toast").getByText(/已组合 2 个到 review\//).waitFor();
+    assert.match(git("branch", "--show-current"), /^review\//);
+    await groupRows[0].locator(".task-group-mark").waitFor();
+    await groupRows[0].click();
+    await panel.getByText(/正在组合审核：review\/.*同组 T261205-96、T261205-97/).waitFor();
+    await page.screenshot({path: join(folder, "group-review.png")});
+    await panel.getByRole("button", {name: "一起通过", exact: true}).click();
+    await page.locator("#toast").getByText(/已一起通过 2 个任务，合并到 main/).waitFor();
+    await until(async () => (await taskOf("T261205-97"))?.status === "done");
+    assert.equal(git("branch", "--show-current"), "main");
+    assert.equal(git("branch", "--list", "review/*"), "");
+    // 发布: approved work collects on feat; one confirmation fast-forwards dev to it.
+    git("branch", "dev", "main~2");
+    git("branch", "feat", "main");
+    const settingsPath = url + "/api/projects/" + encodeURIComponent(project.id) + "/review-settings";
+    const current = await (await page.request.get(settingsPath)).json();
+    assert.ok((await page.request.put(settingsPath, {data: {...current, merge_branch: "feat", release_branch: "dev"}})).ok());
+    const releasePage = await browser.newPage({baseURL: url, viewport: {width: 1740, height: 960}});
+    try {
+      await releasePage.goto(url + "/#projects");
+      await releasePage.getByRole("row").filter({has: releasePage.getByText("smoke", {exact: true})})
+        .getByText("smoke", {exact: true}).click();
+      await releasePage.getByRole("button", {name: "发布…", exact: true}).click();
+      const release = releasePage.getByRole("dialog", {name: /发布 feat 到 dev/});
+      await release.getByText("将发布的提交（2）").waitFor();
+      await releasePage.screenshot({path: join(folder, "release.png")});
+      await release.getByRole("button", {name: "发布 2 个提交到 dev", exact: true}).click();
+      await releasePage.locator("#toast").getByText(/已发布 2 个提交到 dev/).waitFor();
+      assert.equal(git("rev-parse", "dev"), git("rev-parse", "feat"));
+    } finally {
+      await releasePage.close();
+    }
+    // 看板入口: the project header shows 待发布 N; right-click 发布到 dev（N）… opens the same dialog.
+    git("branch", "-f", "dev", "main~2");
+    const boardPage = await browser.newPage({baseURL: url, viewport: {width: 1740, height: 960}});
+    try {
+      await boardPage.addInitScript(() =>
+        localStorage.setItem("wb-board-project-filter", JSON.stringify(["active", "dormant"])));
+      await boardPage.goto(url + "/#board");
+      const head = boardPage.locator(".project-head").filter({has: boardPage.getByText("smoke", {exact: true})});
+      const badge = head.locator(".project-release");
+      await badge.getByText("待发布 2", {exact: true}).waitFor();
+      assert.equal(await badge.getAttribute("title"), "feat 有 2 个提交还没发布到 dev");
+      await assertStyledButtons(boardPage);
+      if (folder) await boardPage.screenshot({path: join(folder, "board-release-badge.png")});
+      await head.locator(".project-path").click({button: "right"});
+      const menu = boardPage.locator(".context-menu");
+      await menu.getByText("发布到 dev（2）…", {exact: true}).waitFor();
+      if (folder) {
+        await menu.evaluate(node => Promise.all(node.getAnimations({subtree: true}).map(item => item.finished)));
+        await boardPage.screenshot({path: join(folder, "board-release-menu.png")});
+      }
+      await menu.getByText("发布到 dev（2）…", {exact: true}).click();
+      const release = boardPage.getByRole("dialog", {name: /发布 feat 到 dev/});
+      await release.getByText("将发布的提交（2）").waitFor();
+      await release.getByRole("button", {name: "发布 2 个提交到 dev", exact: true}).click();
+      await boardPage.locator("#toast").getByText(/已发布 2 个提交到 dev/).waitFor();
+      await badge.waitFor({state: "detached"});
+      assert.equal(git("rev-parse", "dev"), git("rev-parse", "feat"));
+      await head.locator(".project-path").click({button: "right"});
+      const none = menu.getByText("没有要发布到 dev 的提交", {exact: true});
+      await none.waitFor();
+      assert.equal(await none.evaluate(node => node.closest("button")?.disabled ?? node.getAttribute("aria-disabled")),
+        true);
+      await boardPage.keyboard.press("Escape");
+    } finally {
+      await boardPage.close();
+    }
+  } finally {
+    await page.close();
+  }
+}
+
+// Top tabs: drag 日历 before 今天, reopen "/" on 日历, then 恢复默认顺序 from the right-click menu.
+async function checkNavOrder(browser, url, folder) {
+  const context = await browser.newContext({viewport: {width: 1740, height: 960}});
+  const page = await context.newPage();
+  const tabs = () => page.locator(".masthead nav .nav").allTextContents();
+  const tab = name => page.locator(".masthead nav .nav", {hasText: name});
+  try {
+    await page.goto(url + "/");
+    await page.locator("#home-view").waitFor();
+    assert.equal((await tabs())[0], "今天");
+    await tab("日历").dragTo(tab("今天"), {targetPosition: {x: 4, y: 10}});
+    assert.deepEqual((await tabs()).slice(0, 3), ["日历", "今天", "项目看板"]);
+    await page.locator("#toast").getByText("打开页面时默认进入「日历」").waitFor();
+    await tab("工作量").dragTo(tab("项目看板"), {targetPosition: {x: 60, y: 10}});
+    assert.deepEqual((await tabs()).slice(0, 4), ["日历", "今天", "项目看板", "工作量"]);
+    await page.goto(url + "/");
+    await page.waitForFunction(() => location.hash === "#calendar");
+    assert.equal(await page.locator(".nav.active").textContent(), "日历");
+    await page.mouse.move(900, 600);
+    if (folder) await page.screenshot({path: join(folder, "nav-order.png"), clip: {x: 0, y: 0, width: 1740, height: 120}});
+    await page.goto(url + "/#board");
+    await page.reload();  // a hash-only goto keeps the page; an explicit #view still wins over the order
+    assert.equal(await page.locator(".nav.active").textContent(), "项目看板");
+    await tab("项目管理").click({button: "right"});
+    await page.locator(".context-menu").getByText("设为默认（移到第一个）").click();
+    assert.equal((await tabs())[0], "项目管理");
+    await tab("今天").click({button: "right"});
+    await page.locator(".context-menu").getByText("恢复默认顺序").click();
+    assert.deepEqual(await tabs(), ["今天", "项目看板", "项目管理", "日历", "待办", "联系人", "工作量"]);
+    assert.equal(await page.evaluate(() => localStorage.getItem("wb-nav-order")), null);
+    await page.goto(url + "/");
+    await page.waitForFunction(() => location.hash === "#home");
+  } finally {
+    await context.close();
+  }
+}
+
+async function smoke(url) {
+  const browser=await chromium.launch({channel:process.env.WORKBENCH_BROWSER || "msedge"});
+  try {
+    if (!process.env.WORKBENCH_SMOKE_READONLY) {
+      await verifyCalendarRecords(browser, url, process.env.WORKBENCH_RECORD_SCREENSHOTS);
+      if (process.env.WORKBENCH_RECORD_SMOKE_ONLY) return;
+      await verifyCalendarSuggestions(browser, url, process.env.WORKBENCH_SUGGEST_SCREENSHOTS);
+      if (process.env.WORKBENCH_SUGGEST_SMOKE_ONLY) return;
+    }
+    await checkNavOrder(browser, url, process.env.WORKBENCH_NAV_SCREENSHOTS);
+    console.log("nav order OK");
+    if (process.env.WORKBENCH_WORKLOAD_SCREENSHOTS) {
+      await captureWorkload(browser, url, process.env.WORKBENCH_WORKLOAD_SCREENSHOTS);
+    }
+    if (!process.env.WORKBENCH_SMOKE_READONLY) {
+      await checkReview(browser, url, process.env.WORKBENCH_REVIEW_SCREENSHOTS);
+      await verifyDragScroll(browser, url);
+    }
+    let interruptionExample = 0;
+    for (const previous of ["", "table", "workload"]) {
+      const context=await browser.newContext();
+      const page=await context.newPage();
+      const errors=[];
+      page.on("pageerror",error=>errors.push(error.stack));
+      page.on("console",message=>{if(message.type()==="error") errors.push(message.text() + " " + new URL(message.location().url || url).pathname);});
+      page.on("response",response=>{if(!response.ok() && response.url().includes("/api/")) errors.push(response.status()+" "+new URL(response.url()).pathname);});
+      if(process.env.WORKBENCH_SMOKE_READONLY) {
+        await page.route("**/api/**", async route=>{
+          const req=route.request();
+          if(req.method() !== "GET" && new URL(req.url()).pathname.startsWith("/api/outlook/")) {
+            return route.fulfill({json:{}});
+          }
+          return route.continue();
+        });
+      }
+      if (!process.env.WORKBENCH_SMOKE_READONLY) {
+        await page.route("**/api/projects/discoveries", route => route.fulfill({
+          json:{projects:[{id:"smoke-discovery", name:"隔离的项目发现"}]},
+        }));
+        const seed = await page.request.post(url + "/api/outlook/pull");
+        assert.ok(seed.ok(), await seed.text());
+      }
+      await context.addInitScript(value => localStorage.setItem("view", value), previous);
+      await page.goto(url + "/#" + (previous || "home"));
+      if (previous === "workload") {
+        await page.locator(".workload-grid").waitFor({timeout:5000});
+        await page.locator('[data-view="home"]').click();
+      }
+      await page.waitForURL("**/#home", {timeout:5000});
+      for(const [view,title] of Object.entries(views)) {
+        try {
+          if(view !== "home") await page.locator('[data-view="'+view+'"]').click({timeout:5000});
+          await page.waitForFunction(([view,title])=>{
+            const section=document.getElementById(view+"-view");
+            return !section.hidden && section.childElementCount &&
+              document.getElementById("view-title").textContent === title;
+          },[view,title],{timeout:5000});
+          if (view === "todo" && !previous && !process.env.WORKBENCH_SMOKE_READONLY) {
+            await checkTodoSelection(page, url, process.env.WORKBENCH_TODO_SCREENSHOTS);
+          }
+          if (view === "home" && !process.env.WORKBENCH_SMOKE_READONLY) {
+            const row = page.locator("#home-view .outlook-list-row").filter({hasText:"首页待办回归"});
+            await row.locator(".todo-list-name").waitFor({timeout:5000});
+            await row.locator(".todo-category-tag").waitFor({timeout:5000});
+          }
+          if(view === "workload") await page.locator(".workload-grid").waitFor({timeout:5000});
+          await page.waitForLoadState("networkidle",{timeout:6000});
+          await assertStyledButtons(page);
+          if (view === "workload") {
+            await page.locator(".workload-month-label").first().waitFor({timeout:5000});
+            await checkWorkloadDayGrid(page);
+            const day = page.locator(".workload-day[data-day]").last();
+            await day.hover();
+            await page.getByRole("tooltip").waitFor({timeout:5000});
+            assert.equal(await page.getByRole("tooltip").textContent(), await day.getAttribute("aria-label"));
+            await day.click();
+            await page.getByRole("button", {name:"清除日期选择"}).click();
+            for (const mode of ["周", "月"]) {
+              await page.getByRole("button", {name:mode, exact:true}).click();
+              const column = page.locator(".workload-column:enabled").last();
+              await column.hover();
+              await page.getByRole("tooltip").waitFor({timeout:5000});
+              if (mode === "周") await checkWorkloadBarCounts(page);
+              await column.click();
+              await page.locator(".workload-selection").waitFor({timeout:5000});
+              await assertStyledButtons(page);
+              await page.getByRole("button", {name:"清除日期选择"}).click();
+            }
+          }
+          if (view === "board" && !process.env.WORKBENCH_SMOKE_READONLY) {
+            const discovery = page.locator(".project-discoveries");
+            await discovery.locator(".plain").first().waitFor({timeout:5000});
+            const screenshots = process.env.WORKBENCH_SMOKE_SCREENSHOTS;
+            if (screenshots && !previous) {
+              await discovery.screenshot({path:join(screenshots, "discovery-actions.png")});
+            }
+            await page.evaluate(() => localStorage.setItem("wb-board-project-filter", JSON.stringify(["active", "dormant"])));
+            await page.reload();
+            await page.locator(".task-row").first().waitFor({timeout:5000});
+            assert.equal(await page.locator("#board-toggle-status").count(), 0);
+            const planButton = page.locator("#board-plan"), executeButton = page.locator("#board-execute");
+            assert.equal(await planButton.isVisible(), false, "Plan prompt button hidden without a selection");
+            assert.equal(await executeButton.isVisible(), false, "Execute prompt button hidden without a selection");
+            if (screenshots && !previous) await page.locator(".page-heading").screenshot({path:join(screenshots, "prompt-buttons-none.png")});
+            const pickedRow = page.locator(".task-row").filter({hasText: "执行总结示例"});
+            await pickedRow.locator(".todo-detail").click({modifiers:["Control"]});
+            await executeButton.waitFor({timeout:5000});
+            assert.match(await executeButton.textContent(), /（1）$/);
+            assert.equal(await planButton.isVisible(), true);
+            if (screenshots && !previous) await page.locator(".page-heading").screenshot({path:join(screenshots, "prompt-buttons-selected.png")});
+            await page.locator("#board-selection").getByRole("button", {name:"取消选择", exact:true}).click();
+            await executeButton.waitFor({state:"hidden", timeout:5000});
+            assert.equal(await planButton.isVisible(), false);
+            await pickedRow.locator(".todo-detail").click({modifiers:["Control"]});
+            await executeButton.waitFor({timeout:5000});
+            await page.keyboard.press("Escape");
+            await executeButton.waitFor({state:"hidden", timeout:5000});
+            const panel = page.locator(".task-panel");
+            const rowIn = (title, label) => page.locator(".task-row").filter({hasText: title})
+              .filter({has: page.locator(".task-row-status").getByText(label, {exact:true})});
+            const runningTitle = "中断执行回归 " + ++interruptionExample;
+            const runningCard = rowIn(runningTitle, "执行中");
+            await runningCard.getByText("可能已中断", {exact:true}).waitFor({timeout:5000});
+            await runningCard.scrollIntoViewIfNeeded();
+            const menuActions = await runningCard.evaluate(card => {
+              card.dispatchEvent(new MouseEvent("contextmenu", {bubbles:true, cancelable:true, clientX:400, clientY:240}));
+              return [...document.querySelectorAll('.context-menu [role="menuitem"]')]
+                .filter(item => item.title === "请先确认执行者已经停止").map(item => item.textContent);
+            });
+            assert.deepEqual(menuActions, ["中止并重新派发", "中止", "放弃"]);
+            await page.keyboard.press("Escape");
+            await runningCard.click();
+            await panel.getByText("AI 正在处理", {exact:true}).waitFor({timeout:5000});
+            for (const name of ["中止并重新派发", "中止", "放弃"]) {
+              const button = panel.getByRole("button", {name, exact:true});
+              assert.equal(await button.getAttribute("title"), "请先确认执行者已经停止");
+            }
+            if (screenshots && !previous) await page.screenshot({path:join(screenshots, "running-task-actions.png"), animations:"disabled"});
+            await panel.getByRole("button", {name:"中止并重新派发", exact:true}).click();
+            await rowIn(runningTitle, "已派发").waitFor({timeout:5000});
+            const redispatched = page.locator("#toast");
+            await redispatched.getByRole("button", {name:"复制执行提示词", exact:true}).waitFor({timeout:5000});
+            assert.match(await redispatched.textContent(), /^已重新派发，可复制执行提示词/);
+            await page.locator(".task-row").filter({hasText: "执行总结示例"}).click({timeout:5000});
+            const executionSummary = panel.locator(".task-execution-summary");
+            await executionSummary.getByRole("heading", {name:"执行总结", exact:true}).waitFor({timeout:5000});
+            assert.match(await executionSummary.innerText(), /打开详情即可查看本轮结果/);
+            const goal = panel.getByRole("heading", {name:"目标", exact:true});
+            assert.ok((await executionSummary.boundingBox()).y < (await goal.boundingBox()).y);
+            const record = panel.locator(".task-execution-record");
+            assert.ok(await record.evaluate(element => element.open));
+            const summaryImage = executionSummary.locator(".md-image img");
+            await summaryImage.waitFor({timeout:5000});
+            await page.waitForFunction(image => image.complete && image.naturalWidth > 0,
+              await summaryImage.elementHandle(), {timeout:5000});
+            assert.equal(await summaryImage.getAttribute("alt"), "看板截图");
+            if (screenshots && !previous) await panel.screenshot({path:join(screenshots, "execution-summary.png")});
+            await summaryImage.click();
+            const imagePreview = page.locator(".task-image-preview");
+            await imagePreview.waitFor({timeout:5000});
+            await page.waitForFunction(image => image.complete && image.naturalWidth > 0,
+              await imagePreview.locator("img").elementHandle(), {timeout:5000});
+            await page.waitForTimeout(400);
+            if (screenshots && !previous) await page.screenshot({path:join(screenshots, "execution-summary-preview.png")});
+            await imagePreview.getByRole("button", {name:"关闭", exact:true}).click();
+            await imagePreview.waitFor({state:"detached", timeout:5000});
+            await record.locator("summary").click();
+            assert.equal(await record.evaluate(element => element.open), false);
+            await page.locator(".task-row").filter({hasText: "旧执行记录示例"}).click({timeout:5000});
+            await panel.getByText("尚无执行总结，见下方执行记录", {exact:true}).waitFor({timeout:5000});
+            assert.equal(await executionSummary.count(), 0);
+            const card = page.locator(".task-row").filter({hasText: "审核样式回归"});
+            await card.click({timeout:5000});
+            const feedback = page.locator(".task-feedback-entry").filter({hasText:"只使用隔离的审核数据。"});
+            await feedback.getByRole("button", {name:"删除", exact:true}).waitFor({timeout:5000});
+            await assertStyledButtons(page);
+            const tops = await feedback.locator(".todo-meta, button").evaluateAll(nodes =>
+              nodes.map(node => { const rect = node.getBoundingClientRect(); return rect.y + rect.height / 2; }));
+            assert.ok(Math.max(...tops) - Math.min(...tops) < 2, "Feedback prefix and actions share a row");
+            if (screenshots && !previous) {
+              for (const scheme of ["light", "dark"]) {
+                await page.emulateMedia({colorScheme:scheme});
+                await assertStyledButtons(page);
+                await feedback.screenshot({path:join(screenshots, "feedback-" + scheme + ".png")});
+              }
+              await page.emulateMedia({colorScheme:"light"});
+            }
+            await feedback.getByText("只使用隔离的审核数据。").dblclick();
+            const editor = page.getByRole("textbox", {name:"审核意见"});
+            await editor.waitFor({timeout:5000});
+            await assertStyledButtons(page);
+            await page.locator("#dialog").getByRole("button", {name:"取消", exact:true}).click();
+            await feedback.click({button:"right"});
+            const menu = page.locator(".context-menu");
+            await menu.getByText("编辑审核意见", {exact:true}).waitFor({timeout:5000});
+            await assertStyledButtons(page);
+            await menu.getByText("编辑审核意见", {exact:true}).click();
+            await editor.waitFor({timeout:5000});
+            await page.locator("#dialog").getByRole("button", {name:"取消", exact:true}).click();
+            const column = label => rowIn("审核样式回归", label);
+            // The board may re-render right after the feedback dialog closes; reopen the menu if it detaches.
+            await until(async () => {
+              // Center the row first: if Playwright has to scroll it out from under a fixed bar, the scroll closes the menu.
+              await card.evaluate(node => new Promise(resolve => { node.scrollIntoView({block: "center"}); requestAnimationFrame(() => requestAnimationFrame(resolve)); }));
+              await card.click({button: "right"});
+              try { await menu.getByText("退回重新规划", {exact:true}).click({timeout:2000}); return true; }
+              catch { await page.keyboard.press("Escape"); return false; }
+            }, 15000);
+            await page.getByRole("button", {name:"确认退回重新规划", exact:true}).click();
+            await column("待规划").waitFor({timeout:5000});
+            await page.locator("#toast").getByRole("button", {name:"撤销", exact:true}).waitFor({timeout:5000});
+            await assertStyledButtons(page);
+            await column("待规划").click({button:"right"});
+            await menu.getByText("撤销退回", {exact:true}).click();
+            await column("待确认").waitFor({timeout:5000});
+          }
+          const failure = page.locator("#toast.toast-error:popover-open");
+          assert.equal(await failure.count(), 0, await failure.allTextContents());
+          assert.deepEqual(errors,[]);
+          console.log((previous || "clean")+" "+view+" OK");
+        } catch(error) {
+          console.error((previous || "clean")+" "+view+": "+error.message, errors);
+          process.exitCode=1;
+          errors.length=0;
+        }
+      }
+      await context.close();
+    }
+  } finally {
+    await browser.close();
+  }
+}
+
+smoke(process.env.WORKBENCH_SMOKE_URL || "http://127.0.0.1:18768").catch(error=>{
+  console.error(error);
+  process.exitCode=1;
+});

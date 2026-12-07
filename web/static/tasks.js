@@ -1,0 +1,1116 @@
+"use strict";
+
+// Agent tasks: an AI plans → you approve → an AI executes → you review. Whoever gets the prompt plays the role.
+const taskColumns = [
+  ["todo", "待规划", "复制规划提示词交给 AI 补全"],
+  ["planning", "规划中", "已复制给规划者，可撤回规划"],
+  ["draft", "待确认", "核对后拖到待执行，退回拖到待规划"],
+  ["approved", "待执行", "上下拖动调整执行顺序"],
+  ["queued", "已派发", "已复制给执行者，可撤回派发"],
+  ["in-progress", "执行中", "AI 正在处理"],
+  ["blocked", "阻塞", "需要你处理，退回拖到待规划"],
+  ["review", "待审核", "有交付的任务可拖到正审核"],
+  ["reviewing", "正审核", "通过时合并，退回时恢复原分支"],
+  ["done", "已完成", "拖到存档可收起"],
+  ["closed", "已放弃", "拖到存档可收起"],
+  ["archived", "存档", ""],
+];
+const taskLabels = Object.fromEntries(taskColumns.map(([key, label]) => [key, label]));
+const tk = {tasks: null, projects: [], project: "", timer: null, showArchived: false, dragging: null,
+  picked: new Set(), anchor: null,
+  order: JSON.parse(localStorage.getItem("wb-task-order") || "[]")};
+
+function taskPill(status) {
+  return el("span", {class: "pill task-" + status}, el("i", {"aria-hidden": "true"}), taskLabels[status] || status);
+}
+function taskKey(task) {
+  return task.project_id + "/" + task.id;
+}
+
+async function loadTasks() {
+  const [tasks, projects] = await Promise.all([api("/tasks"), api("/projects?activity=false")]);
+  tk.tasks = tasks.tasks;
+  wb.sources = projects.sources;
+  if (view === "board") refreshSuggestionCount();
+  wb.boardProjectCounts = Object.fromEntries(projects.states.map(({key}) => [key, projects.projects.filter(project => project.status === key).length]));
+  tk.projects = projects.projects.filter(project => project.status === "active" && !project.missing)
+    .map(({id, name, path}) => ({id, name, path}));
+
+}
+
+function watchTasks() {
+  clearInterval(tk.timer);
+  if (!["home", "board"].includes(view)) return;
+  // Agents edit task files from their own apps; poll so the page follows along.
+  tk.timer = setInterval(() => {
+    if (document.visibilityState !== "visible" || busy || tk.dragging || wb.dragging || openStatePicker || projectList.openFilter || $("dialog").open || $("item-dialog").open) return;
+    // Do not redraw under someone who is typing; the next tick catches up.
+    if (document.activeElement?.matches("input:not(.board-choice), textarea, select")) return;
+    if (view === "board" && (wb.editing?.mode === "edit" || wb.editing?.feedback || wb.editing?.dirty || wb.renaming)) return;
+    if (view === "home" && (wb.editing || wb.loading)) return;
+    if (["home", "board"].includes(view)) loadWorkbench({background: view === "home"}).catch(() => {});
+    else clearInterval(tk.timer);
+  }, 10000);
+}
+
+async function taskAction(task, actionName, control, feedback = "") {
+  await action(control, async () => {
+    const saved = await api("/tasks/action", "POST", {project_id: task.project_id, task_id: task.id, action: actionName, feedback});
+    if (actionName === "undispatch") appendUndispatchedTask(task);
+    if (actionName === "dispatch") saveOrder(tk.order.filter(key => key !== taskKey(task)));
+    await refreshTasks();
+    const directory = actionName === "accept" && reviewWorktree(task);
+    if (saved.review_message) toast(saved.review_message + (saved.review_warning ? "；" + saved.review_warning : ""), saved.review_warning ? "warning" : "success");
+    else if (saved.review_warning) toast(saved.review_warning, "warning");
+    else if (directory) toast("验收目录 " + directory + " 可以移除");
+    if (actionName === "unreject") toast(task.id + " 已撤销退回");
+    if (actionName === "redispatch") redispatchToast(task);
+  }, error => toast(error.message, "error"));
+}
+function redispatchToast(task) {
+  toast("已重新派发，可复制执行提示词", false,
+    button("复制执行提示词", event => copySingleTaskPrompt(task, "executor", event.currentTarget), "toast-action"));
+}
+function reviewWorktree(task) {
+  const directory = task.review_checkout?.directory;
+  const parts = directory?.split(/[\\/]+/);
+  return parts?.at(-2) === ".worktrees" && parts.at(-1) === task.id ? directory : "";
+}
+function appendUndispatchedTask(task) {
+  const key = taskKey(task);
+  saveOrder([...orderedApproved(tk.tasks || []).map(taskKey).filter(item => item !== key), key]);
+}
+async function refreshTasks() {
+  await loadWorkbench();
+}
+
+function canUnreject(task) {
+  return task.status === "todo" && !task.archived && ["draft", "review"].includes(task.returned_from);
+}
+function returnToast(message, tasks, level = "info") {
+  const eligible = tasks.filter(canUnreject);
+  const undo = eligible.length ? button("撤销", event => {
+    if (eligible.length === 1) return taskAction(eligible[0], "unreject", event.currentTarget);
+    return changeSelectedTasks(eligible.map(item => ({kind: "task", item})), "unreject", "撤销退回", event.currentTarget);
+  }, "toast-action") : null;
+  toast(message, level, undo, undo ? 8000 : 3000);
+}
+function askFeedback(task, actionName, title) {
+  const reopening = actionName === "reopen";
+  const label = reopening ? "重新打开" : "退回重新规划";
+  const text = autoGrow(el("textarea", {placeholder: reopening ? "请填写重新打开的原因" : "写给规划者的修改意见（可选）",
+    "aria-label": reopening ? "重新打开意见" : "退回意见"}));
+  const uploads = new Set();
+  attachFeedbackImages(text, [{task, name: actionName}], uploads);
+  const submit = button(label, event => {
+    if (uploads.size) return dialogError(new Error("请等图片上传完成后再提交"));
+    if (reopening && !text.value.trim()) return dialogError(new Error("请写明重新打开的原因"));
+    action(event.currentTarget, async () => {
+      const saved = await api("/tasks/action", "POST", {project_id: task.project_id, task_id: task.id, action: actionName, feedback: text.value});
+      $("dialog").close();
+      await refreshTasks();
+      returnToast(task.id + (reopening ? " 已回到待确认" : " 已回到待规划"), [{...task, ...saved}]);
+    }, dialogError);
+  }, "primary", {"data-save": "", title: saveHint(label)});
+  dialog(title, notice(task.id + " · " + task.title), field(reopening ? "重新打开意见" : "退回意见（可选）", text),
+    el("div", {class: "form-actions"}, button("取消", () => $("dialog").close()), submit));
+}
+
+const taskActionLabels = {
+  plan: "复制规划提示词", repeatPlan: "再次复制规划提示词", unplan: "撤回规划", approve: "批准", approveCopy: "批准并复制执行提示词", execute: "复制执行提示词",
+  repeat: "再次复制执行提示词", edit: "编辑", reject: "退回重新规划", unreject: "撤销退回", withdraw: "撤回批准",
+  undispatch: "撤回派发", redispatch: "中止并重新派发", halt: "中止", accept: "审核通过", start_review: "开始审核", stop_review: "结束审核", archive: "存档", unarchive: "取消存档",
+  reopen: "重新打开", close: "放弃", toTodo: "转回待办",
+};
+const taskActionIcons = {plan: "⧉", repeatPlan: "⧉", approve: "✓", approveCopy: "⧉", execute: "⧉", repeat: "⧉", accept: "✓✓", archive: "↓", unarchive: "↑"};
+function taskNextActions(task) {
+  const names = task.archived ? ["unarchive"] : ({
+    todo: [...(canUnreject(task) ? ["unreject"] : []), "plan", "edit", "approve", ...(canRestoreTodo(task) ? ["toTodo"] : []), "close"],
+    planning: ["repeatPlan", "unplan", "close"],
+    draft: ["approve", "approveCopy", "plan", "edit", "reject", "close"],
+    approved: ["execute", "withdraw", "close"],
+    queued: ["repeat", "undispatch", "close"],
+    "in-progress": ["redispatch", "halt", "close"],
+    blocked: ["approve", "approveCopy", "plan", "edit", "reject", "close"],
+    review: task.review_delivery ? ["start_review", "reject"] : ["start_review", "accept", "reject"],
+    reviewing: ["accept", "reject", "stop_review"],
+    done: ["archive", "reopen"],
+    closed: ["archive", "reopen"],
+  }[task.status] || []);
+  return names.filter(name => name !== "edit" || task.editable).map((name, index) => ({
+    name, label: name === "toTodo" ? taskActionLabels.toTodo + "（1）" : name === "approve" && task.status === "blocked" ? "重新批准" :
+      task.review_group && groupActionLabels[name] || taskActionLabels[name],
+    kind: name === "close" ? "danger" : index === 0 && task.status !== "in-progress" ? "primary" : "normal",
+    icon: taskActionIcons[name], title: task.status === "in-progress" ? "请先确认执行者已经停止" : null,
+  }));
+}
+// Tasks in one 组合审核 share a temporary branch, so their actions apply to the whole group.
+const groupActionLabels = {accept: "一起通过", stop_review: "一起结束", reject: "退回（整组结束）"};
+function taskGroupMarker(task) {
+  if (!task.review_group || task.status !== "reviewing") return null;
+  return el("span", {class: "task-group-mark", title: "组合审核 " + task.review_group}, "组 " + task.review_group.replace(/^review\//, ""));
+}
+function runNextTaskAction(task, {name, label}, control = null) {
+  if (["plan", "repeatPlan"].includes(name)) {
+    return action(control, async () => {
+      const key = taskKey(task);
+      const changed = planningFeedbackChanged.delete(key);
+      try { await showTaskPrompt("planner", [task]); }
+      catch (error) {
+        if (changed) planningFeedbackChanged.add(key);
+        throw error;
+      }
+    });
+  }
+  if (name === "execute" || name === "repeat") return copySingleTaskPrompt(task, "executor", control);
+  if (name === "approveCopy") return executeBoardItems([{kind: "task", item: task}], control, name);
+  if (name === "toTodo") return convertBoardItems([{kind: "task", item: task}], "todo", control);
+  return runTaskAction(task, name, label, control);
+}
+// 审核通过 merges without asking: a conflict leaves the task in review with 「退回解决冲突」.
+function conflictFeedback(task) {
+  const branch = task.review_conflict_branch;
+  return "合并到 " + branch + " 有冲突的文件：" + task.review_conflict_files.join("、") +
+    "\n请把任务分支 rebase 到最新的 " + branch + "（不要 merge），解决冲突、重新验证后重新交付";
+}
+
+async function runTaskAction(task, name, label, control = null) {
+  if (name === "reject" || name === "reopen") {
+    // On the board the comment is typed in the task's own panel.
+    if (["home", "board"].includes(view) && await openTaskInline(task, "view")) {
+      wb.editing.feedback = {name, label};
+      renderWorkbench();
+      $(view + "-view").querySelector(".task-panel [data-focus]")?.focus();
+    } else askFeedback(task, name, label + "任务");
+  } else if (name === "edit") editTask(task);
+  else if (name === "close") {
+    if (await askConfirm({title: "放弃任务", message: "放弃任务「" + task.title + "」？" + (task.status === "in-progress" ? "请先确认执行者已经停止。" : "") + "之后可在「已放弃」列中重新打开。", confirmLabel: "放弃任务", danger: true})) {
+      taskAction(task, name, control);
+    }
+  } else taskAction(task, name, control);
+}
+
+// Single click shows a task in place, double click edits it there (see taskPanel).
+function openTask(task) {
+  openTaskInline(task, "view");
+}
+function editTask(task) {
+  if (!task.editable || task.archived) {
+    toast("「" + (task.archived ? "存档" : taskLabels[task.status]) + "」的任务不能编辑，先拖回待确认", "warning");
+    return;
+  }
+  openTaskInline(task, "edit");
+}
+function openTaskInline(task, mode, toggle = false) {
+  return openInline("task", taskKey(task), taskEditorValues(task), mode, toggle);
+}
+
+const dependencyEditable = new Set(["todo", "draft", "approved", "queued", "blocked"]);
+function canRemoveDependencies(task) {
+  return !task.archived && dependencyEditable.has(task.status) && Boolean(task.dependencies?.length);
+}
+function focusDependency(task, dep) {
+  const target = {project_id: task.project_id, id: dep.id};
+  const key = boardItemKey("task", target);
+  const row = $(view + "-view").querySelector(`.task-row[data-key="${CSS.escape(key)}"], .task-card[data-key="${CSS.escape(key)}"]`);
+  if (!row || !row.getClientRects().length) return toast(dep.status ? "当前看板中未显示 " + dep.id : dep.id + " 依赖不存在");
+  row.scrollIntoView({block: "nearest", inline: "nearest"});
+  row.focus({preventScroll: true});
+  row.classList.add("task-created-highlight");
+  setTimeout(() => row.classList.remove("task-created-highlight"), 1600);
+}
+function taskDependencyMarkers(task) {
+  return (task.dependencies || []).filter(dep => !dep.satisfied).map(dep => {
+    const title = [dep.returned ? "前置任务 " + dep.id + " 已退回" : dep.id, dep.title, dep.label].filter(Boolean).join(" · ");
+    return button("等 " + dep.id + (dep.returned ? " · 已退回" : ""), event => {
+      event.stopPropagation();
+      focusDependency(task, dep);
+    }, "task-dependency-marker", {title, "aria-label": title});
+  });
+}
+function removeDependencies(task, control = null, after = null, cancel = null) {
+  const submit = (ids, trigger, fromDialog) => action(trigger, async () => {
+    await api("/tasks/dependencies/remove", "POST", {...taskRef(task), dependencies: ids});
+    if (fromDialog) $("dialog").close();
+    await refreshTasks();
+    toast("已解除 " + ids.length + " 项依赖");
+    if (after) await after();
+  }, fromDialog ? dialogError : undefined);
+  if (task.dependencies.length === 1) return submit([task.dependencies[0].id], control, false);
+  const selected = new Set();
+  const confirm = button("解除选中依赖", event => submit([...selected], event.currentTarget, true),
+    "primary", {disabled: true, "data-save": ""});
+  const list = el("ul", {class: "folder-summary"}, task.dependencies.map(dep => {
+    const [label, box] = checks([dep.id, dep.title, dep.label].filter(Boolean).join(" · "), false);
+    box.addEventListener("change", () => {
+      if (box.checked) selected.add(dep.id);
+      else selected.delete(dep.id);
+      confirm.disabled = !selected.size;
+    });
+    return el("li", {}, label);
+  }));
+  dialog("解除 " + task.id + " 的依赖", list, el("div", {class: "form-actions"},
+    button("取消", () => { if (cancel) cancel(); else $("dialog").close(); }, "outline"), confirm));
+}
+function dependencyRemoveButton(task, after = null, cancel = null) {
+  return button("解除依赖", event => {
+    event.stopPropagation();
+    removeDependencies(task, event.currentTarget, after, cancel);
+  }, "outline");
+}
+function taskActions(task) {
+  const actions = taskNextActions(task);
+  const controls = actions.map(item => button(item.label, event => {
+    event.stopPropagation();
+    runNextTaskAction(task, item, event.currentTarget);
+  }, item.name === "repeatPlan" && planningFeedbackChanged.has(taskKey(task)) ? "primary task-feedback-recopy" :
+    item.kind === "primary" ? "primary" : item.kind === "danger" ? "outline task-danger-action" : "outline", {title: item.title}));
+  if (task.status === "in-progress") controls.unshift(el("span", {class: "todo-meta"}, "AI 正在处理"));
+  const checkout = task.status === "reviewing" && task.review_base ? task.review_delivery : task.review_checkout;
+  if (task.status === "reviewing" && task.review_group) {
+    const members = (tk.tasks || []).filter(other => other.project_id === task.project_id &&
+      other.review_group === task.review_group && other.status === "reviewing").map(other => other.id);
+    controls.unshift(el("span", {class: "todo-meta"}, "正在组合审核：" + task.review_group + "，同组 " + members.join("、")));
+  } else if (task.status === "reviewing" && task.review_base && checkout) {
+    controls.unshift(el("span", {class: "todo-meta"}, "正在审核：" + checkout.branch + "@" + checkout.commit));
+  }
+  if (["review", "reviewing"].includes(task.status) && !task.archived && task.review_conflict_files?.length) {
+    controls.unshift(el("span", {class: "task-review-conflict"},
+      "合并到 " + task.review_conflict_branch + " 有冲突：" + task.review_conflict_files.join("、")),
+    button("退回解决冲突", event => {
+      event.stopPropagation();
+      taskAction(task, "reject", event.currentTarget, conflictFeedback(task));
+    }, "primary"));
+  }
+  if (!task.archived && ["review", "reviewing"].includes(task.status) && checkout) {
+    controls.unshift(button("用 VS Code 打开验收版本", event => {
+      event.stopPropagation();
+      action(event.currentTarget, () => api("/tasks/open-review", "POST", {
+        project_id: task.project_id, task_id: task.id,
+      }));
+    }, "outline", {title: checkout.branch + " · " + checkout.commit}));
+  }
+  if (canRemoveDependencies(task)) controls.push(dependencyRemoveButton(task));
+  return controls;
+}
+// The task detail shown in place (board rows and the 按状态 side panel). It reads and writes the
+// open editor in wb.editing: mode "view" shows the text, mode "edit" shows fields (editable states
+// only), and feedback shows the comment box for 退回修改 / 重新打开. Redraws keep unsaved text.
+// The status pill appears once, in the title line: the board row above the panel, or the panel's
+// own heading when it stands alone (withTitle, the 按状态 side panel).
+async function uploadImage(file, {kind, projectId, id, feedbackAction}) {
+  const form = new FormData();
+  form.set("project_id", projectId);
+  form.set(kind === "task" ? "task_id" : "todo_id", id);
+  if (feedbackAction) form.set("feedback_action", feedbackAction);
+  form.set("image", file);
+  const {path} = await api(imageEndpoint(kind), "POST", form);
+  return path;
+}
+
+function withoutLegacyImageMarkers(text) {
+  return text.replace(/[⁢-⁤]/g, "");
+}
+
+function attachImageInput(control, options) {
+  control.value = withoutLegacyImageMarkers(control.value);
+  const {currentControl, uploads, uploadFile = file => uploadImage(file, options)} = options;
+  control.addEventListener("contextmenu", event => event.stopPropagation());
+  const upload = async event => {
+    const transfer = event.clipboardData || event.dataTransfer;
+    const files = [...(transfer?.files || [])];
+    if (!files.length) return;
+    event.preventDefault();
+    for (const file of files) {
+      const target = currentControl();
+      if (!target) return;
+      let marker;
+      do {
+        marker = "（图片上传中 " + ++taskImageUploadSequence + "…）";
+      } while (target.value.includes(marker));
+      target.setRangeText(marker, target.selectionStart, target.selectionEnd, "end");
+      target.dispatchEvent(new Event("input", {bubbles: true}));
+      uploads.add(marker);
+      let reference = "";
+      try {
+        if (file.size > 10 * 1024 * 1024) throw new Error("图片不能超过 10 MB");
+        reference = "![图片](" + await uploadFile(file) + ")";
+      } catch (error) {
+        toast(error.message, "error");
+      } finally {
+        uploads.delete(marker);
+        const field = currentControl();
+        const offset = field?.value.indexOf(marker) ?? -1;
+        if (offset >= 0) {
+          field.setRangeText(reference, offset, offset + marker.length, "preserve");
+          field.dispatchEvent(new Event("input", {bubbles: true}));
+        }
+      }
+    }
+  };
+  control.addEventListener("paste", upload);
+  control.addEventListener("dragover", event => {
+    if (event.dataTransfer.types.includes("Files")) event.preventDefault();
+  });
+  control.addEventListener("drop", upload);
+}
+
+let taskImageUploadSequence = 0;
+
+function imageEndpoint(kind) {
+  return kind === "task" ? "/tasks/image" : "/project-todos/image";
+}
+
+function attachFeedbackImages(control, moves, uploads,
+  currentControl = () => control.isConnected ? control : null) {
+  const batchPaths = new Map();
+  attachImageInput(control, {uploads, currentControl, uploadFile: async file => {
+    const paths = new Map();
+    for (const {task, name} of moves) {
+      const path = await uploadImage(file, {kind: "task", projectId: task.project_id, id: task.id, feedbackAction: name});
+      paths.set(taskKey(task), path);
+    }
+    const firstPath = paths.values().next().value;
+    batchPaths.set(firstPath, paths);
+    return firstPath;
+  }});
+  return (task, text) => text.replace(/(!\[[^\]]*\]\()([^\s)]+)\)/g,
+    (reference, prefix, path) => {
+      const target = batchPaths.get(path)?.get(taskKey(task));
+      return target ? prefix + target + ")" : reference;
+    });
+}
+
+function askBatchFeedback(title, moves, reopening, apply) {
+  const label = reopening ? "重新打开意见" : "退回意见";
+  const input = autoGrow(el("textarea", {"aria-label": label}));
+  const uploads = new Set();
+  const feedbackFor = attachFeedbackImages(input, moves, uploads);
+  dialog(title, field(label + (reopening ? "" : "（可选）"), input),
+    el("div", {class: "form-actions"}, button("取消", () => $("dialog").close()),
+      button("确认", () => {
+        if (uploads.size) return dialogError(new Error("请等图片上传完成后再提交"));
+        const text = input.value;
+        if (reopening && !text.trim()) return dialogError(new Error("请写明重新打开的原因"));
+        $("dialog").close();
+        apply(task => feedbackFor(task, text));
+      }, "primary", {"data-save": ""})));
+}
+
+function taskMarkdown(text, task) {
+  return withPathLinks(imageMarkdown(text, "task", task, {paths: true}), task);
+}
+// Paths in task text open on this computer: folders in Explorer, files with their default program.
+function withPathLinks(content, task) {
+  content.addEventListener("click", event => {
+    const link = event.target.closest?.(".md-path");
+    if (!link) return;
+    event.preventDefault();
+    event.stopPropagation();
+    api("/tasks/open-path", "POST", {project_id: task.project_id, task_id: task.id,
+      path: link.dataset.path, base: link.dataset.base || ""})
+      .then(result => toast((result.opened === "selected" ? "已在资源管理器中选中 " : "已打开 ") + result.path))
+      .catch(error => toast(error.message, "error"));
+  });
+  return content;
+}
+
+// 与 web/app.py 的 IMAGE_NAME、IMAGE_IDS 保持一致：允许其他任务的图片和执行者自己命名的文件
+const imageFolders = {task: ["assets", /^T\d{6}-\d{2,3}$/], todo: ["todo-assets", /^[1-9]\d*$/]};
+const imageFileName = /^(?!\.)[\p{L}\p{N}_.-]+\.(?:png|jpe?g|gif|webp)$/iu;
+
+function imageMarkdownUrl(kind, item, path) {
+  const [directory, idPattern] = imageFolders[kind];
+  const [folder, id, name, extra] = path.split("/");
+  if (folder !== directory || !idPattern.test(id || "") || extra !== undefined ||
+      !name || name.length > 100 || !imageFileName.test(name)) return null;
+  return "/api" + imageEndpoint(kind) + "?" + new URLSearchParams({project_id: item.project_id, path});
+}
+
+function imageMarkdown(text, kind, item, options = {}) {
+  const content = markdown(withoutLegacyImageMarkers(text), path => imageMarkdownUrl(kind, item, path), options);
+  content.addEventListener("error", event => {
+    const thumbnail = event.target.closest?.(".md-image");
+    if (thumbnail) thumbnail.replaceWith(el("span", {class: "muted"}, "图片不存在"));
+  }, true);
+  content.addEventListener("click", event => {
+    const image = event.target.closest(".md-image")?.querySelector("img");
+    if (!image) return;
+    event.stopPropagation();
+    const preview = el("dialog", {class: "task-image-preview", "aria-label": "大图查看"},
+      button("关闭", () => preview.close(), "outline"),
+      el("img", {src: image.src, alt: image.alt}));
+    preview.addEventListener("click", event => { if (event.target === preview) preview.close(); });
+    preview.addEventListener("close", () => preview.remove(), {once: true});
+    document.body.append(preview);
+    preview.showModal();
+  });
+  return content;
+}
+
+const planningFeedbackChanged = new Set();
+
+async function saveTaskFeedback(task, entry, text, close = null) {
+  const saved = await api("/tasks/feedback", "PUT", {...taskRef(task), entry_id: entry?.id ?? null, text});
+  const planning = saved.status === "planning";
+  if (planning) planningFeedbackChanged.add(taskKey(task));
+  close?.();
+  const message = planning ? "已保存。规划提示词已复制过，如规划者已开始，请重新复制规划提示词" : "已保存";
+  toast(message, "success", null, planning ? 9000 : 3000);
+  await refreshTasks().catch(error => toast("已保存，刷新失败：" + error.message, "warning"));
+}
+
+async function deleteTaskFeedback(task, entry, control) {
+  if (!await askConfirm({title: "删除审核意见", message: "确定删除这条审核意见？",
+    confirmLabel: "删除", danger: true})) return;
+  return action(control, () => saveTaskFeedback(task, entry, ""));
+}
+
+function openTaskFeedbackEditor(task, entry = null) {
+  const modal = $("dialog");
+  const editor = el("textarea", {rows: 6, "aria-label": "审核意见"}, entry?.text ?? "");
+  const uploads = new Set();
+  attachImageInput(editor, {kind: "task", projectId: task.project_id, id: task.id, feedbackAction: "edit", uploads,
+    currentControl: () => modal.open && editor.isConnected ? editor : null});
+  const save = button("保存", event => action(event.currentTarget, async () => {
+    if (uploads.size) throw new Error("请等图片上传完成后再保存");
+    const text = editor.value;
+    if (!text.trim()) {
+      if (!entry) throw new Error("请填写补充审核意见");
+      if (!await askConfirm({title: "删除审核意见", message: "正文为空，确定删除这条审核意见？",
+        confirmLabel: "删除", danger: true})) return;
+    }
+    await saveTaskFeedback(task, entry, text, () => modal.close());
+  }, dialogError), "primary", {"data-save": ""});
+  dialog((entry ? "编辑审核意见 · " : "补充审核意见 · ") + task.id, field("审核意见", editor),
+    el("div", {class: "form-actions"}, button("取消", () => requestDialogClose(modal), "outline"), save));
+  editor.focus();
+}
+
+function taskFeedbackSection(task) {
+  const entries = task.feedback_entries || [];
+  const legacy = task.feedback_unparsed ?? (entries.length ? "" : task.sections["审核意见"]);
+  if (!entries.length && !legacy && !task.feedback_editable) return null;
+  const rows = entries.map(entry => {
+    const edit = () => openTaskFeedbackEditor(task, entry);
+    const content = taskMarkdown(entry.text, task);
+    const controls = task.feedback_editable ? el("div", {class: "task-feedback-controls"},
+      button("编辑", edit, "plain"),
+      button("删除", event => deleteTaskFeedback(task, entry, event.currentTarget), "plain task-feedback-delete")) : null;
+    const header = el("div", {class: "task-feedback-header"},
+      el("span", {class: "todo-meta"}, entry.prefix), controls);
+    const row = el("li", {class: "task-feedback-entry"}, header, content);
+    if (task.feedback_editable) {
+      content.addEventListener("dblclick", event => {
+        if (event.target.closest("a, button, .md-image")) return;
+        event.stopPropagation();
+        edit();
+      });
+      row.addEventListener("contextmenu", event => {
+        event.stopPropagation();
+        showContextMenu(event, [{label: "编辑审核意见", run: edit},
+          {label: "删除审核意见", run: () => deleteTaskFeedback(task, entry)}]);
+      });
+    }
+    return row;
+  });
+  return el("section", {class: "task-section task-feedback"}, el("h3", {}, "审核意见"),
+    legacy ? taskMarkdown(legacy, task) : null, rows.length ? el("ul", {}, rows) : null,
+    task.feedback_editable ? button("补充审核意见", () => openTaskFeedbackEditor(task), "outline") : null);
+}
+
+function taskPanel(task, redraw, {withTitle = false} = {}) {
+  const editing = wb.editing;
+  const editMode = editing.mode === "edit" && task.editable && !task.archived;
+  const uploads = editMode ? (editing.imageUploads ??= new Set()) : null;
+  const heading = withTitle ? el("header", {class: "task-panel-head"}, taskPill(task.status),
+    task.archived ? taskPill("archived") : null,
+    editMode ? inlineTitleInput("任务标题") : el("h3", {}, task.title), el("span", {class: "todo-meta"}, task.id, taskDispatchMarker(task))) : null;
+  const meta = el("div", {class: "task-meta"}, withTitle ? el("span", {}, task.project_name) : null,
+    task.author ? el("span", {}, "规划：" + task.author) : null,
+    task.executor ? el("span", {}, "执行：" + task.executor) : null,
+    editMode ? el("label", {class: "task-depends-input"}, "依赖：",
+      editorInput("depends", {placeholder: "任务编号（可选）", "aria-label": "依赖"})) :
+      task.depends ? el("span", {}, "依赖：" + task.depends) : null);
+  const summary = task.sections["执行总结"];
+  const record = task.sections["执行记录"];
+  const summarySection = summary
+    ? el("section", {class: "task-section task-execution-summary"}, el("h3", {}, "执行总结"), taskMarkdown(summary, task))
+    : record ? el("p", {class: "task-execution-summary-hint"}, "尚无执行总结，见下方执行记录") : null;
+  const recordSection = record ? el("details", {class: "task-section task-execution-record", open: ""},
+    el("summary", {}, "执行记录"), taskMarkdown(record, task)) : null;
+  const core = new Map([["目标", "goal"], ["完成标准", "criteria"], ["说明", "notes"]]);
+  const shown = [...[...core.keys()].map(name => [name, task.sections[name] || ""]),
+    ...Object.entries(task.sections).filter(([name, text]) => text && !["执行总结", "阻塞", "执行记录", "审核意见"].includes(name) && !core.has(name))];
+  const sections = shown.map(([name, text]) => {
+    const content = editMode && core.has(name)
+      ? editorInput(core.get(name), {class: "task-section-input", "aria-label": name}, true)
+      : text ? taskMarkdown(text, task) : el("p", {class: "task-empty"}, task.editable ? "未填写，双击这里或点「编辑」补充" : "未填写");
+    if (content.matches("textarea")) {
+      content.rows = 1;
+      attachImageInput(content, {kind: "task", projectId: task.project_id, id: task.id, uploads, currentControl: () => {
+        if (wb.editing !== editing || editing.mode !== "edit") return null;
+        return content.isConnected ? content : document.querySelector('.task-section-input[aria-label="' + name + '"]');
+      }});
+    }
+    return el("section", {class: "task-section"}, el("h3", {}, name), content);
+  });
+  const dismissFeedback = () => {
+    Object.assign(editing, {feedback: null, dirty: false});
+    editing.values.feedback = "";
+    redraw();
+  };
+  let actions;
+  if (editing.feedback) {
+    const feedback = editing.feedback;
+    const {name, label} = feedback;
+    const feedbackUploads = feedback.imageUploads ??= new Set();
+    const text = editorInput("feedback", {class: "task-feedback-input", "data-focus": "", placeholder: name === "reject" ? "写给规划者的修改意见（可选）" : "请填写重新打开的原因",
+      "aria-label": name === "reject" ? "退回意见" : "重新打开意见"}, true);
+    attachFeedbackImages(text, [{task, name}], feedbackUploads, () => {
+      if (wb.editing !== editing || editing.feedback !== feedback) return null;
+      return text.isConnected ? text : document.querySelector(".task-feedback-input");
+    });
+    const confirm = button("确认" + label, event => {
+      if (feedbackUploads.size) return toast("请等图片上传完成后再提交", "warning");
+      if (name === "reopen" && !editing.values.feedback?.trim()) return toast("请写明重新打开的原因", "warning");
+      action(event.currentTarget, async () => {
+        const saved = await api("/tasks/action", "POST", {project_id: task.project_id, task_id: task.id, action: name,
+          feedback: editing.values.feedback});
+        if (wb.editing === editing && editing.feedback === feedback) {
+          Object.assign(editing, {feedback: null, dirty: false, mode: "view"});
+          editing.values.feedback = "";
+        }
+        await refreshTasks();
+        returnToast(task.id + (name === "reject" ? " 已回到待规划" : " 已回到待确认"), [{...task, ...saved}]);
+      });
+    }, "primary", {"data-save": "", title: saveHint("确认" + label)});
+    actions = [field(name === "reject" ? "退回意见（可选）" : "重新打开意见", text), el("div", {class: "form-actions"},
+      button("取消" + label, dismissFeedback, "outline", {"data-cancel": ""}),
+      confirm)];
+  } else if (editMode) {
+    const save = button("保存", event => action(event.currentTarget, async () => {
+      if (uploads.size) return toast("请等图片上传完成后再保存", "warning");
+      const {title, goal, criteria, notes, depends} = wb.editing.values;
+      const saved = await api("/tasks/edit", "POST", {project_id: task.project_id, task_id: task.id, title, goal, criteria, notes, depends});
+      await showSavedBoardItem(taskEditorValues(saved));
+    }), "primary", {"data-save": "", title: saveHint()});
+    actions = el("div", {class: "form-actions task-panel-actions"},
+      button("取消", () => leaveEditMode(), "outline", {"data-cancel": ""}), save);
+  } else {
+    const controls = taskActions(task);
+    const calendarActions = task.status === "done" ? calendarRecordMenu(calendarSourceKey(task, "task")) : [];
+    actions = el("div", {class: "form-actions task-panel-actions"},
+      ...calendarActions.map(entry => button(entry.label, entry.run, "outline")),
+      controls.filter(control => !control.classList.contains("task-danger-action")),
+      el("span", {class: "spacer"}),
+      button("收起", () => closeEditor(), "outline", {"data-cancel": "", title: "也可以再次单击或按 Esc"}),
+      controls.filter(control => control.classList.contains("task-danger-action")));
+  }
+  const active = editMode || editing.feedback;
+  const panel = el("div", {class: "board-editor task-panel" + (active ? " editing" : ""), ...(active ? {"data-editor": ""} : {}),
+    tabindex: "-1"}, heading, actions, taskBlockPanel(task), meta, summarySection, sections, taskFeedbackSection(task), recordSection, el("p", {class: "open-path"}, task.file));
+  panel.addEventListener("keydown", async event => {
+    if (event.key !== "Escape" || event.isComposing) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!editing.feedback) return closeEditor();
+    if (!editing.dirty || await confirmDiscard()) dismissFeedback();
+  });
+  panel.addEventListener("contextmenu", event => event.stopPropagation());
+  if (!active && task.editable && !task.archived) editOnDouble(panel, () => editTask(task));
+  else panel.addEventListener("dblclick", event => event.stopPropagation());
+  return panel;
+}
+function taskEditorValues(task) {
+  return {title: task.title, goal: task.sections["目标"] || "", criteria: task.sections["完成标准"] || "",
+    notes: task.sections["说明"] || "", depends: task.depends || "", feedback: ""};
+}
+
+
+// Right-click menu, styled like a macOS context menu.
+function closeContextMenu() {
+  document.querySelector(".context-menu")?.remove();
+}
+function showContextMenu(event, items) {
+  event.preventDefault();
+  closeContextMenu();
+  const menu = el("div", {class: "context-menu", role: "menu"}, items.map(item => item === "-" ? el("hr") :
+    el("button", {type: "button", role: "menuitem", class: item.danger ? "danger-item" : item.primary ? "primary-item" : "", disabled: item.disabled || null, title: item.title || null,
+      onclick: () => { closeContextMenu(); item.run(); }},
+    item.dot ? el("i", {class: "dot state-" + item.dot, "aria-hidden": "true"}) : null,
+    item.icon ? el("span", {class: "task-action-icon", "aria-hidden": "true"}, item.icon) : null, item.label)));
+  document.body.append(menu);
+  const {width, height} = menu.getBoundingClientRect();
+  menu.style.left = Math.min(event.clientX, innerWidth - width - 8) + "px";
+  menu.style.top = Math.min(event.clientY, innerHeight - height - 8) + "px";
+  menu.querySelector("button:not([disabled])")?.focus();
+}
+addEventListener("pointerdown", event => { if (!event.target.closest(".context-menu")) closeContextMenu(); }, true);
+addEventListener("keydown", event => { if (event.key === "Escape") closeContextMenu(); });
+addEventListener("scroll", closeContextMenu, true);
+addEventListener("blur", closeContextMenu);
+
+function selectedBoardTitles() {
+  return boardSelectedItems();
+}
+async function copyBoardTitles(selected, includeId) {
+  const text = selected.map(({kind, item}) =>
+    includeId ? (kind === "todo" ? "待办 #" + item.id : item.id) + " " + item.title : item.title
+  ).join("\n");
+  try {
+    await navigator.clipboard.writeText(text);
+    toast("已复制 " + selected.length + " 个标题");
+  } catch {
+    toast(text);
+  }
+}
+function boardTitleMenu(selected) {
+  return [
+    {label: "复制标题", run: () => copyBoardTitles(selected, false)},
+    {label: "复制编号和标题", run: () => copyBoardTitles(selected, true)},
+  ];
+}
+function taskMenu(event, task) {
+  if (view === "board") {
+    pickContextRow(event.target.closest(".task-card, .task-row"));
+    const selected = selectedBoardTitles();
+    if (selected.length > 1) return showBoardBatchMenu(event, selected);
+  }
+  const next = taskNextActions(task);
+  const item = action => ({label: action.label, primary: action.kind === "primary", danger: action.kind === "danger",
+    icon: action.kind === "primary" ? action.icon : null, title: action.title, run: () => runNextTaskAction(task, action)});
+  const statusActions = next.filter(action => action.name !== "edit" && action.kind !== "danger").map(item);
+  const openWith = app => action(null, async () => {
+    await api("/projects/" + task.project_id + "/open", "POST", {app});
+    toast("已打开 " + task.project_name);
+  });
+  showContextMenu(event, [
+    ...statusActions, ...(statusActions.length ? ["-"] : []),
+    {label: "展开详情", run: () => openTask(task)},
+    ...(task.status === "done" ? calendarRecordMenu(calendarSourceKey(task, "task")) : []),
+    ...next.filter(action => action.name === "edit").map(item),
+    "-",
+    {label: "用 VS Code 打开项目", run: () => openWith("code")},
+    {label: "在资源管理器中打开项目", run: () => openWith("explorer")},
+    ...(canRemoveDependencies(task) ? [{label: "解除依赖", run: () => removeDependencies(task)}] : []),
+    ...boardTitleMenu([{kind: "task", item: task}]),
+    {label: "复制任务文件路径", run: () => navigator.clipboard.writeText(task.file).then(() => toast("已复制路径"), () => toast(task.file))},
+    ...(next.some(action => action.kind === "danger") ? ["-", ...next.filter(action => action.kind === "danger").map(item)] : []),
+  ]);
+}
+function columnOf(task) {
+  return task.archived ? "archived" : task.status;
+}
+
+function orderedApproved(tasks) {
+  const rank = new Map(tk.order.map((key, index) => [key, index]));
+  return tasks.filter(task => task.status === "approved" && !task.archived)
+    .sort((a, b) => (rank.get(taskKey(a)) ?? 1e9) - (rank.get(taskKey(b)) ?? 1e9));
+}
+function saveOrder(keys) {
+  tk.order = keys;
+  localStorage.setItem("wb-task-order", JSON.stringify(keys));
+}
+
+
+const taskHint = "单击查看详情，Ctrl/⌘ 点选、Shift 连选，拖动可框选。按住 Alt 拖动可选中文字。";
+function prunePicked(keys) {
+  for (const key of tk.picked) if (!keys.has(key)) tk.picked.delete(key);
+  if (!keys.has(tk.anchor)) tk.anchor = null;
+}
+function paintPicked() {
+  paintProjectSelection();
+  const hint = document.querySelector(".tasks-toolbar .wb-hint");
+  if (hint) hint.textContent = tk.picked.size ? "已选 " + tk.picked.size + " 个任务 · 拖动任一张可一起移动 · Esc 取消" : taskHint;
+}
+function clearPicked() {
+  tk.picked.clear();
+  tk.anchor = null;
+  paintPicked();
+}
+function pickBoardItem(node, event, scope, selector, togglePlain) {
+  const key = node.dataset.key;
+  if (tk.anchor && isBoardProjectKey(tk.anchor) !== isBoardProjectKey(key)) tk.anchor = null;
+  for (const picked of tk.picked) {
+    if (isBoardProjectKey(picked) !== isBoardProjectKey(key)) tk.picked.delete(picked);
+  }
+  const toggle = event.ctrlKey || event.metaKey || togglePlain;
+  if (event.shiftKey) {
+    const keys = [...scope.querySelectorAll(selector)].map(item => item.dataset.key);
+    const start = keys.indexOf(tk.anchor), end = keys.indexOf(key);
+    if (start >= 0 && end >= 0) {
+      if (!event.ctrlKey && !event.metaKey) tk.picked.clear();
+      keys.slice(Math.min(start, end), Math.max(start, end) + 1).forEach(k => tk.picked.add(k));
+    } else {
+      tk.picked.add(key);
+      tk.anchor = key;
+    }
+  } else {
+    if (!toggle) tk.picked.clear();
+    if (toggle && tk.picked.has(key)) tk.picked.delete(key);
+    else tk.picked.add(key);
+    tk.anchor = key;
+  }
+  paintPicked();
+}
+function pickCard(card, event) {
+  pickBoardItem(card, event, card.parentNode, ".task-card", false);
+}
+function isBoardProjectKey(key) {
+  return key.startsWith("project:");
+}
+function boardMarquee(down, selector, projects = false) {
+  const target = down.target;
+  if (down.altKey && !down.button && !projects) {
+    const row = target.closest(selector);
+    if (row) {
+      row.classList.add("board-select-text");
+      addEventListener("pointerdown", () => row.classList.remove("board-select-text"), {capture: true, once: true});
+    }
+    return;
+  }
+  const control = target.closest("button,input,select,a,textarea,[draggable=true]");
+  if (down.button || busy || tk.dragging || wb.dragging || target.closest(".board-editor-row, .task-drawer") ||
+      (control && !control.matches(".todo-title"))) return;
+  const board = down.currentTarget instanceof Element ? down.currentTarget : $("board-view");
+  const initial = new Set(tk.picked);
+  const initialAnchor = tk.anchor;
+  const base = down.ctrlKey || down.metaKey ? [...initial].filter(key => isBoardProjectKey(key) === projects) : [];
+  const origin = {x: down.pageX, y: down.pageY};
+  const box = el("div", {class: "task-marquee"});
+  let pointer = {x: down.clientX, y: down.clientY};
+  let lastHit = null;
+  let frame = 0;
+  tk.dragging = true;
+
+  const paint = () => {
+    const x = pointer.x + scrollX, y = pointer.y + scrollY;
+    const left = Math.min(x, origin.x), top = Math.min(y, origin.y);
+    const right = Math.max(x, origin.x), bottom = Math.max(y, origin.y);
+    Object.assign(box.style, {left: left - scrollX + "px", top: top - scrollY + "px",
+      width: right - left + "px", height: bottom - top + "px"});
+    const hits = [...board.querySelectorAll(selector)].filter(row => {
+      const r = row.getBoundingClientRect();
+      return r.width && r.height && r.right + scrollX >= left && r.left + scrollX <= right &&
+        r.bottom + scrollY >= top && r.top + scrollY <= bottom;
+    }).map(row => row.dataset.key);
+    tk.picked = new Set([...base, ...hits]);
+    lastHit = y < origin.y ? hits[0] : hits.at(-1);
+    paintPicked();
+  };
+  const autoScroll = () => {
+    const step = pointer.y < 40 ? -14 : pointer.y > innerHeight - 40 ? 14 : 0;
+    if (step) {
+      const before = scrollY;
+      scrollBy(0, step);
+      if (before !== scrollY) paint();
+    }
+    frame = requestAnimationFrame(autoScroll);
+  };
+  const move = event => {
+    if (event.pointerId !== down.pointerId) return;
+    pointer = {x: event.clientX, y: event.clientY};
+    if (!box.isConnected) {
+      if (Math.hypot(pointer.x - down.clientX, pointer.y - down.clientY) < 5) return;
+      getSelection()?.removeAllRanges();
+      board.classList.add("marquee-active");
+      board.setPointerCapture(event.pointerId);
+      document.body.append(box);
+      frame = requestAnimationFrame(autoScroll);
+    }
+    event.preventDefault();
+    paint();
+  };
+  const swallowClick = event => {
+    if (!event.detail) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  };
+  const end = event => {
+    if (event.pointerId !== down.pointerId) return;
+    removeEventListener("pointermove", move);
+    removeEventListener("pointerup", end);
+    removeEventListener("pointercancel", end);
+    cancelAnimationFrame(frame);
+    if (event.type === "pointercancel") {
+      tk.picked = initial;
+      tk.anchor = initialAnchor;
+    } else if (box.isConnected) {
+      tk.anchor = lastHit || (base.includes(initialAnchor) ? initialAnchor : null);
+      document.addEventListener("click", swallowClick, true);
+      setTimeout(() => document.removeEventListener("click", swallowClick, true), 0);
+    } else if (!target.closest(selector + ", .board-rows, .project-head")) {
+      // A click on the page itself clears the selection, without affecting row clicks.
+      tk.picked.clear();
+      tk.anchor = null;
+    }
+    box.remove();
+    board.classList.remove("marquee-active");
+    tk.dragging = null;
+    paintPicked();
+  };
+  addEventListener("pointermove", move, {passive: false});
+  addEventListener("pointerup", end);
+  addEventListener("pointercancel", end);
+}
+function selectionSkipSummary(count, reasons = [], unit = "项") {
+  return count ? "，跳过 " + count + " " + unit + (reasons.length ? "（" + reasons.join("、") + "）" : "") : "";
+}
+function taskBlockInfo(task) {
+  if (task.status !== "blocked") return null;
+  const text = task.sections?.["阻塞"]?.trim();
+  if (text) {
+    const reason = text.match(/^- 原因[：:]\s*(.+)$/m)?.[1] || "";
+    return {heading: "阻塞", text, reason: reason.match(/^.*?[。！？](?=.|$)/)?.[0] || reason};
+  }
+  const entries = task.sections?.["执行记录"]?.trim().split(/\n(?=- )/) || [];
+  const fallback = entries.at(-1) || "";
+  return {heading: "阻塞原因（来自执行记录）", text: fallback,
+    reason: fallback.replace(/^- /, "").split("\n")[0].match(/^.*?[。！？]/)?.[0] ||
+      fallback.replace(/^- /, "").split("\n")[0], legacy: true};
+}
+
+function taskBlockPanel(task) {
+  const block = taskBlockInfo(task);
+  if (!block) return null;
+  return el("section", {class: "task-section task-block-panel"}, el("h3", {}, block.heading),
+    block.legacy ? el("p", {}, "执行者未写阻塞段落") : null,
+    block.text ? withPathLinks(markdown(block.text, null, {paths: true}), task) : null,
+    button("重新批准", event => runTaskAction(task, "approve", "重新批准", event.currentTarget), "outline"));
+}
+
+
+
+const taskPromptOptions = {
+  executor: {status: "approved", title: "执行提示词", label: "复制执行提示词", target: "要执行任务的 AI（如 Codex、Claude Code）"},
+  planner: {status: "todo", title: "规划提示词", label: "复制规划提示词", target: "要做规划的 AI（如 Claude、ChatGPT）"},
+};
+function canPlanTask(task) {
+  return !task.archived && ["todo", "planning", "draft", "blocked"].includes(task.status);
+}
+function currentTaskSelection() {
+  const rows = $("board-view").querySelectorAll(".board-selectable");
+  return [...rows].filter(row => tk.picked.has(row.dataset.key))
+    .map(row => row.boardItem.kind === "task" ? row.boardItem.item : null)
+    .filter(Boolean);
+}
+function taskDispatchMarker(task) {
+  if (task.status === "in-progress" && task.updated && Date.now() - Date.parse(task.updated) > 7200000) {
+    return el("span", {class: "task-dispatch-mark overdue", title: "超过 2 小时未更新，可中止并重新派发。请先确认执行者已经停止"},
+      "可能已中断");
+  }
+  if (!task.dispatched || !["planning", "queued", "in-progress"].includes(task.status)) return null;
+  const time = new Date(task.dispatched);
+  if (Number.isNaN(time.valueOf())) return null;
+  const planning = task.status === "planning";
+  const overdue = task.status !== "in-progress" && Date.now() - time > 7200000;
+  const label = new Intl.DateTimeFormat("zh-CN", {timeZone: "Asia/Shanghai", hour: "2-digit", minute: "2-digit", hourCycle: "h23"}).format(time);
+  return el("span", {class: "task-dispatch-mark" + (overdue ? " overdue" : ""),
+    title: overdue ? (planning ? "规划已超过 2 小时，可撤回规划" : "派发 2 小时未开始，可撤回派发") : null},
+    (planning ? "规划中 " : "已派发 ") + label);
+}
+function promptDependencyWarnings(tasks, after, cancel) {
+  const waiting = tasks.filter(task => task.waiting_on?.length);
+  return waiting.length ? el("div", {class: "task-prompt-dependencies"},
+    notice("以下 " + waiting.length + " 个任务依赖未满足，执行者会跳过", "alert"),
+    el("ul", {class: "folder-summary"}, waiting.map(task => el("li", {},
+      task.id + " " + task.title + " · 等 " + task.waiting_on.join("、"),
+      canRemoveDependencies(task) ? dependencyRemoveButton(task, after, cancel) : null)))) : null;
+}
+async function promptResult(title, prompt, target, summary = "", dispatched = 0, taskResults = []) {
+  const area = el("textarea", {class: "prompt-text", readonly: true, "aria-label": "提示词"});
+  area.value = prompt;
+  const waiting = title === taskPromptOptions.executor.title ? taskResults.filter(task => task.waiting_on?.length) : [];
+  const count = taskResults.length ? "（" + taskResults.length + " 个任务）" : "";
+  const show = () => dialog(title, notice("将提示词粘贴到" + target + "的对话中开始。" + summary),
+    promptDependencyWarnings(waiting, () => showTaskPrompt("executor", taskResults, [], summary), show),
+    area, el("div", {class: "form-actions"}, button("再次复制", copy), button("完成", () => $("dialog").close(), "primary")));
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(prompt);
+    } catch {
+      show();
+      area.focus();
+      area.select();
+      toast("请按 Ctrl+C 复制提示词" + summary, "warning");
+      return;
+    }
+    if ($("dialog").open) $("dialog").close();
+    const message = (dispatched ? "已派发 " + dispatched + " 个任务，" + title + "已复制" :
+      title + "已复制" + count + "，粘贴到 AI 即可") + summary;
+    const warning = waiting.length ? "。其中 " + waiting.length + " 个任务依赖未满足，执行者会跳过" : "";
+    toast(message + warning, waiting.length ? "warning" : "success", button(waiting.length ? "查看" : "查看提示词", show, "toast-action"), 4000);
+  };
+  await copy();
+}
+async function showTaskPrompt(mode, tasks, projects = [], summary = "") {
+  const config = taskPromptOptions[mode];
+  const body = mode === "planner" ? {project_ids: projects} : {};
+  if (tasks.length) body.tasks = tasks.map(taskRef);
+  const result = await api("/prompts/" + mode, "POST", body);
+  if (mode === "executor") {
+    const sent = new Set(result.tasks.map(taskKey));
+    saveOrder(tk.order.filter(key => !sent.has(key)));
+  }
+  await promptResult(config.title, result.prompt, config.target, summary, result.dispatched_count || 0, result.tasks);
+  await refreshTasks();
+}
+function copySingleTaskPrompt(task, mode, control = null) {
+  return action(control, () => showTaskPrompt(mode, [task]));
+}
+function promptChecklist(tasks, chosen, update) {
+  return el("ul", {class: "folder-summary"}, tasks.map(task => {
+    const key = taskKey(task);
+    const [label, box] = checks(task.project_name + " · " + task.id + " · " + task.title,
+      chosen.has(key), {"aria-label": task.title});
+    box.addEventListener("change", () => {
+      if (box.checked) chosen.add(key);
+      else chosen.delete(key);
+      update();
+    });
+    return el("li", {}, label);
+  }));
+}
+function projectChecklist(projects, chosen, update) {
+  return el("div", {class: "check-grid"}, projects.map(project => {
+    const [label, box] = checks(project.name, chosen.has(project.id), {value: project.id});
+    box.addEventListener("change", () => {
+      if (box.checked) chosen.add(project.id);
+      else chosen.delete(project.id);
+      update();
+    });
+    return label;
+  }));
+}
+async function openTaskPrompt(mode, starting = null) {
+  if (!tk.tasks) await loadTasks();
+  const config = taskPromptOptions[mode];
+  const selected = starting ?? currentTaskSelection();
+  const execution = mode === "executor" ? boardExecutionChoice(selected.map(item => ({kind: "task", item}))) : null;
+  if (execution?.approving) return executeBoardItems(selected.map(item => ({kind: "task", item})), null);
+  const eligible = task => mode === "planner" && selected.length ? canPlanTask(task) : columnOf(task) === config.status;
+  const list = mode === "executor" ? [...orderedApproved(tk.tasks), ...(execution?.tasks || []).filter(task => task.status === "queued")] : tk.tasks.filter(eligible);
+  const initial = selected.length ? execution?.tasks || selected.filter(eligible) : list;
+  const skipped = selectionSkipSummary(selected.length ? selected.length - initial.length : 0);
+  const chosen = new Set(initial.map(taskKey));
+  const projects = new Set();
+  const planning = mode === "planner";
+  const go = button("复制提示词", event => action(event.currentTarget, () => showTaskPrompt(mode,
+    list.filter(task => chosen.has(taskKey(task))), [...projects], skipped), dialogError), "primary", {"data-save": ""});
+  const warnings = el("div");
+  const show = () => dialog(config.title,
+    warnings,
+    list.length ? promptChecklist(list, chosen, update) : notice("没有" + taskLabels[config.status] + "的任务", "alert"),
+    planning ? el("details", {class: "wb-list"}, el("summary", {}, "另外和 AI 讨论这些项目的新任务（可选）"),
+      tk.projects.length ? projectChecklist(tk.projects, projects, update) : notice("没有活动项目")) : null,
+    el("div", {class: "form-actions"}, button("取消", () => $("dialog").close()), go));
+  const update = () => {
+    go.disabled = !chosen.size && !(planning && !list.length && projects.size);
+    if (planning) return;
+    const selected = (tk.tasks || []).filter(task => chosen.has(taskKey(task)));
+    const content = promptDependencyWarnings(selected, () => { update(); show(); }, show);
+    warnings.replaceChildren(...(content ? [content] : []));
+  };
+  update();
+  show();
+}
+function openExecutorPrompt() {
+  return openTaskPrompt("executor");
+}
+function openPlannerPrompt() {
+  return openTaskPrompt("planner");
+}
+async function revealCreatedTasks(tasks, {edit = false} = {}) {
+  if (view !== "board") return false;
+  const board = $("board-view");
+  let firstVisible = null;
+  for (const task of tasks) {
+    const key = boardItemKey("task", task);
+    const selector = `.task-row[data-key="${CSS.escape(key)}"], .task-card[data-key="${CSS.escape(key)}"]`;
+    let row = board.querySelector(selector);
+    if (!row?.getClientRects().length) continue;
+    if (edit) {
+      if (!await openTaskInline(task, "edit")) return false;
+      row = board.querySelector(selector);
+      const title = row.querySelector(".inline-title-input");
+      title?.setSelectionRange(title.value.length, title.value.length);
+    }
+    firstVisible ??= row;
+    row.classList.add("task-created-highlight");
+    setTimeout(() => row.classList.remove("task-created-highlight"), 1600);
+  }
+  firstVisible?.scrollIntoView({block: "nearest", inline: "nearest"});
+  return Boolean(firstVisible);
+}
+async function openNewTask(projectId = "", todo = null, editing = null) {
+  if (!tk.projects.length) await loadTasks();
+  const choices = tk.projects.some(entry => entry.id === projectId) || !editing ? tk.projects :
+    [...tk.projects, {id: editing.project_id, name: editing.project_name}];
+  const project = select(choices.map(entry => [entry.id, entry.name]), projectId || tk.project || tk.projects[0]?.id,
+    {"aria-label": "项目", disabled: Boolean(editing)});
+  const title = input("text", editing?.title || todo?.title || "", {placeholder: "一句话说明要做什么"});
+  const goal = el("textarea", {placeholder: "做完后要达到什么效果"});
+  const criteria = el("textarea", {placeholder: "怎样算完成，例如测试通过、页面可用"});
+  const notes = el("textarea", {placeholder: "背景、限制、参考资料（可选）"});
+  const depends = input("text", editing?.depends || "", {placeholder: "依赖的任务编号（可选）"});
+  const uploads = new Set();
+  if (todo?.notes) notes.value = todo.notes;
+  if (editing) {
+    goal.value = editing.sections["目标"] || "";
+    criteria.value = editing.sections["完成标准"] || "";
+    notes.value = editing.sections["说明"] || "";
+    for (const control of [goal, criteria, notes]) {
+      attachImageInput(control, {kind: "task", projectId: editing.project_id, id: editing.id, uploads,
+        currentControl: () => control.isConnected ? control : null});
+    }
+  }
+  const sectionValue = (control, name) => {
+    const original = editing.sections[name] || "";
+    return control.value === withoutLegacyImageMarkers(original) ? original : control.value;
+  };
+  const save = button(editing ? "保存修改" : "保存为待确认任务", event => action(event.currentTarget, async () => {
+    if (editing) {
+      if (uploads.size) return toast("请等图片上传完成后再保存", "warning");
+      await api("/tasks/edit", "POST", {project_id: editing.project_id, task_id: editing.id, title: title.value,
+        goal: sectionValue(goal, "目标"), criteria: sectionValue(criteria, "完成标准"),
+        notes: sectionValue(notes, "说明"), depends: depends.value});
+      $("dialog").close();
+      await refreshTasks();
+      toast("已更新 " + editing.id, "success");
+      return;
+    }
+    const task = await api("/projects/" + project.value + "/tasks", "POST", {title: title.value, goal: goal.value,
+      criteria: criteria.value, notes: notes.value, depends: depends.value, from_todo: todo?.id ?? null,
+      status: goal.value.trim() || criteria.value.trim() ? "draft" : "todo"});
+    $("dialog").close();
+    if (todo && view === "board") selectConvertedBoardItems("task", [task]);
+    await refreshTasks();
+    toast("已写入 " + task.id + (await revealCreatedTasks([task], {edit: !todo}) ? "" : "，当前筛选下不显示"));
+  }, dialogError), "primary", {"data-save": "", title: saveHint()});
+  dialog(editing ? "编辑 " + editing.id : todo ? "转为 Agent 任务" : "新建任务",
+    field("项目", project), field("标题", title), field("目标", goal), field("完成标准", criteria), field("说明", notes),
+    field("依赖", depends), editing ? null : notice("保存后在详情中粘贴图片。"),
+    notice("任务会写入项目目录下的 .workbench/tasks/，供 AI App 中的 Agent 读取。"),
+    el("div", {class: "form-actions"}, button("取消", () => $("dialog").close()), save));
+}
+
+function bindTasks() {
+  document.querySelectorAll("[data-view]").forEach(node => node.addEventListener("click", () => {
+    if (view !== "board") clearPicked();
+  }));
+  document.addEventListener("keydown", event => {
+    if (view === "board" && (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey &&
+        event.key.toLowerCase() === "c" && !getSelection()?.toString() &&
+        !event.target.closest("input:not([type=checkbox]),textarea,select,[contenteditable],dialog")) {
+      const selected = selectedBoardTitles();
+      if (selected.length) {
+        event.preventDefault();
+        copyBoardTitles(selected, true);
+      }
+    }
+    if (view === "board" && tk.picked.size && event.key === "Escape" &&
+        !event.target.closest("input:not([type=checkbox]),textarea,select,[contenteditable=true],dialog")) clearPicked();
+  });
+  $("tasks-new").addEventListener("click", () => openNewTask().catch(error => toast(error.message, "error")));
+}

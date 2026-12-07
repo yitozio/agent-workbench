@@ -1,0 +1,539 @@
+"use strict";
+
+let calendarMode = "week";
+let activeDay;
+let tableKind = "event";
+let todoPage = 1;
+let selectedCalendars = null;
+let calendarEntries = new Map();
+let calendarColors = new Map();
+let defaultCalendarId = "";
+
+const calendarModes = {day: "日", week: "周", month: "月"};
+const weekdays = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+const todoPageSize = 30;
+const calendarPalette = [
+  "#2563eb", "#15803d", "#a21caf", "#b45309", "#b91c1c", "#0f766e", "#6d28d9",
+  "#be185d", "#0369a1", "#586120", "#9a3412", "#475569", "#4d7c0f", "#4338ca",
+];
+
+function colorDistance(a, b) {
+  const left = Number.parseInt(a.slice(1), 16);
+  const right = Number.parseInt(b.slice(1), 16);
+  return Math.hypot(...[16, 8, 0].map(shift => ((left >> shift) & 255) - ((right >> shift) & 255)));
+}
+
+function assignCalendarColors(entries) {
+  const colors = new Map();
+  const used = new Set();
+  const separated = color => [...used].every(other => colorDistance(color, other) >= 48);
+  const ordered = [...entries.values()].sort((a, b) => a.id.localeCompare(b.id));
+  for (const entry of ordered) {
+    const color = entry.color?.toLowerCase();
+    if (/^#[0-9a-f]{6}$/.test(color) && colorDistance(color, "#ffffff") >= 100 && separated(color)) {
+      colors.set(entry.id, color);
+      used.add(color);
+    }
+  }
+  let generated = 0;
+  for (const {id} of ordered) {
+    if (colors.has(id)) continue;
+    const color = calendarPalette.find(separated) || calendarPalette.find(candidate => !used.has(candidate));
+    if (color) used.add(color);
+    colors.set(id, color || `hsl(${(generated++ * 137.508) % 360} 61% 42%)`);
+  }
+  return colors;
+}
+
+function eventCalendarId(item) {
+  return item.container_id || defaultCalendarId;
+}
+
+function eventCalendarColor(item) {
+  return calendarColors.get(eventCalendarId(item)) || calendarPalette[0];
+}
+
+function calendarIsSelected(id) {
+  return selectedCalendars === null || selectedCalendars.has(id);
+}
+
+function singleSelectedCalendar() {
+  return selectedCalendars?.size === 1 ? selectedCalendars.values().next().value : "";
+}
+
+function updateCalendarSelection() {
+  const count = selectedCalendars?.size;
+  const name = count === 1 ? calendarEntries.get(singleSelectedCalendar())?.name : null;
+  const toggle = $("calendar-picker-toggle");
+  toggle.textContent = "日历 · " +
+    (count === undefined ? "全部" : name || (count === 0 ? "未选择" : count + " 个"));
+  toggle.title = toggle.textContent;
+  $("calendar-select-all").disabled = !calendarEntries.size || selectedCalendars === null;
+  $("calendar-clear-selection").disabled = !calendarEntries.size || count === 0;
+  for (const checkbox of $("calendar-choices").querySelectorAll("input")) {
+    checkbox.checked = calendarIsSelected(checkbox.value);
+  }
+}
+
+function selectCalendars(selection) {
+  selectedCalendars = selection;
+  updateCalendarSelection();
+  render();
+}
+
+function refreshCalendarPicker() {
+  const entries = options("event");
+  defaultCalendarId = entries.find(entry => entry.default)?.id || "";
+  calendarEntries = new Map(entries.map(entry => [entry.id, entry]));
+  for (const item of state.items) {
+    if (item.kind !== "event" || item.sync_state === "deleted") continue;
+    const id = eventCalendarId(item);
+    if (!calendarEntries.has(id)) {
+      calendarEntries.set(id, {id, name: item.container_name || "默认日历"});
+    }
+  }
+  if (selectedCalendars) {
+    selectedCalendars = new Set([...selectedCalendars].filter(id => calendarEntries.has(id)));
+  }
+  calendarColors = assignCalendarColors(calendarEntries);
+  const choices = [...calendarEntries.values()].map(({id, name}) => {
+    const checkbox = input("checkbox", id, {onchange: () => {
+      const selected = new Set(selectedCalendars || calendarEntries.keys());
+      if (checkbox.checked) selected.add(id);
+      else selected.delete(id);
+      selectCalendars(selected);
+    }});
+    const swatch = el("span", {class: "calendar-swatch", "aria-hidden": "true"});
+    swatch.style.backgroundColor = calendarColors.get(id);
+    const label = el("label", {}, checkbox, swatch, el("span", {class: "calendar-choice-name"}, name));
+    return el("li", {class: "calendar-choice"}, label,
+      button("仅看", () => selectCalendars(new Set([id])), "link", {"aria-label": "仅看" + name}));
+  });
+  $("calendar-choices").replaceChildren(...(choices.length ? choices : [
+    el("li", {class: "muted"}, "拉取 Outlook 后显示日历。"),
+  ]));
+  updateCalendarSelection();
+}
+
+function bindCalendarPicker() {
+  const toggle = $("calendar-picker-toggle");
+  toggle.addEventListener("click", () => {
+    const open = toggle.getAttribute("aria-expanded") === "false";
+    toggle.setAttribute("aria-expanded", String(open));
+    $("calendar-picker").hidden = !open;
+  });
+  $("calendar-select-all").addEventListener("click", () => selectCalendars(null));
+  $("calendar-clear-selection").addEventListener("click", () => selectCalendars(new Set()));
+}
+
+function shortDate(iso) {
+  return iso?.slice(2, 16).replace(/[-T:]/g, "") || "";
+}
+
+function displayEventTime(value) {
+  return value.replace(/^(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$/, "$1-$2-$3 $4:$5");
+}
+
+function compactEventTime(value) {
+  return value.trim().replace(/^(\d{2})-(\d{2})-(\d{2}) (\d{2}):(\d{2})$/, "$1$2$3$4$5");
+}
+
+function readShortDate(value, label, {dateOnly = false, original = null} = {}) {
+  const text = value.trim();
+  if (dateOnly && !text) return null;
+  if (original && text === shortDate(original)) return original;
+  const parts = /^(\d{2})(\d{2})(\d{2})(?:(\d{2})(\d{2}))?$/.exec(text);
+  if (parts && Boolean(parts[4]) !== dateOnly) {
+    const [, year, month, day, hour = "00", minute = "00"] = parts;
+    const iso = `20${year}-${month}-${day}T${hour}:${minute}`;
+    const parsed = new Date(iso + ":00Z");
+    if (Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 16) === iso) {
+      return dateOnly ? iso.slice(0, 10) : iso;
+    }
+  }
+  throw new Error(label + (dateOnly ? "请输入有效的 6 位日期，例如 261112" :
+    "请输入有效的 10 位日期和时间，例如 2611120130"));
+}
+
+function defaultEventEnd(start, allDay) {
+  if (allDay) return step(start.slice(0, 10), 1) + "T00:00";
+  const next = new Date(Date.parse(start + "Z") + 3600000);
+  return next.toISOString().slice(0, 16);
+}
+
+function eventMatchesStatus(item, status, now) {
+  if (status === "all") return true;
+  if (!item.start_at || !item.end_at) return false;
+  const start = Date.parse(item.start_at + "+08:00");
+  const end = Date.parse(item.end_at + "+08:00");
+  if (status === "upcoming") return now < start;
+  if (status === "ongoing") return start <= now && now < end;
+  if (status === "past") return end <= now;
+  return true;
+}
+
+function moveMonth(day, amount) {
+  const value = new Date(day.slice(0, 7) + "-01T00:00:00Z");
+  value.setUTCMonth(value.getUTCMonth() + amount);
+  return value.toISOString().slice(0, 10);
+}
+
+function moveCalendar(amount) {
+  if (!state) return;
+  if (!amount) activeDay = state.today;
+  else if (calendarMode === "month") activeDay = moveMonth(activeDay, amount);
+  else activeDay = step(activeDay, amount * (calendarMode === "week" ? 7 : 1));
+  render();
+}
+
+function showCalendarDay(day) {
+  activeDay = day;
+  calendarMode = "day";
+  render();
+}
+
+function calendarRange() {
+  if (calendarMode === "day") {
+    return {start: activeDay, end: step(activeDay, 1), heading: dateLabel(activeDay, true)};
+  }
+  if (calendarMode === "week") {
+    const start = firstDay(activeDay);
+    const last = step(start, 6);
+    return {start, end: step(start, 7), heading: dateLabel(start, true) + " – " +
+      dateLabel(last, start.slice(0, 4) !== last.slice(0, 4))};
+  }
+  const first = moveMonth(activeDay, 0);
+  const last = step(moveMonth(activeDay, 1), -1);
+  return {
+    start: firstDay(first), end: step(firstDay(last), 7),
+    heading: first.slice(0, 4) + "年" + Number(first.slice(5, 7)) + "月",
+  };
+}
+
+const calendarCards = new Map();
+
+function refreshCalendarCards() {
+  if (document.hidden || $("calendar-view").hidden) return;
+  const now = Date.now();
+  for (const [card, item] of calendarCards) {
+    card.classList.toggle("event-past", isAgendaPast(item, now, true));
+  }
+}
+
+setInterval(refreshCalendarCards, 60000);
+document.addEventListener("visibilitychange", refreshCalendarCards);
+
+function eventCard(item, day, now) {
+  const calendar = calendarEntries.get(eventCalendarId(item));
+  const start = item.start_at.slice(0, 10) === day ? item.start_at.slice(11, 16) : "00:00";
+  const end = item.end_at.slice(0, 10) === day ? item.end_at.slice(11, 16) : "24:00";
+  const label = item.all_day ? "全天" : start + "–" + end;
+  const details = calendarMode === "day" ? [item.container_name, item.location].filter(Boolean).join(" · ") :
+    calendarMode === "week" ? item.location : "";
+  const card = button([
+    el("span", {class: "event-time"}, label, item.is_readonly ?
+      el("span", {title: "循环日程 · 只读", "aria-label": "循环日程，只读"}, " ↻") : null),
+    el("strong", {class: "event-title"}, item.title),
+    details ? el("span", {class: "event-detail"}, details) : null,
+  ], event => {
+    if (event.ctrlKey) setCalendarSelection(calendarSelection(pickedEvents, [item.local_id], "toggle"));
+    else openItem(item);
+  }, "event", {title: [item.title, calendar?.name].filter(Boolean).join(" · ")});
+  card.style.setProperty("--event-color", eventCalendarColor(item));
+  card.classList.toggle("event-past", isAgendaPast(item, now, true));
+  calendarCards.set(card, item);
+  card.addEventListener("contextmenu", event => {
+    if (pickedEvents.has(item.local_id)) {
+      showContextMenu(event, [eventOpenMenuAction(item), "-", ...calendarBatchActions(pickedCalendarItems())]);
+      return;
+    }
+    if (pickedEvents.size) setCalendarSelection(new Set());
+    showContextMenu(event, eventMenuActions(item));
+  });
+  return card;
+}
+
+function renderCalendar(rows, range) {
+  const grid = $("calendar-grid");
+  finishCalendarGesture();
+  const rangeKey = [calendarMode, range.start, range.end, activeDay].join("/");
+  if (rangeKey !== calendarRangeKey) {
+    pickedEvents.clear();
+    calendarRangeKey = rangeKey;
+  }
+  calendarCards.clear();
+  const now = Date.now();
+  const events = rows.filter(item => item.start_at && item.end_at &&
+      item.start_at < range.end + "T00:00:00" && item.end_at > range.start + "T00:00:00")
+    .sort((a, b) => Number(b.all_day) - Number(a.all_day) ||
+      a.start_at.localeCompare(b.start_at) || a.title.localeCompare(b.title, "zh-CN"));
+  const cells = [];
+  for (let day = range.start; day < range.end; day = step(day, 1)) {
+    const next = step(day, 1);
+    const dayEvents = events.filter(item => item.start_at < next + "T00:00:00" &&
+      item.end_at > day + "T00:00:00");
+    const isToday = day === state.today;
+    const outside = calendarMode === "month" && day.slice(0, 7) !== activeDay.slice(0, 7);
+    const weekday = (new Date(day + "T00:00:00Z").getUTCDay() + 6) % 7;
+    const dateNumber = el("time", {class: "date-number", datetime: day, "aria-current": isToday ? "date" : null},
+      String(Number(day.slice(-2))));
+    const dayNumber = calendarMode === "day" ? dateNumber :
+      button(dateNumber, () => showCalendarDay(day), "day-open", {"aria-label": "查看" + dateLabel(day)});
+    const lunar = lunarDate(day);
+    const addEvent = () => openItem(null, day, {kind: "event"});
+    const add = button("+", addEvent, "day-add",
+      {title: "新建日程", "aria-label": dateLabel(day) + "新建日程"});
+    cells.push(el("section", {
+      class: "day" + (isToday ? " today" : "") + (outside ? " outside-month" : ""),
+      "aria-label": dateLabel(day) + " " + weekdays[weekday],
+      "data-day": day,
+      ondblclick: event => {
+        if (!event.target.closest("button")) addEvent();
+      },
+    }, el("header", {class: "day-head"}, dayNumber,
+      el("span", {class: "day-lunar" + (lunar.festival ? " festival" : ""), title: "农历" + lunar.full}, lunar.label),
+      calendarMode === "month" ? null : el("span", {class: "day-weekday"}, weekdays[weekday]), add),
+    el("div", {class: "day-body"}, dayEvents.map(item => eventCard(item, day, now)))));
+  }
+  const monthLabels = calendarMode === "month" ?
+    weekdays.map(label => el("div", {class: "month-weekday"}, label)) : [];
+  grid.className = "calendar-grid calendar-" + calendarMode;
+  grid.replaceChildren(...monthLabels, ...cells, ...(!events.length ? [
+    el("p", {class: "calendar-empty"}, "这段时间暂无日程"),
+  ] : []));
+  const visibleIds = new Set([...calendarCards.values()].map(item => item.local_id));
+  setCalendarSelection(new Set([...pickedEvents].filter(id => visibleIds.has(id))));
+}
+
+function taskMatchesStatus(item, status) {
+  const complete = item.status === "completed";
+  const due = item.due_date;
+  switch (status) {
+    case "pending": return !complete;
+    case "completed": return complete;
+    case "overdue": return !complete && Boolean(due) && due < state.today;
+    case "today": return !complete && due === state.today;
+    case "undated": return !due;
+    default: return true;
+  }
+}
+
+function taskRow(item, listColors, categoryColors, selectable = false) {
+  const complete = item.status === "completed";
+  const recordKey = calendarSourceKey(item, "todo");
+  const box = el("input", {
+    type: "checkbox", "aria-label": (complete ? "取消完成 " : "完成 ") + item.title,
+    disabled: !writable(item),
+  });
+  box.checked = complete;
+  box.addEventListener("change", () => action(box, async () => {
+    try {
+      await api("/items/" + item.local_id, "PATCH", {status: box.checked ? "completed" : "notStarted"});
+    } catch (error) {
+      box.checked = complete;
+      throw error;
+    }
+    localSaveToast();
+    await reload().catch(error => toast("已保存到本地，但刷新失败：" + error.message, "warning"));
+  }));
+  const overdue = taskMatchesStatus(item, "overdue");
+  const due = item.due_date ? dateLabel(item.due_date, item.due_date.slice(0, 4) !== state.today.slice(0, 4)) : "无截止日期";
+  const categories = (item.categories || []).map(name =>
+    el("span", {class: "todo-category-tag", title: name,
+      style: "--category-color: " + (categoryColors.get(name) ?? categorySwatches.none)}, name));
+  const title = button(item.title, null, "todo-title", {title: item.title, "aria-expanded": "false"});
+  const row = el("li", {class: "todo-row outlook-list-row" + (complete ? " done" : "")}, box,
+    el("div", {class: "todo-detail"}, title),
+    el("div", {class: "outlook-row-meta"},
+      item.container_name ? el("span", {class: "todo-list-name", title: item.container_name},
+        filterDot({color: listColors.get(item.container_id) ?? "var(--sys-gray)"}), item.container_name) : null,
+      categories, complete ? calendarRecordMark(recordKey) : null,
+      item.due_date ? el("time", {datetime: item.due_date, class: overdue ? "late" : ""}, due) : el("span", {}, due)));
+  const inline = outlookInline(item, row, title);
+  if (selectable) row.addEventListener("click", event => pickTodo(event, item.local_id));
+  onRowClick(row, inline.expand, inline.edit, view);
+  row.addEventListener("contextmenu", event => {
+    if (event.target.closest(".outlook-todo-detail, .inline-title-input")) return;
+    if (selectable && todoPicked.size > 1 && todoPicked.has(item.local_id)) {
+      return showContextMenu(event, todoBatchActions().map(entry =>
+        ({...entry, run: () => entry.managesAction ? entry.run() : action(null, entry.run)})));
+    }
+    showContextMenu(event, [
+      {label: "展开", run: inline.show},
+      {label: "编辑", run: inline.edit, disabled: inline.readOnly},
+      {label: "复制标题", run: () => navigator.clipboard.writeText(item.title)},
+      {label: complete ? "重新打开" : "标记完成", run: () => box.click(), disabled: inline.readOnly},
+      ...(complete ? calendarRecordMenu(recordKey) : []),
+      {label: "移到项目待办…", run: () => openMoveToProject([item]), disabled: inline.readOnly},
+      {label: "删除", danger: true, disabled: inline.readOnly, run: async () => {
+        if (!await askConfirm({title: "删除待办", message: "删除这条待办？", danger: true})) return;
+        await api("/bulk", "POST", {ids: [item.local_id], action: "delete"});
+        await reload();
+      }},
+    ]);
+  });
+  return row;
+}
+
+
+let todoPicked = new Set();
+let todoAnchor;
+let todoFilteredRows = [];
+let todoVisibleRows = new Map();
+
+function selectedTodoRows() {
+  return todoFilteredRows.filter(item => todoPicked.has(item.local_id));
+}
+
+function todoBatchActions() {
+  const selected = selectedTodoRows();
+  const editable = selected.filter(writable);
+  const changeStatus = async (ids, actionName) => {
+    await api("/bulk", "POST", {ids, action: actionName});
+    await reload();
+    localSaveToast();
+  };
+  const pending = editable.filter(item => item.status !== "completed").map(item => item.local_id);
+  const completed = editable.filter(item => item.status === "completed").map(item => item.local_id);
+  const finished = selected.filter(item => item.status === "completed");
+  return [
+    ...(finished.length ? [{label: "加入日历…", managesAction: true, run: () =>
+      openCalendarRecords(finished.map(item => calendarSourceKey(item, "todo")), selected.length - finished.length)}] : []),
+    {label: "移到项目待办", run: () => openMoveToProject(selected)},
+    ...(pending.length ? [{label: "完成", run: () => changeStatus(pending, "complete")}] : []),
+    ...(completed.length ? [{label: "取消完成", run: () => changeStatus(completed, "reopen")}] : []),
+    {label: "更多批量操作…", run: () => openBulk(selected), disabled: !editable.length},
+    {label: "取消选择", run: clearTodoSelection},
+  ];
+}
+
+function clearTodoSelection() {
+  todoAnchor = undefined;
+  setTodoSelection(new Set());
+}
+
+function setTodoSelection(selection) {
+  todoPicked = selection;
+  for (const [id, row] of todoVisibleRows) row.classList.toggle("picked", selection.has(id));
+  const toolbar = $("todo-selection");
+  toolbar.hidden = !selection.size;
+  toolbar.replaceChildren(...(selection.size ? [
+    el("span", {role: "status"}, "已选 " + selection.size + " 条"),
+    ...todoBatchActions().map(({label, run, disabled, managesAction}) =>
+      button(label, event => managesAction ? run() : action(event.currentTarget, run), "outline", {disabled: Boolean(disabled)})),
+  ] : []));
+}
+
+function pickTodo(event, id) {
+  if (event.altKey || getSelection()?.toString() ||
+      event.target.closest("input, textarea, select, a, button:not(.todo-title)")) return;
+  const append = event.ctrlKey || event.metaKey;
+  const ids = event.shiftKey ? selectionRange([...todoVisibleRows.keys()], todoAnchor, id) : [id];
+  const mode = event.shiftKey ? (append ? "add" : "replace") : (append ? "toggle" : "replace");
+  setTodoSelection(calendarSelection(todoPicked, ids, mode));
+  todoAnchor = id;
+}
+
+function bindTodoSelection(list) {
+  list.addEventListener("pointerdown", down => {
+    if (down.button !== 0 || down.pointerType !== "mouse") return;
+    if (down.altKey) {
+      const row = down.target.closest(".outlook-list-row");
+      if (row) {
+        row.classList.add("board-select-text");
+        window.addEventListener("pointerdown", () => row.classList.remove("board-select-text"),
+          {capture: true, once: true});
+      }
+      return;
+    }
+    if (down.target.closest("input, textarea, select, button, a, .outlook-todo-detail")) return;
+    const original = todoPicked;
+    const marquee = el("div", {class: "task-marquee", "aria-hidden": "true"});
+    const append = down.ctrlKey || down.metaKey;
+    let dragging = false;
+    const move = event => {
+      if (event.pointerId !== down.pointerId) return;
+      if (!dragging && Math.hypot(event.clientX - down.clientX, event.clientY - down.clientY) < 5) return;
+      if (!dragging) {
+        dragging = true;
+        getSelection()?.removeAllRanges();
+        list.classList.add("marquee-active");
+        document.body.append(marquee);
+      }
+      const left = Math.min(down.clientX, event.clientX);
+      const right = Math.max(down.clientX, event.clientX);
+      const top = Math.min(down.clientY, event.clientY);
+      const bottom = Math.max(down.clientY, event.clientY);
+      Object.assign(marquee.style, {left: left + "px", top: top + "px",
+        width: (right - left) + "px", height: (bottom - top) + "px"});
+      const bounds = {left, right, top, bottom};
+      const hits = [...todoVisibleRows].filter(([, row]) =>
+        calendarIntersects(bounds, row.getBoundingClientRect())).map(([id]) => id);
+      setTodoSelection(calendarSelection(original, hits, append ? "add" : "replace"));
+    };
+    const end = event => {
+      if (event.pointerId !== down.pointerId) return;
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", end);
+      window.removeEventListener("pointercancel", end);
+      list.classList.remove("marquee-active");
+      marquee.remove();
+      if (!dragging) return;
+      if (event.type === "pointercancel") {
+        setTodoSelection(original);
+        return;
+      }
+      const suppressClick = click => {
+        click.preventDefault();
+        click.stopImmediatePropagation();
+      };
+      window.addEventListener("click", suppressClick, {capture: true, once: true});
+      setTimeout(() => window.removeEventListener("click", suppressClick, true), 0);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", end);
+    window.addEventListener("pointercancel", end);
+  });
+  document.addEventListener("click", event => {
+    if (view !== "todo" || !todoPicked.size || $("dialog").open || event.defaultPrevented ||
+        event.target.closest("#todo-items, #todo-pager, #todo-selection, button, input, select, textarea, a, label, [role=menu]")) return;
+    clearTodoSelection();
+  });
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape" && view === "todo" && !$("dialog").open && !event.defaultPrevented) clearTodoSelection();
+  });
+}
+
+function renderTasks({rows, listColors, categoryColors}) {
+  const sorted = rows.slice().sort((a, b) =>
+    Number(a.status === "completed") - Number(b.status === "completed") ||
+    (a.due_date || "9999").localeCompare(b.due_date || "9999") ||
+    a.title.localeCompare(b.title, "zh-CN"));
+  const pages = Math.max(1, Math.ceil(sorted.length / todoPageSize));
+  todoPage = Math.min(todoPage, pages);
+  const start = (todoPage - 1) * todoPageSize;
+  const list = $("todo-items");
+  const pager = $("todo-pager");
+  if (!list.dataset.selectionBound) {
+    bindTodoSelection(list);
+    list.dataset.selectionBound = "true";
+  }
+  todoFilteredRows = sorted;
+  todoVisibleRows = new Map(sorted.slice(start, start + todoPageSize).map(item =>
+    [item.local_id, taskRow(item, listColors, categoryColors, true)]));
+  if (!todoVisibleRows.has(todoAnchor)) todoAnchor = undefined;
+  list.replaceChildren(...(todoVisibleRows.size ? todoVisibleRows.values() : [
+    el("li", {class: "todo-empty"}, "没有符合筛选的待办"),
+  ]));
+  setTodoSelection(pruneSelection(todoPicked, sorted.map(item => item.local_id)));
+  pager.hidden = pages < 2;
+  const go = offset => {
+    todoPage += offset;
+    renderTasks({rows, listColors, categoryColors});
+    list.scrollIntoView({block: "nearest"});
+  };
+  pager.replaceChildren(
+    el("span", {}, (start + 1) + "–" + Math.min(start + todoPageSize, sorted.length) + " / " + sorted.length),
+    button("上一页", () => go(-1), "outline", {disabled: todoPage === 1}),
+    button("下一页", () => go(1), "outline", {disabled: todoPage === pages}));
+}

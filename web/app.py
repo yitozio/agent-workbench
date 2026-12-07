@@ -1,0 +1,1548 @@
+import json
+import logging
+import re
+from datetime import datetime
+from workbench import calendar_records, calendar_suggest
+from workbench.workload import workload_entries, workload_range
+from contextlib import contextmanager
+from pathlib import Path
+from secrets import token_urlsafe
+from threading import Event, Lock, RLock, Thread
+from time import monotonic
+from typing import Annotated, Literal
+from urllib.parse import urlsplit
+from uuid import UUID, uuid4
+from zipfile import BadZipFile
+
+import httpx
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from openpyxl.utils.exceptions import InvalidFileException
+from pydantic import BaseModel, Field
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from connectors.base import ConnectorError
+from connectors.outlook import Outlook, OutlookAuth
+from core.categories import plan_categories, push_categories
+from core.importing import commit_import, prepare, source_rows
+from core.quick import as_import_rows, parse_text
+from core.models import CHINA, CONTAINERS, EDITABLE, dump, today
+from core.store import (
+    bulk, complete_outlook_todo, confirm_deletion, delete_item, edit, editable, get_item,
+    list_items, log, metadata, new_item, record_undo,
+    restore, revert_pending, set_setting, setting, undo,
+)
+from core.store import Store
+from core.syncing import bind_account, plan, pull, push, recover, resolve
+from workbench.projects import (
+    AGENT_ROLES, AGENT_TOOLS, Registry, board, details, open_folder, open_path, sources_from, with_activity,
+)
+from threading import RLock
+
+from workbench.folder import read_todos
+from workbench.home import home as data_home
+from workbench.review_launch import ReviewLaunch, ReviewSettings, read_settings as read_review_settings, save_settings as save_review_settings
+from workbench.tasks import STATUSES as TASK_STATUSES, TRANSITIONS
+from workbench.folder import read_todos
+from workbench.tasks import (
+    change_status, create_task, edit_feedback, edit_task, editable_task_path, executor_prompt, list_tasks, move_task_to_todo,
+    planner_prompt, read_task, remove_task_dependencies, resolve_task_path, require_feedback_editable, task_dir, task_fields_from_todo, task_path, write_atomic,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+STATIC = ROOT / "web" / "static"
+TASK_CHANGES = RLock()
+HOSTS = {"localhost", "127.0.0.1", "[::1]", "testserver"}
+MAX_UPLOAD = 8 * 1024 * 1024
+MAX_TASK_IMAGE = 10 * 1024 * 1024
+TASK_IMAGE_MIME = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif", "webp": "image/webp"}
+LOGGER = logging.getLogger("uvicorn.error")
+
+
+def task_image_type(data):
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "webp"
+    raise ValueError("仅支持 PNG、JPEG、GIF、WebP 图片")
+
+
+# 字母（含中文）、数字、_ . -，不以 . 开头；长度上限在 attachment_path 中检查
+IMAGE_NAME = r"(?!\.)[\w.-]+\.(?i:png|jpe?g|gif|webp)"
+MAX_IMAGE_NAME = 100
+IMAGE_FOLDERS = {"task": "assets", "todo": "todo-assets"}
+IMAGE_IDS = {"task": r"T\d{6}-\d{2,3}", "todo": r"[1-9]\d*"}
+
+
+def attachment_path(project, kind, relative):
+    pattern = rf"{IMAGE_FOLDERS[kind]}/{IMAGE_IDS[kind]}/{IMAGE_NAME}"
+    if not re.fullmatch(pattern, relative) or len(relative.rsplit("/", 1)[1]) > MAX_IMAGE_NAME:
+        raise ValueError("图片路径无效")
+    root = Path(project["path"]).resolve()
+    location = task_dir(root) if kind == "task" else root / ".workbench"
+    path = location / relative
+    if path.resolve() != path:
+        raise ValueError("图片路径无效")
+    return path
+
+
+def write_attachment(project, kind, identifier, data, extension):
+    prefix = f"{IMAGE_FOLDERS[kind]}/{identifier}/{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    suffix = 0
+    while True:
+        relative = f"{prefix}{'-' + str(suffix) if suffix else ''}.{extension}"
+        path = attachment_path(project, kind, relative)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            stream = path.open("xb")
+        except FileExistsError:
+            suffix += 1
+            continue
+        try:
+            with stream:
+                stream.write(data)
+        except OSError:
+            path.unlink()
+            raise
+        return relative, path
+
+
+def attachment_data(image):
+    data = image.file.read(MAX_TASK_IMAGE + 1)
+    if len(data) > MAX_TASK_IMAGE:
+        raise HTTPException(413, "图片不能超过 10 MB")
+    return data, task_image_type(data)
+
+
+def copy_image_references(text, project, source_kind, source_id, target_kind, target_id, copies):
+    source = re.escape(f"{IMAGE_FOLDERS[source_kind]}/{source_id}/")
+    pattern = rf"(!\[[^\]\n]*\]\()({source}{IMAGE_NAME})(\))"
+
+    def replace(match):
+        relative = match[2]
+        if relative not in copies:
+            try:
+                path = attachment_path(project, source_kind, relative)
+            except ValueError:
+                return match[0]
+            if not path.is_file():
+                return match[0]
+            with path.open("rb") as stream:
+                data = stream.read(MAX_TASK_IMAGE + 1)
+            if len(data) > MAX_TASK_IMAGE:
+                raise ValueError("图片不能超过 10 MB")
+            copies[relative] = write_attachment(project, target_kind, target_id, data, task_image_type(data))
+        return match[1] + copies[relative][0] + match[3]
+
+    return re.sub(pattern, replace, text)
+
+
+def attachment_response(project, kind, relative):
+    image = attachment_path(project, kind, relative)
+    if not image.is_file():
+        raise KeyError("找不到图片")
+    return FileResponse(image, media_type=TASK_IMAGE_MIME[image.suffix[1:].lower()],
+                        headers={"X-Content-Type-Options": "nosniff"})
+
+
+def config(home):
+    path = Path(home) / "config.json"
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
+        client_id = raw.get("outlook_client_id", "")
+        if client_id:
+            client_id = str(UUID(client_id))
+        allow = raw.get("write_allowlist", {})
+        allowed = {kind: allow.get(key, []) for kind, key in CONTAINERS.items()}
+        if any(not isinstance(ids, list) or any(not isinstance(id_, str) or not id_ for id_ in ids)
+               for ids in allowed.values()):
+            raise ValueError("白名单必须是 ID 数组")
+    except (ValueError, AttributeError) as error:
+        raise ValueError(f"config.json 格式有误：{error}") from error
+    return client_id, allowed
+
+
+class ContactEmail(BaseModel, extra="forbid"):
+    address: str
+    name: str = ""
+
+
+class ContactDetails(BaseModel, extra="forbid"):
+    given_name: str | None = None
+    surname: str | None = None
+    company_name: str | None = None
+    job_title: str | None = None
+    department: str | None = None
+    mobile_phone: str | None = None
+    business_phones: list[str] | None = None
+    home_phones: list[str] | None = None
+    emails: list[ContactEmail] | None = None
+
+
+class Values(BaseModel, extra="forbid"):
+    kind: str | None = None
+    container_id: str | None = None
+    title: str | None = None
+    start_at: str | None = None
+    end_at: str | None = None
+    all_day: bool = False
+    due_date: str | None = None
+    location: str | None = None
+    notes: str | None = None
+    categories: list[str] | None = None
+    status: str | None = None
+    importance: str | None = None
+    contact: ContactDetails | None = None
+
+
+class BulkAction(BaseModel):
+    ids: list[str]
+    action: str
+    value: int | str | dict | None = None
+    confirmation: str = ""
+
+
+class TableCreate(BaseModel, extra="forbid"):
+    operation: Literal["create"]
+    values: Values
+
+
+class TableUpdate(BaseModel, extra="forbid"):
+    operation: Literal["update"]
+    id: str
+    values: Values
+
+
+class TableDelete(BaseModel, extra="forbid"):
+    operation: Literal["delete"]
+    id: str
+
+
+class TableChanges(BaseModel, extra="forbid"):
+    rows: list[Annotated[TableCreate | TableUpdate | TableDelete, Field(discriminator="operation")]]
+    confirmation: str = ""
+
+
+class MoveToProject(BaseModel, extra="forbid"):
+    ids: list[str] = Field(min_length=1, max_length=500)
+    project_id: str
+
+
+class QuickText(BaseModel, extra="forbid"):
+    text: str = Field(max_length=200_000)
+    kind: Literal["event", "todo"] = "event"
+
+
+class QuickRow(BaseModel, extra="ignore"):
+    kind: Literal["event", "todo"]
+    date: str = ""
+    time: str = ""
+    title: str = ""
+    location: str = ""
+    notes: str = ""
+    container: str = ""
+
+
+class QuickRows(BaseModel, extra="forbid"):
+    rows: list[QuickRow] = Field(max_length=500)
+
+
+class ImportConfirmation(BaseModel):
+    token: str
+    create_categories: bool = False
+
+
+class PushConfirmation(BaseModel):
+    token: str
+    confirmation: str = ""
+
+
+class CategoryChange(BaseModel, extra="forbid"):
+    operation: Literal["create", "rename", "color", "delete"]
+    id: str = ""
+    name: str = ""
+    color: str | None = None
+
+
+class CategoryChanges(BaseModel, extra="forbid"):
+    changes: list[CategoryChange]
+
+
+class Resolution(BaseModel):
+    choice: str
+    fields: dict[str, str] | None = None
+    target: str | None = None
+
+
+class CreationRecovery(BaseModel):
+    choice: str
+    candidate_id: str | None = None
+    confirmation: str = ""
+
+
+class ProjectChange(BaseModel, extra="forbid"):
+    ids: list[str]
+    status: str | None = None
+    note: str | None = None
+
+
+class ProjectRename(BaseModel, extra="forbid"):
+    name: str
+    dry_run: bool = False
+
+
+class StateEntry(BaseModel, extra="forbid"):
+    key: str = ""
+    label: str
+    color: str
+
+
+class StateList(BaseModel, extra="forbid"):
+    states: list[StateEntry]
+    move_to: str = "dormant"
+
+
+class SourceEntry(BaseModel, extra="forbid"):
+    path: str
+    label: str = ""
+
+
+class SourceList(BaseModel, extra="forbid"):
+    sources: list[SourceEntry]
+
+
+class BoardLayout(BaseModel, extra="forbid"):
+    sort: Literal["auto", "manual"] | None = None
+    group: Literal["none", "source"] | None = None
+    order: list[str] | None = None
+    group_order: list[str] | None = None
+
+
+class AgentConfig(BaseModel, extra="forbid"):
+    name: str
+    role: Literal["planner", "executor"]
+    tool: Literal["codex", "claude", "other"]
+    scope: list[str] = []
+
+
+class TaskCreate(BaseModel, extra="forbid"):
+    title: str
+    goal: str = ""
+    criteria: str = ""
+    notes: str = ""
+    depends: str = ""
+    status: Literal["todo", "draft"] = "draft"
+    from_todo: int | None = None
+
+
+class TaskAction(BaseModel, extra="forbid"):
+    project_id: str
+    task_id: str
+    action: Literal["start_review", "stop_review", "approve", "withdraw", "accept", "reject", "unreject", "close", "reopen", "archive", "unarchive", "dispatch", "undispatch", "redispatch", "halt", "unplan"]
+    feedback: str = ""
+
+
+class TaskGroupReview(BaseModel, extra="forbid"):
+    project_id: str
+    task_ids: list[str]
+
+
+class TaskEdit(BaseModel, extra="forbid"):
+    project_id: str
+    task_id: str
+    title: str
+    goal: str = ""
+    criteria: str = ""
+    notes: str = ""
+    depends: str = ""
+
+
+class ReviewFlowEnable(BaseModel, extra="forbid"):
+    base: str = Field("", max_length=200)
+    stage: str = Field("feat", max_length=200)
+    target: str = Field("dev", max_length=200)
+
+
+class TaskRef(BaseModel, extra="forbid"):
+    project_id: str
+    task_id: str
+
+
+class TaskPath(TaskRef):
+    path: str = Field(min_length=1, max_length=1000)
+    base: str = Field("", max_length=1000)
+
+
+class TaskFeedback(TaskRef):
+    entry_id: str | None = None
+    text: str
+
+
+class TaskDependencyRemove(TaskRef):
+    dependencies: list[str]
+
+
+class PlannerPrompt(BaseModel, extra="forbid"):
+    agent_id: int | None = None  # kept for older pages; prompts no longer bind a role to an agent
+    project_ids: list[str] = []
+    tasks: list[TaskRef] | None = None
+
+
+class ExecutorPrompt(BaseModel, extra="forbid"):
+    agent_id: int | None = None
+    tasks: list[TaskRef] = []
+
+
+class ProjectOpen(BaseModel, extra="forbid"):
+    app: Literal["code", "explorer"]
+
+
+class ProjectTodoCreate(BaseModel, extra="forbid"):
+    title: str
+    notes: str = ""
+
+
+class ProjectTodoChange(BaseModel, extra="forbid"):
+    title: str | None = None
+    notes: str | None = None
+    status: Literal["open", "done"] | None = None
+
+
+def read_settings(home):
+    path = Path(home) / "config.json"
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
+        if not isinstance(raw, dict):
+            raise ValueError("必须是 JSON 对象")
+        return raw
+    except (ValueError, AttributeError) as error:
+        raise ValueError(f"config.json 格式有误：{error}") from error
+
+
+def lifecycle_log(message):
+    LOGGER.info("%s %s", datetime.now().astimezone().isoformat(timespec="seconds"), message)
+
+
+class PageWatch:
+    """Stop only after known pages send close notifications."""
+
+    def __init__(self, on_idle, *, grace=8.0, stale=180.0, interval=2.0, clock=monotonic):
+        self.on_idle, self.grace, self.stale, self.clock = on_idle, grace, stale, clock
+        self.pages = {}
+        self.silent = set()
+        self.empty_since = None
+        self.fired = Event()
+        self.lock = Lock()
+        self.interval = interval
+
+    def beat(self, page):
+        with self.lock:
+            self.pages[page] = self.clock()
+            self.silent.discard(page)
+            self.empty_since = None
+
+    def close(self, page):
+        with self.lock:
+            if self.pages.pop(page, None) is not None and not self.pages:
+                self.empty_since = self.clock()
+            self.silent.discard(page)
+
+    def check(self):
+        with self.lock:
+            now = self.clock()
+            for page, seen in self.pages.items():
+                if now - seen >= self.stale and page not in self.silent:
+                    lifecycle_log(f"网页 {page} 暂无心跳，继续运行")
+                    self.silent.add(page)
+            if self.fired.is_set() or self.empty_since is None or now - self.empty_since < self.grace:
+                return False
+            self.fired.set()
+        self.on_idle()
+        return True
+
+    def start(self):
+        def run():
+            while not self.fired.wait(self.interval):
+                self.check()
+        Thread(target=run, name="page-watch", daemon=True).start()
+
+
+class Previews:
+    def __init__(self):
+        self.records = {}
+
+    def put(self, kind, value):
+        now = monotonic()
+        self.records = {token: entry for token, entry in self.records.items() if entry[0] > now}
+        if len(self.records) >= 24:
+            del self.records[next(iter(self.records))]
+        token = token_urlsafe(24)
+        self.records[token] = now + 900, kind, value
+        return token
+
+    def get(self, token, kind):
+        record = self.records.get(token)
+        if not record or record[0] < monotonic() or record[1] != kind:
+            raise ValueError("预览已失效，请重新预览")
+        return record[2]
+
+    def discard(self, token):
+        self.records.pop(token, None)
+
+
+class CalendarRecordValues(BaseModel):
+    title: str | None = None
+    start_at: str | None = None
+    end_at: str | None = None
+    all_day: bool | None = None
+    container_id: str | None = None
+    notes: str | None = None
+
+
+class CalendarRecordOperation(BaseModel):
+    mode: Literal["create", "merge", "combine"]
+    sources: list[str]
+    event_id: str | None = None
+    values: CalendarRecordValues = Field(default_factory=CalendarRecordValues)
+
+
+class CalendarRecordBatch(BaseModel):
+    operations: list[CalendarRecordOperation]
+    replace_existing: bool = True
+
+
+class CalendarRecordRemoval(BaseModel):
+    source: str
+
+
+def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=None, home=None):
+    """``root`` is the application folder (code); ``home`` holds config.json and data/ (default: data_home())."""
+    root = Path(root)
+    home = Path(home) if home is not None else data_home()
+    store = Store(home / "data" / "calendar.sqlite3")
+    lock = RLock()
+    previews = Previews()
+    settings = read_settings(home)
+    auto_exit = settings.get("auto_exit", True)
+    if not isinstance(auto_exit, bool):
+        raise ValueError("config.json 中的 auto_exit 必须是 true 或 false")
+    registry = Registry(home / "data" / "workbench.sqlite3", sources_from(settings.get("project_sources")), home / "config.json")
+    registry.scan()
+    with store.transaction(workbench_path=registry.path) as db:
+        db.execute(calendar_records.SCHEMA)
+
+    def idle_exit():
+        lifecycle_log("网页已全部关闭，自动退出服务")
+        on_exit()
+
+    watch = PageWatch(idle_exit) if on_exit is not None and auto_exit else None
+    if watch:
+        watch.start()
+    auth = {}
+    review_instance = uuid4().hex
+    review_launch = ReviewLaunch(root, review_instance, home / "data")
+
+    @contextmanager
+    def connect(*, include_contacts=None):
+        if connector_factory:
+            yield connector_factory()
+            return
+        client_id, _ = config(home)
+        if client_id not in auth:
+            auth[client_id] = OutlookAuth(client_id)
+        if include_contacts is None:
+            with store.transaction() as db:
+                include_contacts = setting(db, "outlook_contacts_enabled") == "1"
+        with httpx.Client(timeout=30, follow_redirects=False) as client:
+            yield Outlook(auth[client_id], client, include_contacts=include_contacts)
+
+    app = FastAPI(title="AI Agent 工作台", docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(HOSTS))
+    app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+    @app.middleware("http")
+    async def local_requests(request: Request, call_next):
+        if request.method not in ("GET", "HEAD", "OPTIONS"):
+            origin = request.headers.get("origin")
+            if request.headers.get("sec-fetch-site") == "cross-site" or (
+                origin and urlsplit(origin).netloc != request.headers.get("host")
+            ):
+                return JSONResponse({"detail": "只接受本机页面发出的操作"}, status_code=403)
+        response = await call_next(request)
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        return response
+
+    @app.exception_handler(ValueError)
+    async def invalid_request(_request, error):
+        return JSONResponse({"detail": str(error)}, status_code=400)
+
+    @app.exception_handler(KeyError)
+    async def missing(_request, error):
+        return JSONResponse({"detail": error.args[0] if error.args else "不存在"}, status_code=404)
+
+    @app.exception_handler(ConnectorError)
+    async def connector_error(_request, error):
+        LOGGER.warning("Outlook 操作失败：%s", error)
+        with store.transaction() as db:
+            log(db, "error", str(error))
+        return JSONResponse({"detail": str(error)}, status_code=401 if error.status == 401 else 502)
+
+    @app.get("/")
+    def index():
+        return FileResponse(STATIC / "index.html")
+
+    @app.get("/api/runtime")
+    def runtime():
+        return {"launcher_id": launcher_id, "instance": review_instance}
+
+    @app.post("/api/exit")
+    def exit_app(background: BackgroundTasks):
+        if on_exit is None:
+            raise HTTPException(status_code=409, detail="请通过 Windows 启动文件运行程序后使用网页退出。")
+        def user_exit():
+            lifecycle_log("用户点击退出")
+            on_exit()
+
+        background.add_task(user_exit)
+        return {"ok": True}
+
+    @app.post("/api/pages/{page}/beat")
+    def page_beat(page: str):
+        if watch:
+            watch.beat(page[:64])
+        return {"auto_exit": watch is not None}
+
+    @app.post("/api/pages/{page}/close")
+    def page_close(page: str):
+        if watch:
+            watch.close(page[:64])
+        return {"ok": True}
+
+    @app.get("/api/state")
+    def state():
+        with store.read(workbench_path=registry.path) as db:
+            try:
+                client_id, allow = config(home)
+                config_error = ""
+            except ValueError as error:
+                client_id, allow = "", {kind: [] for kind in CONTAINERS}
+                config_error = str(error)
+            logs = [dict(row) for row in db.execute("SELECT * FROM sync_log ORDER BY id DESC LIMIT 30")]
+            backups = [dict(row) for row in db.execute("SELECT id, at FROM snapshots ORDER BY id DESC")]
+            return dict(
+                items=list_items(db), catalog=metadata(db), today=today().isoformat(),
+                calendar_records=calendar_records.records(db),
+                can_undo=db.execute("SELECT 1 FROM undo_log LIMIT 1").fetchone() is not None,
+                configured=bool(client_id) or connector_factory is not None, allow=allow,
+                config_error=config_error, logs=logs, backups=backups, can_exit=on_exit is not None,
+                contacts_enabled=setting(db, "outlook_contacts_enabled") == "1",
+                moved={row["local_id"]: row["project_name"] for row in db.execute(
+                    "SELECT local_id, project_name FROM moved_to_project")},
+            )
+
+    @app.post("/api/items")
+    def add(values: Values):
+        with lock, store.transaction() as db:
+            item = new_item(db, values.model_dump(exclude_unset=True), metadata(db))
+            record_undo(db, {item["local_id"]: None})
+            return item
+
+    @app.patch("/api/items/{identifier}")
+    def update(identifier: str, values: Values):
+        with lock, store.transaction() as db:
+            before = get_item(db, identifier)
+            result = edit(db, before.copy(), values.model_dump(exclude_unset=True), metadata(db))
+            if before != result:
+                record_undo(db, {identifier: before})
+            return result
+
+    @app.post("/api/bulk")
+    def batch(body: BulkAction):
+        if body.action == "set":
+            if not isinstance(body.value, dict):
+                raise ValueError("请选择要设置的字段")
+            value = Values.model_validate(body.value).model_dump(exclude_unset=True)
+            if set(value) - EDITABLE:
+                raise ValueError("包含不可编辑字段")
+        elif body.action in ("days", "minutes"):
+            try:
+                value = int(body.value)
+            except (ValueError, TypeError):
+                raise ValueError("请输入整数偏移量") from None
+            if abs(value) > 100000:
+                raise ValueError("偏移量过大")
+        elif body.action == "time":
+            if not isinstance(body.value, str):
+                raise ValueError("请填写统一起止时间")
+            value = body.value
+        else:
+            value = None
+        with lock, store.transaction() as db:
+            return {"changed": bulk(db, body.ids, body.action, value, body.confirmation)}
+
+    @app.post("/api/table/changes")
+    def save_table(body: TableChanges):
+        existing = [row.id for row in body.rows if not isinstance(row, TableCreate)]
+        if len(set(existing)) != len(existing):
+            raise ValueError("同一条目只能操作一次")
+        confirm_deletion(sum(isinstance(row, TableDelete) for row in body.rows), body.confirmation)
+        with lock, store.transaction() as db:
+            catalog = metadata(db)
+            changes = {}
+            for index, row in enumerate(body.rows, 1):
+                try:
+                    if isinstance(row, TableCreate):
+                        values = row.values.model_dump(exclude_unset=True)
+                        if values.get("kind") not in ("event", "todo"):
+                            raise ValueError("请选择日程或待办")
+                        item = new_item(db, values, catalog)
+                        changes[item["local_id"]] = None
+                        continue
+                    before = get_item(db, row.id)
+                    if before["kind"] not in ("event", "todo"):
+                        raise ValueError("表格仅支持日程和待办")
+                    item = before.copy()
+                    if isinstance(row, TableDelete):
+                        delete_item(db, item)
+                    else:
+                        edit(db, item, row.values.model_dump(exclude_unset=True), catalog)
+                    if before != item:
+                        changes[row.id] = before
+                except ValueError as error:
+                    raise ValueError(f"第 {index} 条改动：{error}") from error
+            record_undo(db, changes)
+            return {"changed": len(changes)}
+
+    @app.post("/api/items/{identifier}/restore")
+    def undelete(identifier: str):
+        with lock, store.transaction() as db:
+            restore(db, get_item(db, identifier))
+            return {"ok": True}
+
+    @app.post("/api/undo")
+    def revert():
+        with lock, store.transaction(workbench_path=registry.path) as db:
+            undo(db, restore_calendar_records=calendar_records.restore_records)
+            return {"ok": True}
+
+    @app.post("/api/items/{identifier}/revert")
+    def revert_item(identifier: str):
+        with lock, store.transaction() as db:
+            revert_pending(db, get_item(db, identifier))
+            return {"ok": True}
+
+    @app.post("/api/import/preview")
+    def import_preview(file: UploadFile | None = File(None), text: str = Form("")):
+        data = file.file.read(MAX_UPLOAD + 1) if file else text.encode()
+        if len(data) > MAX_UPLOAD:
+            raise ValueError("文件或粘贴内容超过 8 MB")
+        try:
+            rows = source_rows(data, (file.filename or "") if file else "")
+        except (OSError, BadZipFile, InvalidFileException) as error:
+            raise ValueError("无法读取文件，请检查文件格式") from error
+        except Exception as error:
+            raise ValueError(f"无法解析导入文件：{error}") from error
+        if len(rows) > 10000:
+            raise ValueError("一次最多导入 10,000 行")
+        with lock, store.transaction() as db:
+            result = prepare(db, rows)
+            return {"rows": result, "token": previews.put("import", (rows, dump(result)))}
+
+    @app.post("/api/items/move-to-project")
+    def move_to_project(body: MoveToProject):
+        """Copy Outlook todos into a project and queue their completion for Outlook."""
+        project = project_of(body.project_id)
+        if project["missing"]:
+            raise ValueError("项目目录不存在，无法写入待办")
+        moved = 0
+        with lock, store.transaction() as db:
+            items = [get_item(db, identifier) for identifier in dict.fromkeys(body.ids)]
+            for item in items:
+                if item["kind"] != "todo":
+                    raise ValueError(f"「{item['title']}」不是待办")
+                editable(item)
+            catalog = metadata(db)
+            changes, previous_moves = {}, {}
+            moved_date = today().isoformat()
+            for item in items:
+                lines = [item["notes"].strip()] if item.get("notes", "").strip() else []
+                origin = "来自 Outlook 待办" + (f"「{item['container_name']}」" if item.get("container_name") else "")
+                if item.get("due_date"):
+                    origin += f"，原截止 {item['due_date']}"
+                lines.append(origin)
+                identifier = item["local_id"]
+                previous = db.execute("SELECT * FROM moved_to_project WHERE local_id=?", (identifier,)).fetchone()
+                done = item["status"] == "completed"
+                if done and previous and previous["project_id"] == project["id"]:
+                    continue
+                changes[identifier] = item.copy()
+                previous_moves[identifier] = list(previous) if previous else None
+                complete_outlook_todo(db, item, f"已移到项目「{project['name']}」（{moved_date}）", catalog)
+                todo = registry.add_todo(project["id"], item["title"], "\n\n".join(lines),
+                                         status="done" if done else "open")
+                db.execute("INSERT OR REPLACE INTO moved_to_project VALUES (?, ?, ?, ?, ?)",
+                           (identifier, project["id"], project["name"], todo["id"], moved_date))
+                moved += 1
+            record_undo(db, changes, moved_to_project=previous_moves)
+        return {"moved": moved, "project_name": project["name"]}
+
+    def quick_check(rows):
+        """Run typed rows through the import checks: per row status new / duplicate / error and a message."""
+        with store.read() as db:
+            checked = prepare(db, as_import_rows(rows))
+        return [{"status": result["status"], "message": result["message"]} for result in checked]
+
+    @app.post("/api/quick/parse")
+    def quick_parse(body: QuickText):
+        rows = parse_text(body.text, today(), body.kind)
+        if not rows:
+            raise ValueError("没有可识别的内容")
+        return {"rows": rows, "checks": quick_check(rows)}
+
+    @app.post("/api/quick/check")
+    def quick_validate(body: QuickRows):
+        return {"checks": quick_check([row.model_dump() for row in body.rows])}
+
+    @app.post("/api/quick/commit")
+    def quick_commit(body: QuickRows):
+        rows = [row.model_dump() for row in body.rows]
+        with lock, store.transaction() as db:
+            checked = prepare(db, as_import_rows(rows))
+            created = commit_import(db, checked, False)
+        return {"created": created, "checks": [{"status": result["status"], "message": result["message"]}
+                                               for result in checked]}
+
+    @app.post("/api/import/commit")
+    def import_confirm(body: ImportConfirmation):
+        with lock, store.transaction() as db:
+            rows, expected = previews.get(body.token, "import")
+            result = prepare(db, rows)
+            if dump(result) != expected:
+                raise ValueError("本地数据已变化，请重新预览导入")
+            changed = commit_import(db, result, body.create_categories)
+            previews.discard(body.token)
+            return {"created": changed}
+
+    @app.post("/api/outlook/login")
+    def login():
+        with lock, connect() as connector:
+            if not connector_factory:
+                connector.login()
+            with store.transaction() as db:
+                bind_account(db, connector)
+                log(db, "login", "Outlook 已连接")
+        return {"ok": True}
+
+    @app.post("/api/outlook/contacts/connect")
+    def connect_contacts():
+        with lock, connect(include_contacts=True) as connector:
+            if not connector_factory:
+                connector.login()
+                connector.request("GET", "/me/contacts?$select=id&$top=1")
+            with store.transaction() as db:
+                bind_account(db, connector)
+                set_setting(db, "outlook_contacts_enabled", "1")
+                log(db, "login", "Outlook 联系人权限已启用")
+        return {"ok": True}
+
+    job_lock = Lock()
+    sync_slot = Lock()
+    current_job = None
+
+    @app.get("/api/outlook/job")
+    def outlook_job():
+        with job_lock:
+            with store.read() as db:
+                history = json.loads(setting(db, "outlook_job_history") or "[]")
+            return {"job": current_job or (history[0] if history else None), "history": history}
+
+    def start_outlook_job(kind, operation):
+        nonlocal current_job
+        with job_lock:
+            if not sync_slot.acquire(blocking=False):
+                raise HTTPException(status_code=409, detail="正在同步，请稍候")
+            job = {"id": str(uuid4()), "kind": kind, "status": "queued",
+                   "started": None, "ended": None}
+            current_job = job
+
+        def run():
+            nonlocal current_job
+            with job_lock:
+                job.update(status="running", started=datetime.now(CHINA).isoformat())
+            try:
+                result = {"status": "success", "result": operation()}
+            except (ConnectorError, ValueError, KeyError) as error:
+                result = {"status": "failed", "error": str(error)}
+            except Exception:
+                LOGGER.error("Outlook 后台作业异常")
+                result = {"status": "failed", "error": "Outlook 同步失败，请重试"}
+            try:
+                with store.transaction() as db:
+                    history = json.loads(setting(db, "outlook_job_history") or "[]")
+                    finished = dict(job, **result, ended=datetime.now(CHINA).isoformat())
+                    set_setting(db, "outlook_job_history", dump([finished, *history[:19]]))
+            finally:
+                with job_lock:
+                    current_job = None
+                    sync_slot.release()
+
+        try:
+            Thread(target=run, name="outlook-sync", daemon=True).start()
+        except RuntimeError:
+            with job_lock:
+                current_job = None
+                sync_slot.release()
+            raise HTTPException(status_code=503, detail="无法启动 Outlook 作业，请重试") from None
+        return {"id": job["id"], "kind": kind, "status": "queued"}
+
+    @app.post("/api/outlook/job/pull", status_code=202)
+    def start_pull(sync: bool = False):
+        return start_outlook_job("sync" if sync else "pull", run_outlook_pull)
+
+    @app.post("/api/outlook/job/push", status_code=202)
+    def start_push(body: PushConfirmation):
+        return start_outlook_job("push", lambda: run_outlook_push(body))
+
+    @app.post("/api/outlook/pull")
+    def outlook_pull():
+        with direct_outlook_slot():
+            return run_outlook_pull()
+
+    @contextmanager
+    def direct_outlook_slot():
+        if not sync_slot.acquire(blocking=False):
+            raise HTTPException(status_code=409, detail="正在同步，请稍候")
+        try:
+            yield
+        finally:
+            sync_slot.release()
+
+    def run_outlook_pull():
+        with connect() as connector:
+            return pull(store, connector)
+
+    @app.post("/api/outlook/preview")
+    def outlook_preview():
+        with lock, store.transaction() as db:
+            client_id, allow = config(home)
+            preview = plan(db, allow)
+            return {**preview, "token": previews.put("push", dump([client_id, allow, preview]))}
+
+    @app.post("/api/outlook/categories/preview")
+    def category_preview(body: CategoryChanges):
+        changes = [entry.model_dump() for entry in body.changes]
+        with lock, store.transaction() as db:
+            client_id, allow = config(home)
+            rows = plan_categories(db, changes, allow)
+            saved = (changes, dump([client_id, allow, setting(db, "outlook_account"), rows]))
+            return {"rows": rows, "token": previews.put("categories", saved)}
+
+    @app.post("/api/outlook/categories/push")
+    def category_push(body: PushConfirmation):
+        with lock:
+            with store.transaction() as db:
+                client_id, allow = config(home)
+                changes, expected = previews.get(body.token, "categories")
+                rows = plan_categories(db, changes, allow)
+                if dump([client_id, allow, setting(db, "outlook_account"), rows]) != expected:
+                    raise ValueError("本地数据或配置已变化，请重新预览")
+                if any(row["operation"] == "delete" for row in rows) and body.confirmation != "删除":
+                    raise ValueError("请输入「删除」确认账户级分类删除")
+                previews.discard(body.token)
+            with connect() as connector:
+                return {"rows": push_categories(store, connector, rows)}
+
+    @app.post("/api/outlook/push")
+    def outlook_push(body: PushConfirmation):
+        with direct_outlook_slot():
+            return run_outlook_push(body)
+
+    def run_outlook_push(body):
+        with lock:
+            with store.transaction() as db:
+                client_id, allow = config(home)
+                expected = previews.get(body.token, "push")
+                preview = plan(db, allow)
+                if dump([client_id, allow, preview]) != expected:
+                    raise ValueError("本地数据或配置已变化，请重新预览")
+                if not any(not row["blocked"] for row in preview["rows"]):
+                    raise ValueError("没有可以推送的条目")
+                if preview["deletes"] > 10 and body.confirmation != "删除":
+                    raise ValueError("请手动输入「删除」确认")
+                previews.discard(body.token)
+            with connect() as connector:
+                result = push(store, connector, preview)
+            return result
+
+    @app.post("/api/items/{identifier}/resolve")
+    def item_conflict(identifier: str, body: Resolution):
+        with lock, store.transaction() as db:
+            resolve(db, get_item(db, identifier), body.choice, body.fields, body.target)
+            return {"ok": True}
+
+    @app.post("/api/items/{identifier}/recover")
+    def recover_creation(identifier: str, body: CreationRecovery):
+        with lock, store.transaction() as db:
+            recover(db, get_item(db, identifier), body)
+            return {"ok": True}
+
+    @app.get("/api/backups/{identifier}")
+    def get_backup(identifier: int):
+        with store.transaction() as db:
+            row = db.execute("SELECT at, items FROM snapshots WHERE id=?", (identifier,)).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="备份不存在")
+            return JSONResponse({"at": row["at"], "items": json.loads(row["items"])}, headers={
+                "Content-Disposition": f'attachment; filename="outlook-backup-{identifier}.json"',
+            })
+
+    @app.get("/api/workload")
+    def workload(start: str, end: str):
+        try:
+            first, last = workload_range(start, end)
+        except ValueError as error:
+            raise HTTPException(422, "日期应为 YYYY-MM-DD，范围须为 1 至 400 天") from error
+        with store.read() as db:
+            items, catalog = list_items(db), metadata(db)
+        years = set()
+        rows = workload_entries(first, last, datetime.now(CHINA), registry.projects(),
+                                registry.todos(status="done"), items, catalog, years=years)
+        return {"entries": rows, "years": sorted(years, reverse=True)}
+
+    @app.get("/api/projects")
+    def list_projects(activity: bool = True):
+        registry.scan()
+        projects = registry.projects()
+        return {"projects": with_activity(projects) if activity else projects, "sources": registry.sources,
+                "states": registry.states, "extra_paths": registry.extra_paths}
+
+    @app.post("/api/projects/rescan")
+    def rescan_projects():
+        return {"discovered": registry.scan()}
+
+    @app.get("/api/projects/discoveries")
+    def project_discoveries():
+        registry.scan()
+        return {"projects": registry.new_project_notices()}
+
+    @app.post("/api/projects/discoveries/activate")
+    def activate_discoveries(ids: list[str]):
+        return {"activated": registry.activate_discoveries(ids)}
+
+    @app.post("/api/projects/discoveries/dismiss")
+    def dismiss_discoveries(ids: list[str]):
+        registry.dismiss_discoveries(ids)
+        return {"ok": True}
+
+    @app.get("/api/project-states")
+    def get_project_states():
+        return {"states": registry.states}
+
+    @app.put("/api/project-states")
+    def put_project_states(body: StateList):
+        return {"states": registry.set_states([entry.model_dump() for entry in body.states], move_to=body.move_to)}
+
+    @app.post("/api/projects")
+    def change_projects(body: ProjectChange):
+        return {"projects": registry.update(body.ids, status=body.status, note=body.note)}
+
+    @app.post("/api/projects/{identifier}/rename")
+    def rename_project(identifier: str, body: ProjectRename):
+        if body.dry_run:
+            return registry.rename_plan(identifier, body.name, protected=[ROOT])
+        return registry.rename(identifier, body.name, protected=[ROOT])
+
+    @app.put("/api/project-sources")
+    def put_project_sources(body: SourceList):
+        return {"sources": registry.set_sources([entry.model_dump() for entry in body.sources])}
+
+    @app.put("/api/project-extra-paths")
+    def put_project_extra_paths(paths: list[str]):
+        return {"extra_paths": registry.set_extra_paths(paths)}
+
+    @app.get("/api/board/layout")
+    def get_board_layout():
+        return registry.layout()
+
+    @app.put("/api/board/layout")
+    def put_board_layout(body: BoardLayout):
+        return registry.save_layout(sort=body.sort, group=body.group, order=body.order,
+                                    group_order=body.group_order)
+
+    @app.get("/api/board")
+    def get_board(status: str = "active"):
+        if status not in registry.state_keys():
+            raise ValueError("未知的项目状态")
+        return {"projects": board(registry, status)}
+
+    @app.get("/api/projects/{identifier}")
+    def get_project(identifier: str):
+        with registry.transaction() as db:
+            project = registry.project(db, identifier)
+        return {**details(project), "todos": registry.todos(identifier)}
+
+    @app.post("/api/projects/{identifier}/open")
+    def open_project(identifier: str, body: ProjectOpen):
+        with registry.transaction() as db:
+            project = registry.project(db, identifier)
+        open_folder(project["path"], body.app)
+        return {"ok": True}
+
+    def project_of(identifier):
+        with registry.transaction() as db:
+            return registry.project(db, identifier)
+
+    @app.get("/api/projects/{identifier}/review-settings")
+    def get_review_settings(identifier: str):
+        from workbench.review_flow import default_settings
+
+        return default_settings(project_of(identifier))
+
+    @app.get("/api/review-flow")
+    def get_review_flow():
+        from workbench.review_flow import overview
+
+        with TASK_CHANGES:
+            return {"projects": overview(registry.projects())}
+
+    @app.get("/api/projects/{identifier}/review-flow/enable")
+    def get_review_flow_enable(identifier: str, base: str = "", stage: str = "feat", target: str = "dev"):
+        from workbench.review_flow import enable_plan
+
+        return enable_plan(project_of(identifier), base, stage, target)
+
+    @app.post("/api/projects/{identifier}/review-flow/enable")
+    def post_review_flow_enable(identifier: str, body: ReviewFlowEnable):
+        from workbench.review_flow import enable
+
+        with TASK_CHANGES:
+            return enable(project_of(identifier), body.base, body.stage, body.target)
+
+    @app.put("/api/projects/{identifier}/review-settings")
+    def put_review_settings(identifier: str, body: ReviewSettings):
+        with TASK_CHANGES:
+            return save_review_settings(project_of(identifier), body)
+
+    @app.get("/api/projects/{identifier}/branch-cleanup")
+    def get_branch_cleanup(identifier: str):
+        from workbench.branch_cleanup import plan
+
+        with TASK_CHANGES:
+            return plan(project_of(identifier))
+
+    @app.post("/api/projects/{identifier}/branch-cleanup")
+    def post_branch_cleanup(identifier: str):
+        from workbench.branch_cleanup import run
+
+        with TASK_CHANGES:
+            return run(project_of(identifier))
+
+    @app.get("/api/projects/{identifier}/release")
+    def get_release(identifier: str):
+        from workbench.release import plan
+
+        with TASK_CHANGES:
+            return plan(project_of(identifier))
+
+    @app.post("/api/projects/{identifier}/release")
+    def post_release(identifier: str):
+        from workbench.release import run
+
+        with TASK_CHANGES:
+            return run(project_of(identifier))
+
+    @app.get("/api/projects/{identifier}/review-launch")
+    def get_review_launch(identifier: str):
+        return {"job": review_launch.status(project_of(identifier)), "instance": review_instance}
+
+    @app.post("/api/projects/{identifier}/review-launch/retry")
+    def retry_review_launch(identifier: str, background: BackgroundTasks):
+        with TASK_CHANGES:
+            job = review_launch.retry(project_of(identifier))
+            background.add_task(review_launch.start, job)
+            return job["status"]
+
+    @app.get("/api/agents")
+    def get_agents():
+        return {"agents": registry.agents(), "roles": AGENT_ROLES, "tools": AGENT_TOOLS}
+
+    @app.post("/api/agents")
+    def add_agent(body: AgentConfig):
+        return registry.save_agent(**body.model_dump())
+
+    @app.put("/api/agents/{identifier}")
+    def change_agent(identifier: int, body: AgentConfig):
+        return registry.save_agent(identifier=identifier, **body.model_dump())
+
+    @app.delete("/api/agents/{identifier}")
+    def remove_agent(identifier: int):
+        registry.delete_agent(identifier)
+        return {"ok": True}
+
+    def open_projects():
+        return [entry for entry in registry.projects() if entry["status"] != "archived" and not entry["missing"]]
+
+    def tasks_in(projects, status, agent=None):
+        found = [task for entry in projects for task in list_tasks(entry) if task["status"] == status]
+        return [task for task in found if not agent or not agent["scope"] or task["project_id"] in agent["scope"]]
+
+    def completed_calendar_sources(db):
+        todos = [calendar_records.todo_source(item) for item in list_items(db)
+                 if item["kind"] == "todo" and item["status"] == "completed" and item["sync_state"] != "deleted"]
+        projects = [dict(row) for row in db.execute(
+            "SELECT id, name, path FROM workbench.projects WHERE status != 'archived' AND NOT missing"
+        ) if registry.in_sources(row["path"])]
+        tasks = [calendar_records.task_source(task) for task in tasks_in(projects, "done")]
+        return {entry["source"]: entry for entry in [*todos, *tasks]}
+
+    @app.get("/api/calendar-records")
+    def get_calendar_records():
+        with store.read(workbench_path=registry.path) as db:
+            return {"records": calendar_records.records(db), "sources": completed_calendar_sources(db)}
+
+    @app.post("/api/calendar-records/defaults")
+    def calendar_record_defaults(body: CalendarRecordBatch):
+        with store.read(workbench_path=registry.path) as db:
+            sources = completed_calendar_sources(db)
+            result = []
+            for op in body.operations:
+                if not op.sources or any(key not in sources for key in op.sources):
+                    raise ValueError("请选择已完成的事项")
+                result.append(calendar_records.defaults([sources[key] for key in op.sources], today()))
+            return {"defaults": result}
+
+    @app.post("/api/calendar-records/apply")
+    def apply_calendar_records(body: CalendarRecordBatch):
+        with lock, store.transaction(workbench_path=registry.path) as db:
+            return calendar_records.apply(db, [op.model_dump(exclude_unset=True) | {
+                "event_id": op.event_id, "values": op.values.model_dump(exclude_unset=True),
+            } for op in body.operations], completed_calendar_sources(db), today(),
+                datetime.now(CHINA).isoformat(timespec="seconds"), replace_existing=body.replace_existing)
+
+    @app.get("/api/calendar-records/suggestions")
+    def calendar_record_suggestions(days: Annotated[int, Query(ge=1, le=90)] = calendar_suggest.DEFAULT_DAYS):
+        with store.read(workbench_path=registry.path) as db:
+            sources = completed_calendar_sources(db)
+            recorded = calendar_records.records(db)
+            groups = calendar_suggest.suggest(
+                sources.values(), [item for item in list_items(db) if item["kind"] == "event"],
+                metadata(db), recorded, today(), days=days,
+            )
+            ignored = [sources.get(key, {"source": key, "title": key})
+                       for key, record in recorded.items() if record["method"] == "ignored"]
+            count = sum(len(row["entries"]) for mode, rows in groups.items() if mode != "skip" for row in rows)
+            return {"groups": groups, "ignored": ignored, "count": count, "days": days}
+
+    @app.post("/api/calendar-records/ignore")
+    def ignore_calendar_record(body: CalendarRecordRemoval):
+        with lock, store.transaction(workbench_path=registry.path) as db:
+            if body.source not in completed_calendar_sources(db):
+                raise ValueError("找不到已完成的事项")
+            record = calendar_records.records(db).get(body.source)
+            if record and record["event_id"]:
+                raise ValueError("该事项已记入日历")
+            db.execute(f"INSERT OR REPLACE INTO {calendar_records.TABLE} VALUES (?, NULL, 'ignored', ?)",
+                       (body.source, datetime.now(CHINA).isoformat(timespec="seconds")))
+            return {"ok": True}
+
+    @app.post("/api/calendar-records/restore-ignored")
+    def restore_calendar_record(body: CalendarRecordRemoval):
+        with lock, store.transaction(workbench_path=registry.path) as db:
+            db.execute(f"DELETE FROM {calendar_records.TABLE} WHERE source = ? AND method = 'ignored'", (body.source,))
+            return {"ok": True}
+
+    @app.post("/api/calendar-records/remove")
+    def remove_calendar_record(body: CalendarRecordRemoval):
+        with lock, store.transaction(workbench_path=registry.path) as db:
+            db.execute(f"DELETE FROM {calendar_records.TABLE} WHERE source = ?", (body.source,))
+            return {"ok": True}
+
+    @app.get("/api/tasks")
+    def get_tasks(project: str | None = None):
+        projects = [project_of(project)] if project else open_projects()
+        tasks = [task for entry in projects for task in list_tasks(entry)]
+        return {"tasks": tasks, "statuses": TASK_STATUSES}
+
+    @app.post("/api/projects/{identifier}/tasks")
+    def add_task(identifier: str, body: TaskCreate):
+        project = project_of(identifier)
+        fields = {"goal": body.goal, "criteria": body.criteria, "notes": body.notes}
+
+        def save(status, transform_fields=None):
+            return create_task(project, body.title, depends=body.depends, status=status,
+                               transform_fields=transform_fields, **fields)
+
+        with lock, TASK_CHANGES, registry.files:
+            if body.from_todo is None:
+                task = save(body.status)
+            else:
+                if registry.owner(body.from_todo) != identifier:
+                    raise ValueError("待办不属于这个项目")
+                task = None
+                copies = {}
+
+                def copy_todo_images(task_id, content):
+                    return {key: copy_image_references(value, project, "todo", body.from_todo, "task", task_id, copies)
+                            for key, value in content.items()}
+
+                try:
+                    with registry.todo_file(identifier) as items:
+                        todo = next((item for item in items if item["id"] == body.from_todo), None)
+                        if todo is None:
+                            raise KeyError("找不到项目待办")
+                        if todo["status"] != "open":
+                            raise ValueError("只有未完成的项目待办可以转为 Agent 任务")
+                        fields.update(task_fields_from_todo(body.notes, restore_sections=not (body.goal or body.criteria)))
+                        task = save("todo", copy_todo_images)
+                        items.remove(todo)
+                except Exception:
+                    if not task or any(item["id"] == body.from_todo
+                                       for item in read_todos(project["path"]) or []):
+                        if task:
+                            Path(task["file"]).unlink()
+                        for _, path in copies.values():
+                            path.unlink()
+                    raise
+        return {**task, "project_id": identifier, "project_name": project["name"], "project_path": project["path"]}
+
+    @app.post("/api/tasks/to-todo")
+    def task_to_todo(body: TaskRef):
+        project = project_of(body.project_id)
+        copies = {}
+
+        def copy_task_images(todo_id, notes):
+            return copy_image_references(notes, project, "task", body.task_id, "todo", todo_id, copies)
+
+        with TASK_CHANGES, registry.files:
+            try:
+                with move_task_to_todo(project, body.task_id) as (title, notes):
+                    return registry.add_todo(body.project_id, title, notes, transform_notes=copy_task_images)
+            except Exception:
+                for _, path in copies.values():
+                    path.unlink()
+                raise
+
+    @app.post("/api/tasks/action")
+    def task_action(body: TaskAction, background: BackgroundTasks):
+        project = project_of(body.project_id)
+
+        def schedule(project, task, event):
+            job = review_launch.prepare(project, task, event)
+            task["review_launch"] = dict(job["status"])
+            background.add_task(review_launch.start, job)
+
+        with TASK_CHANGES:
+            return change_status(project, body.task_id, body.action, body.feedback, schedule_review=schedule)
+
+    @app.post("/api/tasks/group-review")
+    def task_group_review(body: TaskGroupReview, background: BackgroundTasks):
+        from workbench.review_group import start_group
+
+        project = project_of(body.project_id)
+        result = {}
+
+        def schedule(project, task, event):
+            job = review_launch.prepare(project, task, event)
+            result["review_launch"] = dict(job["status"])
+            background.add_task(review_launch.start, job)
+
+        with TASK_CHANGES:
+            result.update(start_group(project, body.task_ids, schedule))
+        return result
+
+    @app.post("/api/tasks/open-review")
+    def open_review_checkout(body: TaskRef):
+        project = project_of(body.project_id)
+        task = read_task(task_path(project, body.task_id))
+        if not task or task["archived"]:
+            raise ValueError("任务没有可打开的验收版本")
+        if task["status"] == "reviewing" and task["review_delivery"]:
+            directory = Path(task["review_delivery"]["repository"]).resolve()
+        elif task["status"] == "review" and task["review_checkout"]:
+            directory = Path(task["review_checkout"]["directory"]).resolve()
+        else:
+            raise ValueError("任务没有可打开的验收版本")
+        root = Path(project["path"]).resolve()
+        if not directory.is_relative_to(root):
+            raise ValueError("验收目录必须在项目目录内")
+        open_folder(directory, "code")
+        return {"ok": True}
+
+    @app.post("/api/tasks/open-path")
+    def open_task_path(body: TaskPath):
+        project = project_of(body.project_id)
+        task = read_task(task_path(project, body.task_id))
+        path = resolve_task_path(project, task, body.path, body.base)
+        return {"ok": True, "path": str(path), "opened": open_path(path)}
+
+    @app.post("/api/tasks/dependencies/remove")
+    def task_dependency_remove(body: TaskDependencyRemove):
+        project = project_of(body.project_id)
+        with TASK_CHANGES:
+            return remove_task_dependencies(project, body.task_id, body.dependencies)
+
+    @app.post("/api/tasks/image")
+    def task_image_upload(project_id: Annotated[str, Form()], task_id: Annotated[str, Form()],
+                          image: Annotated[UploadFile, File()], feedback_action: Annotated[str, Form()] = ""):
+        project = project_of(project_id)
+        data, extension = attachment_data(image)
+        with TASK_CHANGES:
+            if feedback_action == "edit":
+                task = read_task(task_path(project, task_id))
+                require_feedback_editable(task)
+            elif feedback_action:
+                if feedback_action not in {"reject", "reopen"}:
+                    raise ValueError("未知的图片审核操作")
+                task = read_task(task_path(project, task_id))
+                if not task or task["status"] not in TRANSITIONS[feedback_action][0]:
+                    raise ValueError("任务当前状态不能为此操作添加图片")
+            else:
+                task = read_task(editable_task_path(project, task_id))
+            if task["archived"]:
+                raise ValueError("已归档任务不能添加图片")
+            relative, _ = write_attachment(project, "task", task_id, data, extension)
+        return {"path": relative}
+
+    @app.post("/api/project-todos/image")
+    def todo_image_upload(project_id: Annotated[str, Form()], todo_id: Annotated[int, Form()],
+                          image: Annotated[UploadFile, File()]):
+        project = project_of(project_id)
+        data, extension = attachment_data(image)
+        with registry.files:
+            if registry.owner(todo_id) != project_id:
+                raise KeyError("找不到项目待办")
+            relative, _ = write_attachment(project, "todo", todo_id, data, extension)
+        return {"path": relative}
+
+    @app.get("/api/project-todos/image")
+    def todo_image_read(project_id: str, path: str):
+        return attachment_response(project_of(project_id), "todo", path)
+
+    @app.get("/api/tasks/image")
+    def task_image_read(project_id: str, path: str):
+        return attachment_response(project_of(project_id), "task", path)
+
+    @app.put("/api/tasks/feedback")
+    def task_feedback(body: TaskFeedback):
+        project = project_of(body.project_id)
+        with TASK_CHANGES:
+            return edit_feedback(project, body.task_id, body.entry_id, body.text)
+
+    @app.post("/api/tasks/edit")
+    def task_edit(body: TaskEdit):
+        project = project_of(body.project_id)
+        with TASK_CHANGES:
+            return edit_task(project, body.task_id, title=body.title, goal=body.goal, criteria=body.criteria,
+                             notes=body.notes, depends=body.depends)
+
+    @app.post("/api/prompts/planner")
+    def get_planner_prompt(body: PlannerPrompt):
+        with TASK_CHANGES:
+            extra = [project_of(identifier) for identifier in body.project_ids]
+            if body.tasks is None:
+                tasks = tasks_in(open_projects(), "todo")
+            else:
+                if not body.tasks:
+                    raise ValueError("请选择至少一个待规划任务")
+                tasks = []
+                seen = set()
+                for ref in body.tasks:
+                    key = (ref.project_id, ref.task_id)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    project = project_of(ref.project_id)
+                    task = read_task(task_path(project, ref.task_id))
+                    if task is None or task["status"] not in {"todo", "planning", "draft", "blocked"} or task["archived"]:
+                        raise ValueError(f"任务 {project['name']} / {ref.task_id} 须为待规划、规划中、待确认或阻塞状态")
+                    tasks.append({**task, "project_id": project["id"], "project_name": project["name"],
+                                  "project_path": project["path"]})
+            if not tasks and not extra:
+                raise ValueError("没有待规划的任务。先在看板把待办「转为任务」，或勾选要讨论的项目")
+            changed = []
+            try:
+                for entry in tasks:
+                    if entry["status"] != "todo":
+                        continue
+                    project = project_of(entry["project_id"])
+                    path = task_path(project, entry["id"])
+                    original = path.read_text(encoding="utf-8-sig")
+                    result = change_status(project, entry["id"], "plan")
+                    changed.append((path, original))
+                    entry.update(result)
+                prompt = planner_prompt(extra, tasks)
+            except Exception:
+                for path, original in reversed(changed):
+                    write_atomic(path, original)
+                raise
+            return {"prompt": prompt, "tasks": tasks, "planning_count": len(changed)}
+
+    @app.post("/api/prompts/executor")
+    def get_executor_prompt(body: ExecutorPrompt):
+        with TASK_CHANGES:
+            refs = body.tasks or [
+                TaskRef(project_id=task["project_id"], task_id=task["id"])
+                for task in tasks_in(open_projects(), "approved")
+            ]
+            if not refs:
+                raise ValueError("没有待执行的任务")
+            tasks, pending, seen = [], [], set()
+            for ref in refs:
+                key = (ref.project_id, ref.task_id)
+                if key in seen:
+                    continue
+                seen.add(key)
+                project = project_of(ref.project_id)
+                path = task_path(project, ref.task_id)
+                task = read_task(path)
+                if task is None or task["status"] not in {"approved", "queued"} or task["archived"]:
+                    raise ValueError(f"任务 {ref.task_id} 不是「待执行」或「已派发」状态")
+                entry = {**task, "project_id": project["id"], "project_name": project["name"],
+                         "project_path": project["path"]}
+                tasks.append(entry)
+                if task["status"] == "approved":
+                    pending.append((project, path, entry, path.read_text(encoding="utf-8-sig")))
+            changed = []
+            try:
+                for project, path, entry, original in pending:
+                    result = change_status(project, entry["id"], "dispatch")
+                    changed.append((path, original))
+                    entry.update(result)
+                by_project = {}
+                for entry in tasks:
+                    key = entry["project_id"]
+                    if key not in by_project:
+                        by_project[key] = {task["id"]: task for task in list_tasks(project_of(key))}
+                    entry.update(by_project[key][entry["id"]])
+                prompt = executor_prompt(tasks)
+            except Exception:
+                for path, original in reversed(changed):
+                    write_atomic(path, original)
+                raise
+            return {"prompt": prompt, "tasks": tasks, "dispatched_count": len(changed)}
+
+    @app.get("/api/project-todos")
+    def project_todos(status: Literal["open", "done"] | None = None):
+        return {"todos": registry.todos(status=status)}
+
+    @app.post("/api/projects/{identifier}/todos")
+    def add_project_todo(identifier: str, body: ProjectTodoCreate):
+        return registry.add_todo(identifier, body.title, body.notes)
+
+    @app.patch("/api/project-todos/{identifier}")
+    def change_project_todo(identifier: int, body: ProjectTodoChange):
+        return registry.edit_todo(identifier, **body.model_dump(exclude_unset=True))
+
+    @app.delete("/api/project-todos/{identifier}")
+    def delete_project_todo(identifier: int):
+        registry.delete_todo(identifier)
+        return {"ok": True}
+
+    return app

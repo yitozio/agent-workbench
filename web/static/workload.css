@@ -1,0 +1,121 @@
+.workload-layout { display: grid; grid-template-columns: minmax(0, 1010px) minmax(6.5rem, 9rem); gap: 1rem; }
+.workload-controls, .workload-legend { display: flex; align-items: center; gap: .45rem; flex-wrap: wrap; }
+.workload-controls { margin-bottom: .8rem; }
+.workload-years { grid-area: 1 / 2 / span 2; align-self: start; display: flex; flex-direction: column; gap: .4rem; }
+.workload-years button { min-width: 6.5rem; text-align: left; }
+.workload-chart {
+  --heat-0: #eff2f5;
+  --heat-1: #aceebb;
+  --heat-2: #4ac26b;
+  --heat-3: #2da44e;
+  --heat-4: #116329;
+  --heat-edge: rgba(27,31,36,.06);
+  --heat-ink-light: #0f3d1d;
+  --heat-ink-dark: #fff;
+  min-width: 0;
+  padding: 1rem;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: .75rem;
+}
+.workload-chart h2, .workload-details h2 { margin: 0; font-size: 1rem; }
+.workload-stats { margin: .35rem 0 .75rem; color: var(--muted); font-size: .8rem; }
+.workload-scroll { overflow-x: auto; padding: 3px; }
+.workload-grid {
+  display: grid;
+  grid-template-columns: 22px repeat(var(--columns), clamp(18px, calc((100% - 22px - var(--columns) * 3px) / var(--columns)), 20px));
+  grid-template-rows: 1.25rem repeat(7, auto);
+  gap: 3px;
+  min-width: calc(25px + var(--columns) * 21px - 3px);
+}
+.workload-month-label, .workload-weekday { font-size: .68rem; color: var(--muted); white-space: nowrap; }
+.workload-weekday { align-self: center; line-height: 1; }
+.workload-grid .workload-day {
+  width: 100%;
+  max-width: 20px;
+  aspect-ratio: 1;
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -.03em;
+  text-align: center;
+  overflow: hidden;
+}
+.workload-day {
+  display: block;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 2px;
+  background: var(--heat);
+  box-shadow: inset 0 0 0 1px var(--heat-edge);
+}
+.workload-chart .level-0 { --heat: var(--heat-0); }
+.workload-chart .level-1 { --heat: var(--heat-1); }
+.workload-chart .level-2 { --heat: var(--heat-2); }
+.workload-chart .level-3 { --heat: var(--heat-3); }
+.workload-chart .level-4 { --heat: var(--heat-4); }
+.workload-chart .workload-day { color: var(--heat-ink-light); }
+.workload-chart .workload-day.level-3, .workload-chart .workload-day.level-4 { color: var(--heat-ink-dark); }
+.workload-day.workload-today { outline: 1px dashed var(--muted); }
+.workload-day:hover, .workload-day:focus-visible, .workload-day[aria-pressed="true"] { outline: 2px solid currentColor; }
+.workload-tooltip {
+  position: fixed;
+  z-index: 100;
+  transform: translate(-50%, calc(-100% - 7px));
+  padding: .35rem .55rem;
+  border-radius: .35rem;
+  background: #24292f;
+  color: #fff;
+  font-size: .75rem;
+  pointer-events: none;
+  white-space: nowrap;
+}
+.workload-chart-footer { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: .6rem; margin-top: .6rem; color: var(--muted); font-size: .75rem; }
+.workload-legend .workload-day { width: 16px; height: 16px; }
+.workload-legend i { display: inline-block; margin-inline-end: .25rem; vertical-align: middle; }
+.workload-bars { display: grid; grid-template-columns: repeat(var(--columns), minmax(11px, 1fr)); gap: 3px; min-width: calc(var(--columns) * 14px); }
+.workload-column {
+  display: grid;
+  grid-template-rows: 8rem 1.3rem;
+  grid-template-columns: minmax(0, 1fr); /* tick labels overflow instead of widening the bar */
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+}
+.workload-column small { justify-self: start; white-space: nowrap; font-size: .68rem; }
+/* The bar keeps 1rem above its tallest segment for the count, so segment heights stay proportional. */
+.workload-bar { display: flex; flex-direction: column-reverse; padding-top: 1rem; box-sizing: border-box; }
+.workload-bar-count { order: 1; font-size: .68rem; font-weight: 600; line-height: 1rem; text-align: center; color: var(--ink, currentColor); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.workload-bar span { background: var(--heat); }
+.workload-bar span:last-child { border-radius: 4px 4px 0 0; }
+.workload-column:hover .workload-bar, .workload-column[aria-pressed="true"] .workload-bar { background: var(--fill); }
+.workload-details { min-width: 0; }
+.workload-month { padding: .7rem 0 .8rem 1rem; border-left: 2px solid var(--line); margin-left: .35rem; }
+.workload-month h3 { margin: 0 0 .5rem; font-size: .8rem; color: var(--muted); }
+.workload-month details { border: 1px solid var(--line); border-radius: .6rem; padding: .6rem .75rem; margin-bottom: .4rem; }
+.workload-month summary { cursor: pointer; font-size: .9rem; }
+.workload-selection { display: flex; align-items: center; gap: .6rem; margin: .6rem 0; }
+.workload-entry { display: block; text-align: left; overflow-wrap: anywhere; background: transparent; border: 0; }
+.workload-more { margin-top: .5rem; }
+.workload-more[hidden] { display: none; }
+@media (prefers-color-scheme: dark) {
+  .workload-chart {
+    --heat-0: #151b23;
+    --heat-1: #033a16;
+    --heat-2: #196c2e;
+    --heat-3: #2ea043;
+    --heat-4: #56d364;
+    --heat-edge: rgba(240,246,252,.10);
+    --heat-ink-light: #f0f6fc;
+    --heat-ink-dark: #0d1117;
+  }
+}
+@media (max-width: 850px) {
+  .workload-layout { grid-template-columns: minmax(0, 1fr); }
+  .workload-years { grid-area: auto; flex-flow: row wrap; }
+  .workload-years button { min-width: 0; }
+}
