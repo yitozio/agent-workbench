@@ -52,6 +52,45 @@ def test_local_settings_and_task_targets(project, tmp_path, monkeypatch):
     assert len(restarted) == 4
 
 
+@pytest.mark.parametrize("event", ["start", "stop", "accept", "reject"])
+def test_self_restart_is_skipped(project, tmp_path, monkeypatch, event):
+    (tmp_path / "start-workbench.ps1").touch()
+    (tmp_path / "README.md").touch()
+    launch.save_settings(project, launch.ReviewSettings(
+        command=["start-workbench.ps1", "-Restart"],
+        stop_url="http://localhost:28766/api/shutdown",
+        ready_url="http://localhost:28766/api/runtime",
+        open=["README.md"],
+    ))
+    service = launch.ReviewLaunch(tmp_path, "instance", tmp_path / "data")
+    opened, subprocess_calls, requests = [], [], []
+    monkeypatch.setattr(launch, "launch_target", opened.append)
+    monkeypatch.setattr(launch.subprocess, "run", lambda *args, **kwargs: subprocess_calls.append(args))
+    monkeypatch.setattr(launch.subprocess, "Popen", lambda *args, **kwargs: subprocess_calls.append(args))
+    monkeypatch.setattr(launch.httpx, "post", lambda *args, **kwargs: requests.append(args))
+    monkeypatch.setattr(launch.httpx, "get", lambda *args, **kwargs: requests.append(args))
+    url = "https://example.test/task"
+    service.run(service.prepare(project, task(f"- 如何验收：\n  打开：{url}"), event))
+    status = service.status(project)
+    assert status["restart_skipped"] is True
+    assert status["phase"] == ("opened" if event == "start" else "done")
+    assert opened == ([tmp_path / "README.md", url] if event == "start" else [])
+    assert subprocess_calls == requests == []
+
+
+def test_executor_restart_rule_only_for_workbench(tmp_path):
+    from workbench.tasks import executor_prompt
+
+    def project_task(path):
+        return {"id": "T261207-16", "project_name": "demo", "project_path": str(path),
+                "title": "demo", "status": "queued"}
+
+    root = tmp_path / "workbench"
+    other = tmp_path / "other"
+    assert "start-workbench.ps1 -Restart" in executor_prompt([project_task(root)], app_root=root)
+    assert "start-workbench.ps1 -Restart" not in executor_prompt([project_task(other)], app_root=root)
+
+
 def test_empty_settings_and_task_executable(project, tmp_path, monkeypatch):
     service = launch.ReviewLaunch(tmp_path / "other", "instance", tmp_path / "home" / "data")
     monkeypatch.setattr(launch, "launch_target", lambda _: pytest.fail("Unexpected open"))

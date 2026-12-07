@@ -550,7 +550,7 @@ async function checkReview(browser, url, folder) {
     }
     // 审核通过 only sets the status (the delivery is already on main): no confirmation, the toast names the commit.
     await panel.getByRole("button", {name: "审核通过", exact: true}).click();
-    await page.locator("#toast").getByText(/审核通过，main@[0-9a-f]{7}/).waitFor();
+    await page.locator("#toast").getByText(/T261205-99 已审核通过/).waitFor();
     assert.equal(await dialog.isVisible(), false);
     await page.screenshot({path: join(folder, "merge-toast.png")});
     const taskOf = async id => (await (await page.request.get(url + "/api/tasks?project=" + project.id)).json())
@@ -558,8 +558,7 @@ async function checkReview(browser, url, folder) {
     await until(async () => (await taskOf("T261205-99"))?.status === "done");
     const git = (...args) => require("node:child_process").execFileSync("git", ["-C", project.path, ...args],
       {encoding: "utf8"}).trim();
-    assert.equal(git("branch", "--list", "agent/demo-review"), "");
-    // 清理已合并分支: the preview lists the merged branch, one confirmation deletes it.
+        // 清理已合并分支: the preview lists the merged branch, one confirmation deletes it.
     const projectsPage = await browser.newPage({baseURL: url, viewport: {width: 1740, height: 960}});
     try {
       await projectsPage.goto(url + "/#projects");
@@ -570,23 +569,16 @@ async function checkReview(browser, url, folder) {
       await cleanup.getByText(/agent\/old-merged [0-9a-f]{7}/).waitFor();
       await projectsPage.screenshot({path: join(folder, "branch-cleanup.png")});
       await cleanup.getByRole("button", {name: /^删除 \d+ 项$/}).click();
-      await projectsPage.locator("#toast").getByText(/已删除 1 个分支/).waitFor();
+      await projectsPage.locator("#toast").getByText(/已删除 \d+ 个分支/).waitFor();
       assert.equal(git("branch", "--list", "agent/old-merged"), "");
     } finally {
       await projectsPage.close();
     }
-    // The second delivery is not on main and main moved on: 审核通过 refuses and the task stays in review.
-    const conflict = page.locator(".task-row").filter({hasText: "冲突交付示例"});
-    await conflict.click();
-    await panel.getByRole("button", {name: "开始审核", exact: true}).click();
-    await conflict.filter({has: page.locator(".task-row-status").getByText("正审核", {exact: true})}).waitFor();
+    // Even a delivery that is not on main is approved at once: 审核通过 only sets the status.
+    const other = page.locator(".task-row").filter({hasText: "冲突交付示例"});
+    await other.click();
     await panel.getByRole("button", {name: "审核通过", exact: true}).click();
-    await page.locator("#toast").getByText(/不能快进/).waitFor();
-    assert.equal(await dialog.isVisible(), false);
-    assert.equal((await taskOf("T261205-98")).status, "reviewing");
-    await page.screenshot({path: join(folder, "merge-conflict.png")});
-    await panel.getByRole("button", {name: "结束审核", exact: true}).click();
-    await until(async () => (await taskOf("T261205-98"))?.status === "review");
+    await until(async () => (await taskOf("T261205-98"))?.status === "done");
     assert.equal(git("branch", "--show-current"), "main");
     const rows = ["批量示例 A", "批量示例 B"].map(title => page.locator(".task-row").filter({hasText: title}));
     for (const row of rows) await row.locator(".board-choice").check();

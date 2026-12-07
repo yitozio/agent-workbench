@@ -305,18 +305,24 @@ class ReviewLaunch:
             }:
                 raise ValueError(f"任务打开项只支持常用文档和图片：{target}")
         command = command_args(root, settings.command)
-        cwd = project_path(root, settings.cwd)
         self_restart = (
             bool(command) and
             str(self.app_root / "start-workbench.ps1") in command and
             any(arg.casefold() == "-restart" for arg in command)
         )
-        if self_restart and os.name == "nt":
-            status.update(phase="restarting", self_restart=True)
-            self.restart_workbench(command, cwd, settings, targets)
-            if not cancelled.is_set():
-                status.update(phase="opened" if targets else "done")
-            return
+        if self_restart:
+            status["restart_skipped"] = True
+        else:
+            self.prepare_environment(root, command, settings, status, cancelled)
+        for target in targets:
+            if cancelled.is_set():
+                return
+            launch_target(target)
+        if not cancelled.is_set():
+            status.update(phase="opened" if targets else "done")
+
+    def prepare_environment(self, root, command, settings, status, cancelled):
+        cwd = project_path(root, settings.cwd)
         if command or settings.stop_url:
             status.update(phase="restarting")
             if settings.stop_url:
@@ -337,12 +343,6 @@ class ReviewLaunch:
                 if monotonic() >= deadline:
                     raise ValueError(f"等待就绪超时：{settings.ready_url}")
                 cancelled.wait(0.5)
-        for target in targets:
-            if cancelled.is_set():
-                return
-            launch_target(target)
-        if not cancelled.is_set():
-            status.update(phase="opened" if targets else "done")
 
     def restart_workbench(self, command, cwd, settings, targets):
         # The launcher itself uses Win32_Process.Create for the replacement

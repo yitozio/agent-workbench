@@ -1439,57 +1439,22 @@ def accept_repo(tmp_path, base_branch="main"):
 
 
 def test_accept_without_conflict_merges_and_deletes_branch(tmp_path):
-    """A delivery not yet on main is fast-forwarded: no rebase, no squash, no checkout switch."""
-    project, git, repo, checkout, deliver, _ = accept_repo(tmp_path)
-    before = git("rev-parse", "HEAD")
-    deliver({"code.py": "value = 2\n"}, "✨ feat(code): 更新: 第一步")
-    tip = deliver({"other.py": "x = 1\n"}, "🐛 fix(code): 修复: 第二步")
-    saved = change_status(project, "T261206-90", "accept")
-    assert saved["status"] == "done"
-    assert saved["review_message"] == f"审核通过，main@{tip}"
-    assert git("branch", "--show-current") == "main"
-    assert git("rev-parse", "--short", "HEAD") == tip
-    assert git("rev-list", "--count", f"{before}..HEAD") == "2"
-    assert git("rev-list", "--merges", "HEAD") == ""
-    assert git("branch", "--list", "agent/T261206-90") == ""
-    assert not checkout.exists()
-    assert f"已删除分支 agent/T261206-90（原提交 {tip}，可用 git branch agent/T261206-90 {tip} 恢复）" in saved["sections"]["执行记录"]
-    assert (repo / "code.py").read_text(encoding="utf-8") == "value = 2\n"
-    assert (repo / "other.py").exists()
-
-
-def test_accept_refuses_when_integration_branch_moved(tmp_path):
-    """When main cannot be fast-forwarded the task stays in review and Git is untouched."""
+    """Even with the integration branch moved on, 审核通过 only sets the status."""
     project, git, repo, checkout, deliver, integrate = accept_repo(tmp_path)
     tip = deliver({"code.py": "value = 2\n"})
     integrate({"code.py": "value = 3\n"})
     change_status(project, "T261206-90", "start_review")
     before = git("rev-parse", "HEAD")
-    with pytest.raises(ValueError, match="不能快进"):
-        change_status(project, "T261206-90", "accept")
-    assert read_task(Path(project["path"]) / ".workbench" / "tasks" / "T261206-90.md")["status"] == "reviewing"
-    assert git("rev-parse", "HEAD") == before and git("branch", "--show-current") == "main"
-    assert git("rev-parse", "--short", "agent/T261206-90") == tip and checkout.exists()
-    returned = change_status(project, "T261206-90", "reject", "请 rebase 后重新交付")
-    assert returned["status"] == "todo"
-
-
-def test_accept_uses_project_branch_when_base_is_gone(tmp_path):
-    from workbench.review_launch import ReviewSettings, save_settings
-
-    project, git, repo, checkout, deliver, _ = accept_repo(tmp_path, base_branch="old-integration")
-    deliver({"code.py": "value = 2\n"})
-    git("branch", "dev", "main")
-    git("branch", "-D", "old-integration")
-    save_settings(project, ReviewSettings(merge_branch="dev"))
-    change_status(project, "T261206-90", "start_review")
-    before = git("rev-parse", "HEAD")
     saved = change_status(project, "T261206-90", "accept")
     assert saved["status"] == "done"
-    assert saved["review_message"].startswith("审核通过，dev@")
-    # dev is not checked out anywhere: only the ref moves, the main checkout stays on main.
-    assert git("branch", "--show-current") == "main" and git("rev-parse", "HEAD") == before
-    assert git("show", "dev:code.py") == "value = 2"
+    assert git("rev-parse", "HEAD") == before and git("branch", "--show-current") == "main"
+    assert git("rev-parse", "--short", "agent/T261206-90") == tip and checkout.exists()
+
+
+def test_review_settings_reject_bad_branch_names(tmp_path):
+    from workbench.review_launch import ReviewSettings, save_settings
+
+    project, *_ = accept_repo(tmp_path)
     with pytest.raises(ValueError, match="无效的分支名"):
         save_settings(project, ReviewSettings(merge_branch="bad..name"))
 
@@ -1520,10 +1485,10 @@ def test_integrated_reviews_do_not_change_head(tmp_path, monkeypatch):
     card.write_text(card.read_text(encoding="utf-8").replace("review_group: ", "review_group: old").replace("review_base: ", "review_base: old"), encoding="utf-8")
     done = change_status(project, "T261206-90", "accept")
     assert done["status"] == "done" and not done["review_group"] and not done["review_base"]
-    assert f"已在 dev@{tip}，审核通过" in done["sections"]["执行记录"]
     assert git("branch", "--show-current") == "dev" and git("rev-parse", "HEAD") == head
     assert git("rev-list", "--count", "HEAD") == count
-    assert git("branch", "--list", "agent/T261206-90") == "" and not checkout.exists()
+    # 审核通过 is only a status: the executor already removed (or will remove) its branch.
+    assert git("branch", "--list", "agent/T261206-90") != "" and checkout.exists()
 
 
 def test_no_project_sources_by_default(tmp_path):
@@ -1535,24 +1500,6 @@ def test_no_project_sources_by_default(tmp_path):
 
 
 # --- T261207-06: 工作树文件夹删不掉时仍删除分支；清理压缩合并的分支和残留文件夹 ---
-
-@pytest.mark.skipif(os.name != "nt", reason="Windows keeps a process's current folder from being deleted")
-def test_accept_preserves_worktree_if_removal_cannot_finish(tmp_path):
-    import sys
-
-    project, git, repo, checkout, deliver, _ = accept_repo(tmp_path)
-    deliver({"code.py": "value = 2\n"})
-    change_status(project, "T261206-90", "start_review")
-    # Another program working inside the folder, as an executor's shell did in T261207-04.
-    busy = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], cwd=checkout)
-    try:
-        saved = change_status(project, "T261206-90", "accept")
-    finally:
-        busy.kill()
-        busy.wait()
-    assert saved["status"] == "done"
-    assert "已保留工作树" in saved["review_warning"] or "暂时删不掉" in saved["review_warning"]
-
 
 def test_accept_keeps_branch_when_worktree_has_changes(tmp_path):
     project, git, repo, checkout, deliver, _ = accept_repo(tmp_path)

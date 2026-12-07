@@ -13,7 +13,7 @@ from pathlib import Path
 
 from core.models import CHINA
 from workbench.progress import progress_untracked
-from workbench.review import accept_directly, after_review_switch, review_repository
+from workbench.review import after_review_switch
 
 TASK_DIR = Path(".workbench") / "tasks"
 TASK_ID = re.compile(r"^T\d{6}-\d{2,3}$")
@@ -150,9 +150,9 @@ def parse_review_delivery(record):
     if not lines:
         return None
     match = re.fullmatch(
-        r"交付：仓库 (.+)，分支 (\S+)，提交 ([0-9a-fA-F]{7,40})，基于 (\S+?)@([0-9a-fA-F]{7,40})",
-        # The executor prompt's template ends the sentence with 。
-        lines[-1].rstrip("。. "),
+        # Executors sometimes end the sentence with 。 or add a note after it (「。完整提交 …」).
+        r"交付：仓库 (.+?)，分支 (\S+)，提交 ([0-9a-fA-F]{7,40})，基于 (\S+?)@([0-9a-fA-F]{7,40})(?:[。.，,；;\s].*)?",
+        lines[-1].strip(),
     )
     if not match:
         return None
@@ -426,16 +426,9 @@ def change_status(project, identifier, action, feedback="", *, schedule_review=N
     event = {"start_review": "start", "stop_review": "stop", "accept": "accept", "reject": "reject"}.get(action)
     if action == "reject" and task["status"] not in {"review", "reviewing"}:
         event = None
+    # 审核 is only a status: it tells the person which deliveries they have not looked at yet.
+    # The code is already on the integration branch, so no Git and no delivery-record check here.
     warning, message = "", ""
-    if action == "accept":
-        if task["review_delivery"]:
-            repo = review_repository(project, task["review_delivery"])
-            records, warning, merged = accept_directly(repo, task, merge_target(project))
-            for record in records:
-                text = append_section(text, "执行记录", "- " + record)
-            message = f"审核通过，{merged['branch']}@{merged['commit']}"
-        elif delivery_lines(task["sections"]["执行记录"]):
-            raise ValueError("交付记录格式无效，请先修正交付记录")
     if event:
         for field in ("review_base", "review_group", "review_conflict"):
             if task[field]:
@@ -620,7 +613,6 @@ def append_section(text, name, entry):
 RULES = """工作规则：
 - 遵守你的全局 Agent 规则（例如 ~/.codex/AGENTS.md、~/.claude/CLAUDE.md）：一个任务一个 agent/<task-name> 分支，维护 PROGRESS.md，按规范提交 commit（footer 写 Agent 标识），不批量删除文件。
 - 只在列出的项目目录内工作。
-- 不留失效分支：分支 rebase 并快进进集成分支后旧分支即失效，不另建备份分支；执行者快进后立即删除任务分支和工作树（审核通过时工作台也会清理遗留的）。任务被放弃或被其他任务取代时，删除它的 agent/<编号> 分支和工作树（git worktree remove 不加 --force），删除前把分支名和完整 hash 写进执行记录，需要时用 git branch <名> <hash> 恢复。本条就是用户对删除这类失效分支和工作树的授权，不必再问。
 - 尽量把任务拆成可以相互独立执行的任务。depends 只填写缺了它就无法开始的任务（需要它产出的接口、数据或文件，或必然修改同一段代码而冲突）；只是相关、或先做更好的，不写 depends，在说明里写一句即可。
 - 任务文件位于项目的 .workbench/tasks/ 目录，由 AI Agent 工作台管理。执行者只改 status、executor、updated 字段和「执行总结」「执行记录」「阻塞」段落，不改「审核意见」。不要把 .workbench/ 目录提交到 git。"""
 
@@ -756,14 +748,15 @@ status 为 todo 或 planning 且「审核意见」里有我的退回意见的任
 {FORMAT.format(day=day, author='你的名称', now=stamp())}"""
 
 
-EXECUTOR_WORKTREE_RULES = """- 主目录始终停在 {branch}：不要在主目录 git switch/checkout 到任务分支。在项目目录的 .worktrees/<任务编号> 下，从 {branch} 创建 agent/<任务编号> 分支和工作树。依赖任务交付后，其代码应已进入 {branch}；从该集成分支开始。
+EXECUTOR_WORKTREE_RULES = """- 不留失效分支：分支 rebase 并快进进集成分支后旧分支即失效，不另建备份分支；执行者快进后立即删除任务分支和工作树，所以任务一完成，代码已在集成分支、任务分支已删除。任务被放弃或被其他任务取代时，删除它的 agent/<编号> 分支和工作树（git worktree remove 不加 --force），删除前把分支名和完整 hash 写进执行记录，需要时用 git branch <名> <hash> 恢复。本条就是用户对删除这类失效分支和工作树的授权，不必再问。
+- 主目录始终停在 {branch}：不要在主目录 git switch/checkout 到任务分支。在项目目录的 .worktrees/<任务编号> 下，从 {branch} 创建 agent/<任务编号> 分支和工作树。依赖任务交付后，其代码应已进入 {branch}；从该集成分支开始。
 - 交付前 rebase 到最新的 {branch}，解决冲突并把本任务压缩成 1 个提交，然后重新验证。提交标题为 <emoji> <type>(<scope>): <编号> <标题>，正文写「做了什么」，footer 写 Agent: <执行者>。
 - 若 {branch} 检出在主目录，执行 git -C "<主目录>" merge --ff-only agent/<任务编号>；若未在任何工作树检出，在任务工作树运行 git fetch . agent/<任务编号>:{branch}。不切换主目录，不用 --force、reset 或 branch -f 移动集成分支。
 - 快进失败时，若 {branch} 又前进，重新 rebase、压缩、验证并重试；若主目录未提交的修改妨碍快进，保留修改，标记 blocked 并在「阻塞」列出文件。
 - 任务一完成就进 {branch}，不等审核：确认提交已进入 {branch} 后，写交付记录，再用 git worktree remove（不加 --force）删除任务工作树、git branch -d 删除 agent/<任务编号> 分支，然后标为待审核。审核状态不影响代码是否在 {branch}。
-- 工作台的「开始审核」「结束审核」「审核通过」只改任务状态，不切换主目录、不检出任务分支、不 rebase 或压缩；用户直接在主目录的 {branch} 上验收，交付前必须已快进进 {branch}。
-- 交付：仓库 <项目主目录（Git 仓库根目录）>，分支 agent/<任务编号>，提交 <短 hash>，基于 {branch}@<父提交短 hash>。
-- 退回后从最新的 {branch} 重新创建 agent/<任务编号> 分支和工作树，继续修改，压缩成 1 个新提交并快进，删除分支和工作树，再追加一行交付记录。"""
+- 工作台的「开始审核」「结束审核」「审核通过」只改任务状态，不切换主目录、不检出任务分支、不 rebase 或压缩；审核只用来标记用户还没看过的交付；用户直接在主目录的 {branch} 上验收，交付前必须已快进进 {branch}。
+- 交付：仓库 <项目主目录（Git 仓库根目录）>，分支 agent/<任务编号>，提交 <短 hash>，基于 {branch}@<父提交短 hash>。交付记录单独占一行，不在同一行追加完整 hash、清理记录等其他内容，另起一行写。
+- 退回后在已进入 {branch} 的提交之上继续：从最新的 {branch} 新建 agent/<任务编号> 分支和工作树，把修改作为新提交追加（不 revert、不改写已进入 {branch} 的提交），压缩成 1 个新提交并快进，删除分支和工作树，再追加一行交付记录。历史始终线性。"""
 
 
 def executor_worktree_rules(tasks):
@@ -786,7 +779,17 @@ def executor_worktree_rules(tasks):
     return generic + "\n- 各项目的集成分支：" + "；".join(named) + "。"
 
 
-def executor_prompt(tasks):
+def executor_prompt(tasks, app_root=None):
+    root = Path(app_root or Path(__file__).resolve().parents[1]).resolve()
+    restarts = ""
+    if any(task.get("project_path") and Path(task["project_path"]).resolve() == root for task in tasks):
+        restarts = (
+            "\n- 工作台自身项目快进到集成分支（本仓库为 dev）并删除任务分支和工作树后，"
+            "若改动涉及服务端（.py、pyproject.toml、uv.lock 或启动脚本），"
+            "在主目录运行 .\\start-workbench.ps1 -Restart，并在执行记录写明结果。"
+            "只修改 web/static/ 或文档时无需重启，在执行总结写「刷新浏览器即可看到」。"
+            "审核前后如需重启，由用户自行操作。"
+        )
     return f"""请帮我执行 AI Agent 工作台中已派发的任务（你在这一轮扮演执行者）。
 
 {UNATTENDED_RULES}
@@ -833,4 +836,4 @@ def executor_prompt(tasks):
 
 {RULES}
 - 任务文件中的 ![](assets/…) 图片位于同目录的 assets/ 下，需要时可打开查看；规划者也可用同样格式引用图片。
-{executor_worktree_rules(tasks)}{executor_progress_rules(tasks)}"""
+{executor_worktree_rules(tasks)}{executor_progress_rules(tasks)}{restarts}"""

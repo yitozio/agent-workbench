@@ -62,56 +62,28 @@ def test_review_actions_are_labels(review_project):
     assert tracked.read_text() == "local edit"
 
 
-def test_accept_delivered_task_only_labels_and_cleans_up(review_project):
-    project, git, _, tracked, tip, checkout, _ = review_project
-    git("merge", "--ff-only", "agent/T261205-03")  # the executor fast-forwarded main
+def test_accept_is_only_a_status(review_project):
+    """审核通过 tells the person they have looked at a delivery: no Git, no record check."""
+    project, git, card, tracked, tip, checkout, _ = review_project
+    tracked.write_text("local edit")
     head = git("rev-parse", "HEAD")
-    tracked.write_text("local edit")  # uncommitted work in the main checkout does not matter
-    saved = change_status(project, "T261205-03", "accept")
-    assert saved["status"] == "done"
-    assert saved["review_message"] == f"审核通过，main@{tip}"
+    branches = git("branch", "--list")
+    card("T261205-04", "交付：仓库 relative，分支 x，提交 abc1234，基于 main@abc1234")  # malformed record
+    for identifier in ("T261205-03", "T261205-04"):
+        saved = change_status(project, identifier, "accept")
+        assert saved["status"] == "done"
     assert git("rev-parse", "HEAD") == head and git("branch", "--show-current") == "main"
+    assert git("branch", "--list") == branches and checkout.exists()
     assert tracked.read_text() == "local edit"
-    assert not checkout.exists() and git("branch", "--list", "agent/T261205-03") == ""
-    assert f"已删除分支 agent/T261205-03（原提交 {tip}，" in saved["sections"]["执行记录"]
-
-
-def test_accept_fast_forwards_a_delivery_not_yet_on_main(review_project):
-    project, git, card, tracked, tip, checkout, _ = review_project
-    saved = change_status(project, "T261205-03", "accept")
-    assert saved["status"] == "done"
-    assert git("rev-parse", "--short", "HEAD") == tip and git("branch", "--show-current") == "main"
-    assert len(git("show", "-s", "--format=%P").split()) == 1  # no merge or squash commit
-    assert tracked.read_text() == "task"
-    assert f"已把 main 快进到 {tip}" in saved["sections"]["执行记录"]
-    assert not checkout.exists()
-
-
-def test_accept_fast_forwards_main_that_is_not_checked_out(review_project):
-    project, git, card, tracked, tip, checkout, _ = review_project
-    git("switch", "-c", "other")
-    assert change_status(project, "T261205-03", "accept")["status"] == "done"
-    assert git("branch", "--show-current") == "other" and tracked.read_text() == "main"
-    assert git("rev-parse", "--short", "main") == tip
-
-
-def test_accept_refuses_when_main_moved_on(review_project):
-    project, git, card, tracked, tip, checkout, _ = review_project
-    tracked.write_text("conflict")
-    git("commit", "-am", "conflict")
-    head = git("rev-parse", "HEAD")
-    with pytest.raises(ValueError, match="不能快进"):
-        change_status(project, "T261205-03", "accept")
-    assert git("rev-parse", "HEAD") == head
-    assert git("rev-parse", "--short", "agent/T261205-03") == tip and checkout.exists()
-    tasks = Path(project["path"]) / ".workbench" / "tasks" / "T261205-03.md"
-    assert "status: review\n" in tasks.read_text(encoding="utf-8")
+    assert git("rev-parse", "--short", "agent/T261205-03") == tip
 
 
 def test_delivery_parse_and_legacy(review_project):
     project, _, card, _, _, _, record = review_project
     assert parse_review_delivery(record)["branch"] == "agent/T261205-03"
     assert parse_review_delivery(record + "。")["base_commit"] == record.rsplit("@", 1)[1]
+    noted = parse_review_delivery(record + "。完整提交 " + "a" * 40 + "。")
+    assert noted["base_commit"] == record.rsplit("@", 1)[1] and noted["branch"] == "agent/T261205-03"
     assert parse_review_delivery(record + "\n- " + record.replace("main@", "dev@"))["base_branch"] == "dev"
     invalid = "交付：仓库 repo，分支 agent/example，提交 abc1234，基于 main@abc1234"
     assert parse_review_delivery(record + "\n" + invalid) is None
@@ -141,8 +113,7 @@ def test_review_without_delivery_skips_checkout(review_project):
     card("T261205-06", "交付：仓库 relative，分支 x，提交 abc1234，基于 main@abc1234")
     broken = change_status(project, "T261205-06", "start_review")
     assert broken["status"] == "reviewing"
-    with pytest.raises(ValueError, match="交付记录格式无效"):
-        change_status(project, "T261205-06", "accept")
+    assert change_status(project, "T261205-06", "accept")["status"] == "done"
 
 
 def staged_project(review_project):
@@ -171,7 +142,6 @@ def test_board_card_has_no_release_count(review_project):
     from workbench.projects import board
 
     project, git = staged_project(review_project)
-    git("switch", "feat")
     change_status(project, "T261205-03", "accept")
     assert "release" not in board(BoardRegistry(project))[0]
 
@@ -190,15 +160,3 @@ def test_release_operation_is_unavailable(tmp_path):
     endpoint = f"/api/projects/{project['id']}/release"
     assert client.get(endpoint).status_code in {404, 405}
     assert client.post(endpoint).status_code in {404, 405}
-
-
-def test_accept_after_executor_removed_branch(review_project):
-    """Executors fast-forward and delete their branch and worktree at delivery; 审核通过 only labels."""
-    project, git, card, tracked, tip, checkout, _ = review_project
-    git("merge", "--ff-only", "agent/T261205-03")
-    git("worktree", "remove", str(checkout))
-    git("branch", "-d", "agent/T261205-03")
-    head = git("rev-parse", "HEAD")
-    saved = change_status(project, "T261205-03", "accept")
-    assert saved["status"] == "done" and saved["review_message"] == f"审核通过，main@{tip}"
-    assert git("rev-parse", "HEAD") == head and git("branch", "--show-current") == "main"

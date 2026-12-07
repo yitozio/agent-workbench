@@ -1483,7 +1483,7 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
                     if key not in by_project:
                         by_project[key] = {task["id"]: task for task in list_tasks(project_of(key))}
                     entry.update(by_project[key][entry["id"]])
-                prompt = executor_prompt(tasks)
+                prompt = executor_prompt(tasks, app_root=root)
             except Exception:
                 for path, original in reversed(changed):
                     write_atomic(path, original)

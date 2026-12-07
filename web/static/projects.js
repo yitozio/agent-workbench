@@ -748,7 +748,6 @@ function watchReviewLaunch(projectId, initial) {
   reviewLaunchPolls.set(projectId, token);
   const deadline = Date.now() + 660000;
   let reported = "";
-  let disconnected = false;
   function report(message, level = "info", control = null) {
     if (message === reported) return;
     reported = message;
@@ -761,8 +760,7 @@ function watchReviewLaunch(projectId, initial) {
       status = await api(path);
       if (status.instance !== initial.instance) return location.reload();
     } catch {
-      disconnected = true;
-      report("工作台正在重启…");
+      report("正在重新连接工作台…");
       try {
         const runtime = await api("/runtime");
         if (runtime.instance !== initial.instance) return location.reload();
@@ -776,6 +774,8 @@ function watchReviewLaunch(projectId, initial) {
         watchReviewLaunch(projectId, await api(path + "/retry", "POST"));
       }), "toast-action");
       report(title + job.error, "error", retry);
+    } else if (job?.restart_skipped && ["opened", "done"].includes(job.phase)) {
+      report(title + "工作台不在审核时自动重启，需要时请在项目目录运行 .\\start-workbench.ps1 -Restart");
     } else if (job?.phase === "opened") {
       report(title + "已打开", "success");
     } else if (job?.phase === "done") {
@@ -783,8 +783,7 @@ function watchReviewLaunch(projectId, initial) {
     } else if (Date.now() >= deadline) {
       report(title + "等待工作台或审核环境超时", "error");
     } else {
-      if (job?.self_restart || disconnected) report("工作台正在重启…");
-      else if (job?.phase === "restarting") report(title + "重启中…");
+      if (job?.phase === "restarting") report(title + "重启中…");
       else if (job?.phase === "waiting") report(title + "等待就绪…");
       setTimeout(poll, 1000);
       return;

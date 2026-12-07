@@ -61,6 +61,7 @@ async function taskAction(task, actionName, control, feedback = "") {
     await refreshTasks();
     if (saved.review_message) toast(saved.review_message + (saved.review_warning ? "；" + saved.review_warning : ""), saved.review_warning ? "warning" : "success");
     else if (saved.review_warning) toast(saved.review_warning, "warning");
+    else if (actionName === "accept") toast(task.id + " 已审核通过", "success");
     if (actionName === "unreject") toast(task.id + " 已撤销退回");
     if (actionName === "redispatch") redispatchToast(task);
   }, error => toast(error.message, "error"));
