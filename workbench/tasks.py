@@ -618,8 +618,9 @@ def append_section(text, name, entry):
     return "\n".join(merged) + "\n"
 
 RULES = """工作规则：
-- 遵守 ~/.codex/AGENTS.md 中的全局 Agent 规则：一个任务一个 agent/<task-name> 分支，维护 PROGRESS.md，按规范提交 commit（footer 写 Agent 标识），不批量删除文件。
+- 遵守你的全局 Agent 规则（例如 ~/.codex/AGENTS.md、~/.claude/CLAUDE.md）：一个任务一个 agent/<task-name> 分支，维护 PROGRESS.md，按规范提交 commit（footer 写 Agent 标识），不批量删除文件。
 - 只在列出的项目目录内工作。
+- 不留失效分支：分支 rebase 并快进进集成分支后旧分支即失效，不另建备份分支；执行者快进后立即删除任务分支和工作树（审核通过时工作台也会清理遗留的）。任务被放弃或被其他任务取代时，删除它的 agent/<编号> 分支和工作树（git worktree remove 不加 --force），删除前把分支名和完整 hash 写进执行记录，需要时用 git branch <名> <hash> 恢复。本条就是用户对删除这类失效分支和工作树的授权，不必再问。
 - 尽量把任务拆成可以相互独立执行的任务。depends 只填写缺了它就无法开始的任务（需要它产出的接口、数据或文件，或必然修改同一段代码而冲突）；只是相关、或先做更好的，不写 depends，在说明里写一句即可。
 - 任务文件位于项目的 .workbench/tasks/ 目录，由 AI Agent 工作台管理。执行者只改 status、executor、updated 字段和「执行总结」「执行记录」「阻塞」段落，不改「审核意见」。不要把 .workbench/ 目录提交到 git。"""
 
@@ -738,8 +739,8 @@ def planner_prompt(projects, tasks):
 {listed}
 {("其他可以新建任务的项目：" + chr(10) + extra + chr(10)) if extra else ""}
 {("对每个列出的任务：" if review else "对每个待规划任务：")}
-1. 阅读对应项目的代码、README 和 PROGRESS.md，理解现状。不清楚的地方先问我。{planner_progress_note(projects, tasks)}
-2. 在同一个任务文件里补全「目标」「完成标准」「说明」，必要时改写 title、填写 depends（依赖的任务编号）。按无人值守执行来写，完成标准须能由执行者自行验证。需要用户事先决定的问题，在规划时问清楚。一件事太大时，可以拆成多个任务文件。
+1. 阅读对应项目的代码、README 和 PROGRESS.md，理解现状。默认无人值守：不清楚的地方不要停下来问，按项目现状和全局规则选最合理的做法，在「说明」中用一行「假设：…」写明。{planner_progress_note(projects, tasks)}
+2. 在同一个任务文件里补全「目标」「完成标准」「说明」，必要时改写 title、填写 depends（依赖的任务编号）。按无人值守执行来写，完成标准须能由执行者自行验证。会改变任务目标、必须由用户决定的问题，在「说明」中用一行「待确认：…」列出并给出建议，照常改为 draft，由用户在工作台确认时决定。一件事太大时，可以拆成多个任务文件。
 3. 写完把 status 改为 draft（待确认），author 写你自己的名称（例如 Claude、Codex、ChatGPT），更新 updated。
 status 为 todo 或 planning 且「审核意见」里有我的退回意见的任务，是被退回重新规划的：先读执行记录和退回意见，按意见改写，写完同样改为 draft。
 退回重规划时保留现有「执行总结」；新任务将该段留空。
@@ -755,14 +756,14 @@ status 为 todo 或 planning 且「审核意见」里有我的退回意见的任
 {FORMAT.format(day=day, author='你的名称', now=stamp())}"""
 
 
-EXECUTOR_WORKTREE_RULES = """- 在项目目录的 .worktrees/<任务编号> 下，从 {branch} 创建 agent/<任务编号> 分支。依赖任务交付后，其代码应已进入 {branch}；从该集成分支开始。
-- 交付前 rebase 到最新的 {branch}，解决冲突并把本任务压缩成 1 个提交，然后重新验证。提交标题为 <emoji> <type>: <编号> <标题>，正文写「做了什么」，footer 写 Agent: <执行者>。
+EXECUTOR_WORKTREE_RULES = """- 主目录始终停在 {branch}：不要在主目录 git switch/checkout 到任务分支。在项目目录的 .worktrees/<任务编号> 下，从 {branch} 创建 agent/<任务编号> 分支和工作树。依赖任务交付后，其代码应已进入 {branch}；从该集成分支开始。
+- 交付前 rebase 到最新的 {branch}，解决冲突并把本任务压缩成 1 个提交，然后重新验证。提交标题为 <emoji> <type>(<scope>): <编号> <标题>，正文写「做了什么」，footer 写 Agent: <执行者>。
 - 若 {branch} 检出在主目录，执行 git -C "<主目录>" merge --ff-only agent/<任务编号>；若未在任何工作树检出，在任务工作树运行 git fetch . agent/<任务编号>:{branch}。不切换主目录，不用 --force、reset 或 branch -f 移动集成分支。
 - 快进失败时，若 {branch} 又前进，重新 rebase、压缩、验证并重试；若主目录未提交的修改妨碍快进，保留修改，标记 blocked 并在「阻塞」列出文件。
-- 确认提交已进入 {branch} 后，写交付记录，再标为待审核。保留任务分支和工作树，由工作台在审核通过时清理。
+- 任务一完成就进 {branch}，不等审核：确认提交已进入 {branch} 后，写交付记录，再用 git worktree remove（不加 --force）删除任务工作树、git branch -d 删除 agent/<任务编号> 分支，然后标为待审核。审核状态不影响代码是否在 {branch}。
 - 工作台的「开始审核」「结束审核」「审核通过」只改任务状态，不切换主目录、不检出任务分支、不 rebase 或压缩；用户直接在主目录的 {branch} 上验收，交付前必须已快进进 {branch}。
 - 交付：仓库 <项目主目录（Git 仓库根目录）>，分支 agent/<任务编号>，提交 <短 hash>，基于 {branch}@<父提交短 hash>。
-- 退回后在原任务工作树 rebase 到最新的 {branch}，继续修改，压缩成 1 个新提交并快进，再追加一行交付记录。"""
+- 退回后从最新的 {branch} 重新创建 agent/<任务编号> 分支和工作树，继续修改，压缩成 1 个新提交并快进，删除分支和工作树，再追加一行交付记录。"""
 
 
 def executor_worktree_rules(tasks):

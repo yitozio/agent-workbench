@@ -190,3 +190,15 @@ def test_release_operation_is_unavailable(tmp_path):
     endpoint = f"/api/projects/{project['id']}/release"
     assert client.get(endpoint).status_code in {404, 405}
     assert client.post(endpoint).status_code in {404, 405}
+
+
+def test_accept_after_executor_removed_branch(review_project):
+    """Executors fast-forward and delete their branch and worktree at delivery; 审核通过 only labels."""
+    project, git, card, tracked, tip, checkout, _ = review_project
+    git("merge", "--ff-only", "agent/T261205-03")
+    git("worktree", "remove", str(checkout))
+    git("branch", "-d", "agent/T261205-03")
+    head = git("rev-parse", "HEAD")
+    saved = change_status(project, "T261205-03", "accept")
+    assert saved["status"] == "done" and saved["review_message"] == f"审核通过，main@{tip}"
+    assert git("rev-parse", "HEAD") == head and git("branch", "--show-current") == "main"

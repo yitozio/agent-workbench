@@ -47,7 +47,7 @@ def test_block_prompts_and_nonblocked_transition(tmp_path):
     planning = planner_prompt([], [blocked])
     assert f"无人值守执行：{unattended}" in planning
     assert "完成标准须能由执行者自行验证" in planning
-    assert "需要用户事先决定的问题，在规划时问清楚" in planning
+    assert "待确认：…" in planning and "先问我" not in planning
     assert "先读「阻塞」段落和执行记录" in planning
 
 
