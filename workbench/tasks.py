@@ -13,8 +13,7 @@ from pathlib import Path
 
 from core.models import CHINA
 from workbench.progress import progress_untracked
-from workbench.review import (MergeConflict, accept_directly, after_review_switch, finish_review, review_repository,
-                              start_review)
+from workbench.review import accept_directly, after_review_switch, review_repository
 
 TASK_DIR = Path(".workbench") / "tasks"
 TASK_ID = re.compile(r"^T\d{6}-\d{2,3}$")
@@ -423,91 +422,25 @@ def change_status(project, identifier, action, feedback="", *, schedule_review=N
         if task["archived"] or target not in {"draft", "review"}:
             raise ValueError("此任务没有可撤销的退回记录")
         feedback = "撤销退回"
-    if task["review_group"] and task["status"] == "reviewing" and action in {"accept", "stop_review", "reject"}:
-        from workbench.review_group import finish_group  # review_group imports this module
-        return finish_group(project, task, action, feedback, schedule_review)
     text = path.read_text(encoding="utf-8-sig")
-    event, warning, message = None, "", ""
-    started = {"conflict": None}
-    if action == "accept" and task["status"] == "review" and not task["review_delivery"]             and delivery_lines(task["sections"]["执行记录"]):
-        raise ValueError("交付记录格式无效，无法直接审核通过，请先开始审核或修正交付记录")
-    if action == "start_review" and not task["review_delivery"]:
-        # Tasks without a delivery (older or non-code tasks) are reviewed in place:
-        # no checkout, but the project's review settings still restart and open.
-        if delivery_lines(task["sections"]["执行记录"]):
-            warning = "交付记录格式无效，未切换代码"
-        event = "start"
-    elif action == "start_review":
-        repo = review_repository(project, task["review_delivery"])
-        for other in list_tasks(project):
-            delivery = other["review_delivery"]
-            if (other["status"] == "reviewing" and delivery and other["review_base"]
-                    and Path(delivery["repository"]).resolve() == repo):
-                if other["review_group"]:
-                    raise ValueError(f"{other['review_group']} 正在组合审核（含 {other['id']}），请先结束当前审核")
-                raise ValueError(f"{other['id']} 正在审核，先结束或完成它")
-        started = start_review(repo, task["review_delivery"], merge_target(project))
-        text = set_field(text, "review_base", started["original"])
-        for record in started["records"]:
-            text = append_section(text, "执行记录", "- " + record)
-        if started["records"]:
-            message = started["records"][0]
-        if started["conflict"]:
-            conflict = started["conflict"]
-            warning = f"{conflict}；先按原交付审核，审核通过前需要退回解决冲突"
-        event = "start"
-    elif action == "accept" and task["status"] == "review" and task["review_delivery"]:
-        # 直接审核通过: merge without checking the delivery out first.
-        repo = review_repository(project, task["review_delivery"])
-        for other in list_tasks(project):
-            delivery = other["review_delivery"]
-            if (other["status"] == "reviewing" and delivery and other["review_base"]
-                    and Path(delivery["repository"]).resolve() == repo):
-                raise ValueError(f"{other['id']} 正在审核，主目录在它的审核提交上，先结束或完成它")
-        try:
-            records, warning, merged = accept_directly(project, repo, task, merge_target(project))
-        except MergeConflict as conflict:
-            text = set_field(text, "review_conflict", f"{conflict.branch}: " + ", ".join(conflict.files))
-            text = set_field(text, "updated", stamp())
-            write_atomic(path, text)
-            saved = read_task(path)
-            saved["review_warning"] = str(conflict)
-            return saved
-        for record in records:
-            text = append_section(text, "执行记录", "- " + record)
-        message = f"已直接合并到 {merged['branch']}，提交 {merged['commit']}"
-        event = action
-    elif task["status"] == "reviewing" and not (task["review_delivery"] and task["review_base"]):
-        event = "stop" if action == "stop_review" else action
-    elif task["status"] == "reviewing":
-        repo = review_repository(project, task["review_delivery"])
-        try:
-            records, warning, merged = finish_review(project, repo, task, action, merge_target(project))
-        except MergeConflict as conflict:
-            # Stay in review; the card offers 「退回解决冲突」 with the file list.
-            text = set_field(text, "review_conflict", f"{conflict.branch}: " + ", ".join(conflict.files))
-            text = set_field(text, "updated", stamp())
-            write_atomic(path, text)
-            saved = read_task(path)
-            saved["review_warning"] = str(conflict)
-            return saved
-        for record in records:
-            text = append_section(text, "执行记录", "- " + record)
-        if merged:
-            by_id = {other["id"]: other for other in list_tasks(project)}
-            pending = [identifier for identifier in dependency_ids(task["depends"])
-                       if by_id.get(identifier, {}).get("status") not in FINISHED]
-            message = f"已合并到 {merged['branch']}，提交 {merged['commit']}"
-            if pending:
-                message += "，已一并带入 " + "、".join(pending) + " 的改动"
-        text = set_field(text, "review_base", "")
-        event = "stop" if action == "stop_review" else action
+    event = {"start_review": "start", "stop_review": "stop", "accept": "accept", "reject": "reject"}.get(action)
+    if action == "reject" and task["status"] not in {"review", "reviewing"}:
+        event = None
+    warning, message = "", ""
+    if action == "accept":
+        if task["review_delivery"]:
+            repo = review_repository(project, task["review_delivery"])
+            records, warning, merged = accept_directly(repo, task, merge_target(project))
+            for record in records:
+                text = append_section(text, "执行记录", "- " + record)
+            message = f"审核通过，{merged['branch']}@{merged['commit']}"
+        elif delivery_lines(task["sections"]["执行记录"]):
+            raise ValueError("交付记录格式无效，请先修正交付记录")
+    if event:
+        for field in ("review_base", "review_group", "review_conflict"):
+            if task[field]:
+                text = set_field(text, field, "")
     text = set_field(text, "status", target)
-    start_conflict = action == "start_review" and task["review_delivery"] and started["conflict"]
-    if start_conflict:
-        text = set_field(text, "review_conflict", f"{start_conflict.branch}: " + ", ".join(start_conflict.files))
-    elif task["review_conflict"]:
-        text = set_field(text, "review_conflict", "")
     returned_from = ""
     if action == "reject" and task["status"] in {"draft", "review", "reviewing"}:
         returned_from = "draft" if task["status"] == "draft" else "review"
@@ -822,11 +755,14 @@ status 为 todo 或 planning 且「审核意见」里有我的退回意见的任
 {FORMAT.format(day=day, author='你的名称', now=stamp())}"""
 
 
-EXECUTOR_WORKTREE_RULES = """- 在项目目录的 .worktrees/<任务编号> 下，从集成分支创建 agent/<任务编号> 分支并完成工作。
-- 依赖尚未合并时，基于所依赖的任务分支开发，并在交付记录中填写该分支和基线提交。
-- 交付前先把任务分支 rebase 到最新的集成分支（不要 merge，不产生合并提交），解决冲突并重新验证；交付记录里「基于」写 rebase 后的集成分支提交。任务分支上可以有多个提交，审核通过时工作台会压缩成一个提交放到集成分支。
-- 交付时保留任务分支和工作树，不合并到集成分支，不切换项目主目录。
-- 在执行记录写：交付：仓库 <git 仓库绝对路径>，分支 <任务分支>，提交 <短 hash>，基于 <集成分支>@<短 hash>。"""
+EXECUTOR_WORKTREE_RULES = """- 在项目目录的 .worktrees/<任务编号> 下，从 {branch} 创建 agent/<任务编号> 分支。依赖任务交付后，其代码应已进入 {branch}；从该集成分支开始。
+- 交付前 rebase 到最新的 {branch}，解决冲突并把本任务压缩成 1 个提交，然后重新验证。提交标题为 <emoji> <type>: <编号> <标题>，正文写「做了什么」，footer 写 Agent: <执行者>。
+- 若 {branch} 检出在主目录，执行 git -C "<主目录>" merge --ff-only agent/<任务编号>；若未在任何工作树检出，在任务工作树运行 git fetch . agent/<任务编号>:{branch}。不切换主目录，不用 --force、reset 或 branch -f 移动集成分支。
+- 快进失败时，若 {branch} 又前进，重新 rebase、压缩、验证并重试；若主目录未提交的修改妨碍快进，保留修改，标记 blocked 并在「阻塞」列出文件。
+- 确认提交已进入 {branch} 后，写交付记录，再标为待审核。保留任务分支和工作树，由工作台在审核通过时清理。
+- 工作台的「开始审核」「结束审核」「审核通过」只改任务状态，不切换主目录、不检出任务分支、不 rebase 或压缩；用户直接在主目录的 {branch} 上验收，交付前必须已快进进 {branch}。
+- 交付：仓库 <项目主目录（Git 仓库根目录）>，分支 agent/<任务编号>，提交 <短 hash>，基于 {branch}@<父提交短 hash>。
+- 退回后在原任务工作树 rebase 到最新的 {branch}，继续修改，压缩成 1 个新提交并快进，再追加一行交付记录。"""
 
 
 def executor_worktree_rules(tasks):
@@ -840,18 +776,13 @@ def executor_worktree_rules(tasks):
     names = set(targets.values())
     if len(names) == 1 and "" not in names:
         branch = names.pop()
-        return (EXECUTOR_WORKTREE_RULES
-                .replace("从集成分支创建", f"从 {branch} 创建")
-                .replace("最新的集成分支", f"最新的 {branch}")
-                .replace("rebase 后的集成分支提交", f"rebase 后的 {branch} 提交")
-                .replace("放到集成分支", f"放到 {branch}")
-                .replace("不合并到集成分支", f"不合并到 {branch}")
-                .replace("基于 <集成分支>@", f"基于 {branch}@"))
+        return EXECUTOR_WORKTREE_RULES.format(branch=branch)
     named = [f"{name} 为 {branch}" if branch else f"{name} 未设置，用主目录当前检出的分支"
              for (name, _), branch in targets.items()]
+    generic = EXECUTOR_WORKTREE_RULES.format(branch="集成分支").replace("从 集成分支 创建", "从集成分支创建")
     if not any(targets.values()):
-        return EXECUTOR_WORKTREE_RULES
-    return EXECUTOR_WORKTREE_RULES + "\n- 各项目的集成分支：" + "；".join(named) + "。"
+        return generic
+    return generic + "\n- 各项目的集成分支：" + "；".join(named) + "。"
 
 
 def executor_prompt(tasks):
@@ -863,7 +794,7 @@ def executor_prompt(tasks):
 {task_lines(tasks, show_dependencies=True)}
 
 对每个任务：
-1. 读取任务文件。只有 status 为 queued 且编号与项目均在本提示词列表中的任务才执行。状态为 approved（待执行）的任务尚未派发给你，请跳过。depends 中的任务状态为 review、reviewing、done 或 closed 时可以开始；否则跳过并在执行记录中写明在等哪个任务。
+1. 读取任务文件。只有 status 为 queued 且编号与项目均在本提示词列表中的任务才执行。状态为 approved（待执行）的任务尚未派发给你，请跳过。depends 中的任务状态为 review、reviewing、done 或 closed 时可以开始；开始前确认依赖的交付提交已进入集成分支；否则跳过并在执行记录中写明在等哪个任务。
 2. 开始前把 status 改为 in-progress，executor 写你自己的名称（例如 Claude、Codex），更新 updated，保留 dispatched。
 3. 进入该项目目录，按目标和完成标准完成工作并验证。
 4. 每轮完成后先按以下格式重写整个「执行总结」，只保留本轮结果，再在「执行记录」追加本轮条目。旧任务缺少「执行总结」时，在「说明」后、「阻塞」或「执行记录」前添加这一段。
@@ -874,7 +805,7 @@ def executor_prompt(tasks):
    - 效果：<可观察的结果，例如前后对比、数字、截图 ![](assets/<编号>/xxx.png)>
    - 验证：<命令 → 结果，基于提交 <hash>>
    - 未完成 / 风险：<没有就写「无」>
-   - 如何验收：<用户在工作台点开始审核后，打开哪里、点什么、应该看到什么>
+   - 如何验收：<用户在项目主目录（已含本任务提交的集成分支）验收时，打开哪里、点什么、应该看到什么>
      需要工作台额外打开网页、目录或常用文档时，在「如何验收」下另起一行「打开：<HTTP/HTTPS 网址或项目内相对路径>」；每行一项。
      验收要看的文件或文件夹写绝对路径，或写相对项目根目录的路径，并用反引号包起来（例如 `docs/说明.md`），工作台会把它显示成可点击打开的链接。
 

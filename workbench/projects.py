@@ -895,8 +895,6 @@ def with_activity(projects):
 
 
 def board(registry, status="active"):
-    from .release import summary as release_summary  # release → review_launch → projects
-
     projects = registry.projects(status)
     todos = registry.todos()
     by_project = {}
@@ -907,5 +905,4 @@ def board(registry, status="active"):
     for card in cards:
         card["todos"] = by_project.get(card["id"], [])
         card["tasks"] = list_tasks(card) if card["available"] else []
-        card["release"] = release_summary(card, card["tasks"]) if card["available"] else None
     return cards

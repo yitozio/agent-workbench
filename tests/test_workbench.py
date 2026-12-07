@@ -298,6 +298,8 @@ def test_open_code_normalizes_path_and_environment(tmp_path, monkeypatch):
 
 
 def test_open_review_checkout(tmp_path, monkeypatch):
+    import subprocess
+
     from workbench.tasks import executor_prompt, parse_review_checkout
 
     app_root, repos, _ = make_sources(tmp_path)
@@ -309,23 +311,26 @@ def test_open_review_checkout(tmp_path, monkeypatch):
     text = path.read_text(encoding="utf-8").replace("status: draft", "status: review")
     directory = repos / "alpha"
     outside = repos / "beta"
-    def record(branch, location):
-        return f"验收：分支 {branch}，提交 0123abc，目录 {location}，原分支 main"
+    for repo in (directory, outside):
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    def record(location):
+        return f"交付：仓库 {location}，分支 agent/{task['id']}，提交 0123abc，基于 main@0123abc"
     def write(record_text):
-        path.write_text(text.replace("## 执行记录", "## 执行记录\n\n" + record_text), encoding="utf-8")
+        path.write_text(text.replace("## 执行记录", "## 执行记录\n\n- " + record_text), encoding="utf-8")
     assert parse_review_checkout("验收：分支 short") is None
-    assert parse_review_checkout(record("one", directory) + "\n" + record("two", directory))["branch"] == "two"
     opened = []
     monkeypatch.setattr("web.app.open_folder", lambda path, app: opened.append((path, app)))
-    write(record("outside", outside))
+    write("验收：分支 one，提交 0123abc，目录 " + str(directory) + "，原分支 main")
+    assert client.post("/api/tasks/open-review", json=ref).status_code == 400  # legacy worktree record
+    write(record(outside))
     assert client.post("/api/tasks/open-review", json=ref).status_code == 400
     assert opened == []
-    write(record("inside", directory))
+    write(record(directory))
     assert client.post("/api/tasks/open-review", json=ref).status_code == 200
     assert opened == [(directory.resolve(), "code")]
     prompt = executor_prompt([])
-    assert "不合并到集成分支，不切换项目主目录" in prompt
-    assert "交付：仓库 <git 仓库绝对路径>，分支 <任务分支>" in prompt
+    assert "merge --ff-only" in prompt
+    assert "交付：仓库 <项目主目录（Git 仓库根目录）>，分支 agent/<任务编号>" in prompt
 
 
 def test_open_task_path_resolution(tmp_path, monkeypatch):
@@ -1434,22 +1439,18 @@ def accept_repo(tmp_path, base_branch="main"):
 
 
 def test_accept_without_conflict_merges_and_deletes_branch(tmp_path):
+    """A delivery not yet on main is fast-forwarded: no rebase, no squash, no checkout switch."""
     project, git, repo, checkout, deliver, _ = accept_repo(tmp_path)
-    deliver({"code.py": "value = 2\n"}, "✨ feat(code): 更新: 第一步")
-    tip = deliver({"other.py": "other\n"}, "🐛 fix(code): 修复: 第二步")
     before = git("rev-parse", "HEAD")
-    change_status(project, "T261206-90", "start_review")
+    deliver({"code.py": "value = 2\n"}, "✨ feat(code): 更新: 第一步")
+    tip = deliver({"other.py": "x = 1\n"}, "🐛 fix(code): 修复: 第二步")
     saved = change_status(project, "T261206-90", "accept")
     assert saved["status"] == "done"
-    merged = git("rev-parse", "--short", "HEAD")
-    assert saved["review_message"] == f"已合并到 main，提交 {merged}，已一并带入 T261206-91 的改动"
+    assert saved["review_message"] == f"审核通过，main@{tip}"
     assert git("branch", "--show-current") == "main"
-    # Two task commits land as one summary commit on top of main; no merge commits.
-    assert git("rev-list", "--count", f"{before}..HEAD") == "1"
+    assert git("rev-parse", "--short", "HEAD") == tip
+    assert git("rev-list", "--count", f"{before}..HEAD") == "2"
     assert git("rev-list", "--merges", "HEAD") == ""
-    message = git("show", "-s", "--format=%B")
-    assert message.startswith("✨ feat(code): T261206-90 Accept")
-    assert "- ✨ feat(code): 更新: 第一步" in message and "- 🐛 fix(code): 修复: 第二步" in message
     assert git("branch", "--list", "agent/T261206-90") == ""
     assert not checkout.exists()
     assert f"已删除分支 agent/T261206-90（原提交 {tip}，可用 git branch agent/T261206-90 {tip} 恢复）" in saved["sections"]["执行记录"]
@@ -1457,46 +1458,20 @@ def test_accept_without_conflict_merges_and_deletes_branch(tmp_path):
     assert (repo / "other.py").exists()
 
 
-def test_accept_resolves_progress_index_conflict(tmp_path):
+def test_accept_refuses_when_integration_branch_moved(tmp_path):
+    """When main cannot be fast-forwarded the task stays in review and Git is untouched."""
     project, git, repo, checkout, deliver, integrate = accept_repo(tmp_path)
-    deliver({"PROGRESS.md": "| Task |\n|------|\n| base |\n| task-row |\n", "code.py": "value = 2\n"})
-    integrate({"PROGRESS.md": "| Task |\n|------|\n| base |\n| main-row |\n"})
+    tip = deliver({"code.py": "value = 2\n"})
+    integrate({"code.py": "value = 3\n"})
     change_status(project, "T261206-90", "start_review")
-    saved = change_status(project, "T261206-90", "accept")
-    assert saved["status"] == "done", saved.get("review_warning")
-    progress = (repo / "PROGRESS.md").read_text(encoding="utf-8")
-    assert "| main-row |" in progress and "| task-row |" in progress and "<<<<<<<" not in progress
-    record = saved["sections"]["执行记录"]
-    assert "已把 agent/T261206-90 rebase 到 main@" in record and "自动保留 PROGRESS.md 两边的行" in record
-    # The delivery record now names the rebased tip; main stays linear.
-    assert saved["review_delivery"]["commit"] != "" and saved["review_delivery"]["base_branch"] == "main"
-    assert git("rev-list", "--merges", "HEAD") == ""
-    assert len(git("log", "--format=%H", "-3").split()) == 3  # base, integration moved, task
-    assert git("branch", "--list", "agent/T261206-90") == ""
-    assert not checkout.exists()
-
-
-def test_accept_with_code_conflict_stays_in_review(tmp_path):
-    project, git, repo, checkout, deliver, integrate = accept_repo(tmp_path)
-    tip = deliver({"PROGRESS.md": "| Task |\n|------|\n| base |\n| task-row |\n", "code.py": "value = 2\n"})
-    integrate({"PROGRESS.md": "| Task |\n|------|\n| base |\n| main-row |\n", "code.py": "value = 3\n"})
-    change_status(project, "T261206-90", "start_review")
-    saved = change_status(project, "T261206-90", "accept")
-    assert saved["status"] == "reviewing"
-    assert saved["review_conflict_branch"] == "main"
-    assert saved["review_conflict_files"] == ["code.py"]
-    assert "合并到 main 有冲突" in saved["review_warning"]
-    assert git("rev-parse", "--short", "HEAD") == tip
-    assert git("branch", "--show-current") == ""
-    from workbench.review import rebase_in_progress
-
-    for folder in (repo, checkout):
-        assert subprocess.run(["git", "-C", str(folder), "rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).returncode
-        assert not rebase_in_progress(folder)
-    assert git("rev-parse", "--short", "agent/T261206-90") == tip
-    returned = change_status(project, "T261206-90", "reject", "请解决冲突")
-    assert returned["status"] == "todo" and returned["review_conflict_files"] == []
-    assert git("branch", "--show-current") == "main"
+    before = git("rev-parse", "HEAD")
+    with pytest.raises(ValueError, match="不能快进"):
+        change_status(project, "T261206-90", "accept")
+    assert read_task(Path(project["path"]) / ".workbench" / "tasks" / "T261206-90.md")["status"] == "reviewing"
+    assert git("rev-parse", "HEAD") == before and git("branch", "--show-current") == "main"
+    assert git("rev-parse", "--short", "agent/T261206-90") == tip and checkout.exists()
+    returned = change_status(project, "T261206-90", "reject", "请 rebase 后重新交付")
+    assert returned["status"] == "todo"
 
 
 def test_accept_uses_project_branch_when_base_is_gone(tmp_path):
@@ -1508,137 +1483,49 @@ def test_accept_uses_project_branch_when_base_is_gone(tmp_path):
     git("branch", "-D", "old-integration")
     save_settings(project, ReviewSettings(merge_branch="dev"))
     change_status(project, "T261206-90", "start_review")
+    before = git("rev-parse", "HEAD")
     saved = change_status(project, "T261206-90", "accept")
     assert saved["status"] == "done"
-    assert saved["review_message"].startswith("已合并到 dev，提交 ")
-    assert git("branch", "--show-current") == "dev"
+    assert saved["review_message"].startswith("审核通过，dev@")
+    # dev is not checked out anywhere: only the ref moves, the main checkout stays on main.
+    assert git("branch", "--show-current") == "main" and git("rev-parse", "HEAD") == before
     assert git("show", "dev:code.py") == "value = 2"
     with pytest.raises(ValueError, match="无效的分支名"):
         save_settings(project, ReviewSettings(merge_branch="bad..name"))
 
 
-# --- T261206-06: 组合审核 ---
+def test_integrated_reviews_do_not_change_head(tmp_path, monkeypatch):
+    from workbench import review
 
-def group_repo(tmp_path):
-    root = tmp_path / "project"
-    repo = root / "repo"
-    repo.mkdir(parents=True)
+    project, git, repo, checkout, deliver, _ = accept_repo(tmp_path, base_branch="dev")
+    git("switch", "dev")
+    tip = deliver({"code.py": "value = 2\n"})
+    git("merge", "--ff-only", tip)
+    card = Path(project["path"]) / ".workbench/tasks/T261206-90.md"
+    text = card.read_text(encoding="utf-8").replace(str(repo), str(checkout))
+    card.write_text(text.replace("status: review", "status: review\nreview_group: old\nreview_base: old"), encoding="utf-8")
+    original_git = review.git
 
-    def git(*args, cwd=repo):
-        return subprocess.check_output(["git", "-C", str(cwd), *args], text=True, encoding="utf-8").strip()
+    def no_switch(repo, *args, **kwargs):
+        assert "switch" not in args
+        return original_git(repo, *args, **kwargs)
 
-    git("init", "-b", "main")
-    git("config", "user.email", "review@example.test")
-    git("config", "user.name", "Review Test")
-    (repo / "PROGRESS.md").write_text("| Task |\n|------|\n| base |\n", encoding="utf-8")
-    (repo / "code.py").write_text("value = 1\n", encoding="utf-8")
-    git("add", ".")
-    git("commit", "-m", "base")
-    base = git("rev-parse", "--short", "HEAD")
-    tasks = root / ".workbench" / "tasks"
-    tasks.mkdir(parents=True)
-
-    def deliver(identifier, files, depends=""):
-        checkout = root / ".worktrees" / identifier
-        git("worktree", "add", "-b", f"agent/{identifier}", str(checkout), "main")
-        progress = (checkout / "PROGRESS.md").read_text(encoding="utf-8")
-        files = {"PROGRESS.md": progress + f"| {identifier} |\n", **files}
-        for name, content in files.items():
-            (checkout / name).write_text(content, encoding="utf-8")
-        git("add", ".", cwd=checkout)
-        git("commit", "-m", identifier, cwd=checkout)
-        tip = git("rev-parse", "--short", "HEAD", cwd=checkout)
-        (tasks / f"{identifier}.md").write_text(
-            f"---\nid: {identifier}\ntitle: {identifier}\nstatus: review\ndepends: {depends}\n---\n\n## 执行记录\n\n"
-            f"- 交付：仓库 {repo}，分支 agent/{identifier}，提交 {tip}，基于 main@{base}\n", encoding="utf-8")
-        return checkout
-
-    project = dict(id="project", name="Project", path=str(root))
-    return project, git, repo, deliver
-
-
-def test_group_review_merges_and_accepts_together(tmp_path):
-    from workbench.review_group import start_group
-
-    project, git, repo, deliver = group_repo(tmp_path)
-    checkouts = [deliver("T261206-81", {"a.py": "a\n"}, depends="T261206-83"),
-                 deliver("T261206-82", {"b.py": "b\n"}),
-                 deliver("T261206-83", {"c.py": "c\n"})]
-    deliver("T261206-84", {"d.py": "d\n"})
-    events = []
-    result = start_group(project, ["T261206-81", "T261206-82", "T261206-83"],
-                         lambda _p, task, event: events.append((task["id"], event)))
-    group = result["group"]
-    assert group.startswith("review/") and result["skipped"] == []
-    # Dependency first, then by id.
-    assert result["merged"] == ["T261206-83", "T261206-81", "T261206-82"]
-    assert git("branch", "--show-current") == group
-    assert events == [(group, "start")]
-    progress = (repo / "PROGRESS.md").read_text(encoding="utf-8")
-    assert all(f"| T261206-8{n} |" in progress for n in (1, 2, 3)) and "<<<<<<<" not in progress
-    task = read_task(Path(project["path"]) / ".workbench" / "tasks" / "T261206-82.md")
-    assert task["status"] == "reviewing" and task["review_group"] == group
-    assert f"组合审核 {group}，同组：T261206-83、T261206-81、T261206-82" in task["sections"]["执行记录"]
-    with pytest.raises(ValueError, match="请先结束当前审核"):
-        change_status(project, "T261206-84", "start_review")
-    saved = change_status(project, "T261206-82", "accept")
-    assert saved["status"] == "done" and saved["review_message"].startswith("已一起通过 3 个任务，合并到 main")
-    assert git("branch", "--show-current") == "main"
-    assert git("branch", "--list", "--format=%(refname:short)", "review/*", "agent/*") == "agent/T261206-84"
-    assert not any(checkout.exists() for checkout in checkouts)
-    for identifier in ("T261206-81", "T261206-82", "T261206-83"):
-        done = read_task(Path(project["path"]) / ".workbench" / "tasks" / f"{identifier}.md")
-        assert done["status"] == "done" and done["review_group"] == "" and done["review_base"] == ""
-        assert "已删除分支 agent/" + identifier in done["sections"]["执行记录"]
-    assert all((repo / name).exists() for name in ("a.py", "b.py", "c.py"))
-    # Linear: one commit per task on main, in group order, no merge commits.
-    assert git("rev-list", "--merges", "HEAD") == ""
-    subjects = git("log", "--format=%s", "-3").splitlines()
-    assert [subject.split(": ", 1)[1].split()[0] for subject in subjects] == ["T261206-82", "T261206-81", "T261206-83"]
-
-
-def test_group_review_skips_conflict_and_stops(tmp_path):
-    from workbench.review_group import start_group
-
-    project, git, repo, deliver = group_repo(tmp_path)
-    deliver("T261206-81", {"code.py": "value = 2\n"})
-    deliver("T261206-82", {"b.py": "b\n"})
-    deliver("T261206-83", {"code.py": "value = 3\n"})
+    monkeypatch.setattr(review, "git", no_switch)
     head = git("rev-parse", "HEAD")
-    result = start_group(project, ["T261206-81", "T261206-82", "T261206-83"])
-    assert result["merged"] == ["T261206-81", "T261206-82"]
-    assert result["skipped"] == [{"id": "T261206-83", "files": ["code.py"]}]
-    assert "跳过 T261206-83（冲突文件 code.py）" in result["message"]
-    assert subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).returncode
-    skipped = read_task(Path(project["path"]) / ".workbench" / "tasks" / "T261206-83.md")
-    assert skipped["status"] == "review" and skipped["review_conflict_files"] == ["code.py"]
-    group = result["group"]
-    stopped = change_status(project, "T261206-81", "stop_review")
-    assert stopped["status"] == "review" and stopped["review_group"] == ""
-    assert git("branch", "--show-current") == "main" and git("rev-parse", "HEAD") == head
-    assert git("branch", "--list", group) == ""
-    assert read_task(Path(project["path"]) / ".workbench" / "tasks" / "T261206-82.md")["status"] == "review"
-    assert git("branch", "--list", "agent/T261206-81") != ""
+    count = git("rev-list", "--count", "HEAD")
+    assert change_status(project, "T261206-90", "start_review")["status"] == "reviewing"
+    assert change_status(project, "T261206-91", "start_review")["status"] == "reviewing"
+    assert change_status(project, "T261206-91", "stop_review")["status"] == "review"
+    assert change_status(project, "T261206-91", "reject")["status"] == "todo"
+    card.write_text(card.read_text(encoding="utf-8").replace("review_group: ", "review_group: old").replace("review_base: ", "review_base: old"), encoding="utf-8")
+    done = change_status(project, "T261206-90", "accept")
+    assert done["status"] == "done" and not done["review_group"] and not done["review_base"]
+    assert f"已在 dev@{tip}，审核通过" in done["sections"]["执行记录"]
+    assert git("branch", "--show-current") == "dev" and git("rev-parse", "HEAD") == head
+    assert git("rev-list", "--count", "HEAD") == count
+    assert git("branch", "--list", "agent/T261206-90") == "" and not checkout.exists()
 
 
-def test_group_review_reject_one_member(tmp_path):
-    from workbench.review_group import start_group
-
-    project, git, repo, deliver = group_repo(tmp_path)
-    deliver("T261206-81", {"a.py": "a\n"})
-    deliver("T261206-82", {"b.py": "b\n"})
-    with pytest.raises(ValueError, match="至少选择两个"):
-        start_group(project, ["T261206-81"])
-    result = start_group(project, ["T261206-81", "T261206-82"])
-    returned = change_status(project, "T261206-81", "reject", "再改一下")
-    assert returned["status"] == "todo" and "再改一下" in returned["sections"]["审核意见"]
-    assert returned["review_message"] == "T261206-82 已回到待审核，可以重新组合审核"
-    other = read_task(Path(project["path"]) / ".workbench" / "tasks" / "T261206-82.md")
-    assert other["status"] == "review" and other["review_group"] == ""
-    assert git("branch", "--show-current") == "main"
-    assert git("branch", "--list", result["group"]) == ""
-    with pytest.raises(ValueError, match="T261206-81 不是有交付记录的待审核任务"):
-        start_group(project, ["T261206-81", "T261206-82"])
 def test_no_project_sources_by_default(tmp_path):
     # A fresh clone has no config.json and no built-in source folders.
     client = TestClient(create_app(home=tmp_path))
@@ -1650,7 +1537,7 @@ def test_no_project_sources_by_default(tmp_path):
 # --- T261207-06: 工作树文件夹删不掉时仍删除分支；清理压缩合并的分支和残留文件夹 ---
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows keeps a process's current folder from being deleted")
-def test_accept_deletes_branch_when_worktree_folder_is_busy(tmp_path):
+def test_accept_preserves_worktree_if_removal_cannot_finish(tmp_path):
     import sys
 
     project, git, repo, checkout, deliver, _ = accept_repo(tmp_path)
@@ -1664,9 +1551,7 @@ def test_accept_deletes_branch_when_worktree_folder_is_busy(tmp_path):
         busy.kill()
         busy.wait()
     assert saved["status"] == "done"
-    assert git("branch", "--list", "agent/T261206-90") == ""
-    assert str(checkout) not in git("worktree", "list")
-    assert "暂时删不掉" in json.dumps(saved, ensure_ascii=False)
+    assert "已保留工作树" in saved["review_warning"] or "暂时删不掉" in saved["review_warning"]
 
 
 def test_accept_keeps_branch_when_worktree_has_changes(tmp_path):
@@ -1821,7 +1706,7 @@ def test_review_flow_overview_rows(tmp_path):
     assert row["git"] and row["branch"] == "main" and row["dirty"] is True
     assert (row["merge_branch"], row["merge_exists"], row["release_branch"], row["release_exists"]) == \
         ("feat", True, "dev", True)
-    assert row["pending"] == 1 and row["behind"] == 0 and row["enabled"] is True
+    assert "pending" not in row and row["enabled"] is True
     assert row["branches"] == 5 and row["worktrees"] == 1
     assert row["cleanable"] == 2  # merged agent branch + finished task's detached worktree
     assert row["finished_leftovers"] == ["T261201-01", "T261201-02"]
@@ -1899,8 +1784,10 @@ def test_executor_prompt_names_the_integration_branch(tmp_path):
 
     prompt = executor_prompt([task(named, "T261201-01")])
     assert "从 feat 创建 agent/<任务编号> 分支" in prompt
-    assert "rebase 到最新的 feat（不要 merge" in prompt
-    assert "基于 feat@<短 hash>" in prompt and "从集成分支创建" not in prompt
+    assert "rebase 到最新的 feat" in prompt
+    assert "merge --ff-only" in prompt
+    assert "不合并到" not in prompt and "审核通过时工作台会压缩" not in prompt
+    assert "基于 feat@<父提交短 hash>" in prompt and "从集成分支创建" not in prompt
     generic = executor_prompt([task(plain, "T261201-02")])
     assert "从集成分支创建 agent/<任务编号>" in generic and "各项目的集成分支" not in generic
     mixed = executor_prompt([task(named, "T261201-01"), task(plain, "T261201-02")])

@@ -189,6 +189,7 @@ def test_reviewing_state_survives_workbench_restart(tmp_path, monkeypatch):
     git("commit", "-am", "change")
     tip = git("rev-parse", "--short", "HEAD")
     git("switch", "main")
+    git("merge", "--ff-only", tip)
     tasks = repo / ".workbench" / "tasks"
     tasks.mkdir(parents=True)
     (tasks / "T261205-04.md").write_text(
@@ -223,6 +224,7 @@ def test_reviewing_state_survives_workbench_restart(tmp_path, monkeypatch):
                 if t["id"] == "T261205-04")
     assert task["status"] == "reviewing"
     assert git("rev-parse", "--short", "HEAD") == tip
+    assert git("branch", "--show-current") == "main"
     assert second.get(f"/api/projects/{project['id']}/review-settings").json()["open"] == settings["open"]
     assert second.get(f"/api/projects/{project['id']}/review-launch").json()["job"] is None
 

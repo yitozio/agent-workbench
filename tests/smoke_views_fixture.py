@@ -95,7 +95,7 @@ with TemporaryDirectory(prefix="workbench-views-") as directory:
             git("commit", "-m", f"Group delivery {name}")
             group_tip = git("rev-parse", "--short", "HEAD")
             (tasks / f"T261205-9{index + 6}.md").write_text(
-                f"---\nid: T261205-9{index + 6}\ntitle: 组合示例 {name.upper()}\nstatus: review\n---\n\n"
+                f"---\nid: T261205-9{index + 6}\ntitle: 批量示例 {name.upper()}\nstatus: review\n---\n\n"
                 f"## 执行记录\n\n- 交付：仓库 {project}，分支 agent/demo-group-{name}，提交 {group_tip}，基于 main@{base}\n",
                 encoding="utf-8",
             )
@@ -105,7 +105,7 @@ with TemporaryDirectory(prefix="workbench-views-") as directory:
             f"## 执行记录\n\n- 交付：仓库 {project}，分支 agent/demo-conflict，提交 {conflict_tip}，基于 main@{base}\n",
             encoding="utf-8",
         )
-        (project / "README.md").write_text("# Simulate local changes", encoding="utf-8")
+        git("merge", "--ff-only", "agent/demo-review")
         (tasks / "T261205-99.md").write_text(
             "---\nid: T261205-99\ntitle: 审核交付示例\nstatus: review\n---\n\n"
             f"## 执行记录\n\n- 交付：仓库 {project}，分支 agent/demo-review，提交 {tip}，基于 main@{base}\n",

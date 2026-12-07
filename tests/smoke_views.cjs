@@ -515,22 +515,18 @@ async function checkReview(browser, url, folder) {
     const panel = page.locator(".task-panel");
     const start = panel.getByRole("button", {name: "开始审核", exact: true});
     await start.waitFor();
-    assert.equal(await panel.getByRole("button", {name: "审核通过", exact: true}).count(), 0);
+    assert.equal(await panel.getByRole("button", {name: "审核通过", exact: true}).count(), 1);
+    // 审核通过 is the first (primary) action of a task waiting for review.
+    assert.equal(await panel.locator("button.primary").first().textContent().then(text => text.includes("审核通过")), true);
     if (!folder) return;
     const dialog = page.locator("#confirm-dialog");
-    // Starting a review switches at once; a dirty checkout is reported in the toast.
-    await start.click();
-    await page.locator("#toast").getByText(/README\.md/).waitFor();
-    assert.equal(await dialog.isVisible(), false);
-    await page.screenshot({path: join(folder, "dirty-worktree.png")});
     const {projects} = await (await page.request.get(url + "/api/projects?activity=false")).json();
     const project = projects.find(entry => entry.name === "smoke");
-    require("node:child_process").execFileSync("git", ["-C", project.path, "restore", "README.md"]);
     await start.click();
     const reviewingCard = cardIn("正审核");
     await reviewingCard.scrollIntoViewIfNeeded();
     if (!await panel.isVisible()) await reviewingCard.click();
-    await panel.getByText(/正在审核：agent\/demo-review@/).waitFor();
+    await panel.getByText(/交付：agent\/demo-review@/).waitFor();
     await page.screenshot({path: join(folder, "reviewing-column.png")});
     if (launchFolder) {
       await page.locator("#toast").getByText(/重启中/).waitFor();
@@ -552,9 +548,9 @@ async function checkReview(browser, url, folder) {
       await reviewingCard.waitFor();
       if (!await panel.isVisible()) await reviewingCard.click();
     }
-    // 审核通过 merges at once: no confirmation, the toast names the branch and commit.
+    // 审核通过 only sets the status (the delivery is already on main): no confirmation, the toast names the commit.
     await panel.getByRole("button", {name: "审核通过", exact: true}).click();
-    await page.locator("#toast").getByText(/已合并到 main，提交 [0-9a-f]{7}/).waitFor();
+    await page.locator("#toast").getByText(/审核通过，main@[0-9a-f]{7}/).waitFor();
     assert.equal(await dialog.isVisible(), false);
     await page.screenshot({path: join(folder, "merge-toast.png")});
     const taskOf = async id => (await (await page.request.get(url + "/api/tasks?project=" + project.id)).json())
@@ -579,93 +575,56 @@ async function checkReview(browser, url, folder) {
     } finally {
       await projectsPage.close();
     }
-    // The second delivery now conflicts in README.md: it stays in review with 退回解决冲突.
+    // The second delivery is not on main and main moved on: 审核通过 refuses and the task stays in review.
     const conflict = page.locator(".task-row").filter({hasText: "冲突交付示例"});
     await conflict.click();
     await panel.getByRole("button", {name: "开始审核", exact: true}).click();
     await conflict.filter({has: page.locator(".task-row-status").getByText("正审核", {exact: true})}).waitFor();
-    // 开始审核 already tries the rebase onto main, so the conflict shows before 审核通过.
-    await page.locator("#toast").getByText(/先按原交付审核/).waitFor();
-    if (!await panel.getByRole("button", {name: "审核通过", exact: true}).isVisible()) await conflict.click();
-    await panel.locator(".task-review-conflict").getByText(/合并到 main 有冲突：README\.md/).waitFor();
     await panel.getByRole("button", {name: "审核通过", exact: true}).click();
-    await page.locator("#toast").getByText(/^合并到 main 有冲突：README\.md$/).waitFor();
+    await page.locator("#toast").getByText(/不能快进/).waitFor();
     assert.equal(await dialog.isVisible(), false);
     assert.equal((await taskOf("T261205-98")).status, "reviewing");
     await page.screenshot({path: join(folder, "merge-conflict.png")});
-    await panel.getByRole("button", {name: "退回解决冲突", exact: true}).click();
-    await until(async () => (await taskOf("T261205-98"))?.status === "todo");
-    assert.match((await taskOf("T261205-98")).sections["审核意见"], /请把任务分支 rebase 到最新的 main/);
+    await panel.getByRole("button", {name: "结束审核", exact: true}).click();
+    await until(async () => (await taskOf("T261205-98"))?.status === "review");
     assert.equal(git("branch", "--show-current"), "main");
-    // 组合审核: select both delivered tasks, combine them, then pass them together.
-    const groupRows = ["组合示例 A", "组合示例 B"].map(title => page.locator(".task-row").filter({hasText: title}));
-    for (const row of groupRows) await row.locator(".board-choice").check();
-    await page.locator("#board-selection").getByRole("button", {name: "组合审核（2）", exact: true}).click();
-    await page.locator("#toast").getByText(/已组合 2 个到 review\//).waitFor();
-    assert.match(git("branch", "--show-current"), /^review\//);
-    await groupRows[0].locator(".task-group-mark").waitFor();
-    await groupRows[0].click();
-    await panel.getByText(/正在组合审核：review\/.*同组 T261205-96、T261205-97/).waitFor();
-    await page.screenshot({path: join(folder, "group-review.png")});
-    await panel.getByRole("button", {name: "一起通过", exact: true}).click();
-    await page.locator("#toast").getByText(/已一起通过 2 个任务，合并到 main/).waitFor();
+    const rows = ["批量示例 A", "批量示例 B"].map(title => page.locator(".task-row").filter({hasText: title}));
+    for (const row of rows) await row.locator(".board-choice").check();
+    const selection = page.locator("#board-selection");
+    await selection.getByRole("button", {name: "审核通过（2）", exact: true}).waitFor();
+    assert.equal(await selection.getByRole("button", {name: /组合审核/}).count(), 0);
+    await rows[0].click({button: "right"});
+    await page.locator(".context-menu").getByText("审核通过（2）", {exact: true}).waitFor();
+    await page.screenshot({path: join(folder, "batch-review.png")});
+    await page.locator(".context-menu").getByText("审核通过（2）", {exact: true}).click();
+    await page.locator("#toast").getByText(/已审核通过 2 项/).waitFor();
     await until(async () => (await taskOf("T261205-97"))?.status === "done");
     assert.equal(git("branch", "--show-current"), "main");
-    assert.equal(git("branch", "--list", "review/*"), "");
-    // 发布: approved work collects on feat; one confirmation fast-forwards dev to it.
+    // No pending-release count and no publish action on the board.
     git("branch", "dev", "main~2");
     git("branch", "feat", "main");
     const settingsPath = url + "/api/projects/" + encodeURIComponent(project.id) + "/review-settings";
     const current = await (await page.request.get(settingsPath)).json();
     assert.ok((await page.request.put(settingsPath, {data: {...current, merge_branch: "feat", release_branch: "dev"}})).ok());
-    const releasePage = await browser.newPage({baseURL: url, viewport: {width: 1740, height: 960}});
-    try {
-      await releasePage.goto(url + "/#projects");
-      await releasePage.getByRole("row").filter({has: releasePage.getByText("smoke", {exact: true})})
-        .getByText("smoke", {exact: true}).click();
-      await releasePage.getByRole("button", {name: "发布…", exact: true}).click();
-      const release = releasePage.getByRole("dialog", {name: /发布 feat 到 dev/});
-      await release.getByText("将发布的提交（2）").waitFor();
-      await releasePage.screenshot({path: join(folder, "release.png")});
-      await release.getByRole("button", {name: "发布 2 个提交到 dev", exact: true}).click();
-      await releasePage.locator("#toast").getByText(/已发布 2 个提交到 dev/).waitFor();
-      assert.equal(git("rev-parse", "dev"), git("rev-parse", "feat"));
-    } finally {
-      await releasePage.close();
-    }
-    // 看板入口: the project header shows 待发布 N; right-click 发布到 dev（N）… opens the same dialog.
-    git("branch", "-f", "dev", "main~2");
     const boardPage = await browser.newPage({baseURL: url, viewport: {width: 1740, height: 960}});
     try {
       await boardPage.addInitScript(() =>
         localStorage.setItem("wb-board-project-filter", JSON.stringify(["active", "dormant"])));
       await boardPage.goto(url + "/#board");
       const head = boardPage.locator(".project-head").filter({has: boardPage.getByText("smoke", {exact: true})});
-      const badge = head.locator(".project-release");
-      await badge.getByText("待发布 2", {exact: true}).waitFor();
-      assert.equal(await badge.getAttribute("title"), "feat 有 2 个提交还没发布到 dev");
+      await head.waitFor();
+      assert.equal(await head.locator(".project-release").count(), 0);
+      assert.equal(await head.getByText(/待发布/).count(), 0);
       await assertStyledButtons(boardPage);
-      if (folder) await boardPage.screenshot({path: join(folder, "board-release-badge.png")});
+      if (folder) await boardPage.screenshot({path: join(folder, "board-no-release.png")});
       await head.locator(".project-path").click({button: "right"});
       const menu = boardPage.locator(".context-menu");
-      await menu.getByText("发布到 dev（2）…", {exact: true}).waitFor();
+      await menu.getByText("审核设置…", {exact: true}).waitFor();
+      assert.equal(await menu.getByText(/发布/).count(), 0);
       if (folder) {
         await menu.evaluate(node => Promise.all(node.getAnimations({subtree: true}).map(item => item.finished)));
         await boardPage.screenshot({path: join(folder, "board-release-menu.png")});
       }
-      await menu.getByText("发布到 dev（2）…", {exact: true}).click();
-      const release = boardPage.getByRole("dialog", {name: /发布 feat 到 dev/});
-      await release.getByText("将发布的提交（2）").waitFor();
-      await release.getByRole("button", {name: "发布 2 个提交到 dev", exact: true}).click();
-      await boardPage.locator("#toast").getByText(/已发布 2 个提交到 dev/).waitFor();
-      await badge.waitFor({state: "detached"});
-      assert.equal(git("rev-parse", "dev"), git("rev-parse", "feat"));
-      await head.locator(".project-path").click({button: "right"});
-      const none = menu.getByText("没有要发布到 dev 的提交", {exact: true});
-      await none.waitFor();
-      assert.equal(await none.evaluate(node => node.closest("button")?.disabled ?? node.getAttribute("aria-disabled")),
-        true);
-      await boardPage.keyboard.press("Escape");
     } finally {
       await boardPage.close();
     }

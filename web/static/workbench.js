@@ -793,7 +793,7 @@ function boardTaskRow(task, position = 0, {home = false} = {}) {
     onkeydown: event => event.target === event.currentTarget && event.key === "Enter" && openTask(task),
     oncontextmenu: event => taskMenu(event, task)}, box,
   el("span", {class: "task-row-status"}, taskPill(task.status),
-    task.archived ? el("span", {class: "task-archived-mark"}, "已存档") : null, taskGroupMarker(task), taskDependencyMarkers(task)),
+    task.archived ? el("span", {class: "task-archived-mark"}, "已存档") : null, taskDependencyMarkers(task)),
   el("div", {class: "todo-detail"}, title),
   el("span", {class: "todo-meta task-row-id"}, position ? position + " · " : null, task.id, taskDispatchMarker(task),
     task.status === "done" ? calendarRecordMark(calendarSourceKey(task, "task")) : null),
@@ -1036,31 +1036,10 @@ function projectMenuItems(project) {
     {label: "重命名", run: () => startRename(project), disabled: !usable},
     {label: "审核设置…", run: () => openReviewSettings(project), disabled: !usable},
     {label: "清理已合并分支…", run: () => openBranchCleanup(project), disabled: !usable},
-    releaseMenuItem(project, usable),
     "-",
     {label: "用 VS Code 打开", run: () => openWith("code"), disabled: !usable},
     {label: "在资源管理器中打开", run: () => openWith("explorer"), disabled: !usable},
   ];
-}
-
-// Board cards carry `release` (two-level branches): name the branch and count; 项目管理 rows keep 「发布…」.
-function releaseMenuItem(project, usable) {
-  const release = project.release;
-  if (!release) return {label: "发布…", run: () => openRelease(project), disabled: !usable};
-  return release.pending ?
-    {label: "发布到 " + release.target + "（" + release.pending + "）…", run: () => openBoardRelease(project)} :
-    {label: "没有要发布到 " + release.target + " 的提交", disabled: true};
-}
-function openBoardRelease(project, control) {
-  return openRelease(project, control, () => loadWorkbench());
-}
-function releaseBadge(card) {
-  const release = card.release;
-  if (!release?.pending) return null;
-  const title = release.stage + " 有 " + release.pending + " 个提交还没发布到 " + release.target +
-    (release.blocked ? "；正在审核，暂不能发布" : "");
-  return button("待发布 " + release.pending, event => openBoardRelease(card, event.currentTarget),
-    "project-release" + (release.blocked ? " blocked" : ""), {title});
 }
 
 // Single click runs `single` after a short wait unless a double click follows.
@@ -1207,7 +1186,6 @@ function projectCard(card, items) {
       el("span", {class: "project-path", title: card.path}, card.path),
       card.description ? el("span", {class: "wb-goal", title: card.description_full}, card.description) : null,
       count,
-      releaseBadge(card),
       status),
     card.available ? null : notice("目录不存在或无法访问", "alert"),
     el("ul", {class: "todo-items board-rows", "aria-label": card.name + " 的未完成事项"},
@@ -1326,7 +1304,7 @@ async function applyBoardBatch(selected, eligible, control, operation, {result, 
       try {
         results.push(await operation(item));
       } catch (error) {
-        errors.push(item.title + "：" + error.message);
+        errors.push(item.id + " " + item.title + "：" + error.message);
       }
     }
     if (select && results.length) selectConvertedBoardItems(select, results);
@@ -1349,6 +1327,9 @@ async function changeSelectedTasks(selected, name, label, control = null) {
     const order = ["approve", "undispatch"].includes(name) ? orderedApproved(tk.tasks || []).map(taskKey) : null;
     return applyBoardBatch(selected, eligible, control, async task => {
       const saved = await api("/tasks/action", "POST", {...taskRef(task), action: name, feedback: feedbackFor(task)});
+      if (name === "accept" && saved.status !== "done") {
+        throw new Error(saved.review_warning || "审核通过失败");
+      }
       if (order) {
         order.push(taskKey(task));
         saveOrder(order);
@@ -1409,26 +1390,6 @@ function planBoardProjects(cards, control, skipped = 0) {
     if (planned) await refreshTasks();
   });
 }
-// 组合审核: offered only when every selected row is a delivered 待审核 task of one project.
-function canGroupReview(task) {
-  return task.status === "review" && !task.archived && Boolean(task.review_delivery);
-}
-function groupReviewAction(selected) {
-  const tasks = selected.filter(({kind}) => kind === "task").map(({item}) => item);
-  const eligible = tasks.length >= 2 && tasks.length === selected.length && tasks.every(canGroupReview) &&
-    new Set(tasks.map(task => task.project_id)).size === 1;
-  return {name: "groupReview", label: "组合审核", count: eligible ? tasks.length : 0,
-    run: control => startGroupReview(tasks, control)};
-}
-async function startGroupReview(tasks, control) {
-  await action(control, async () => {
-    const result = await api("/tasks/group-review", "POST",
-      {project_id: tasks[0].project_id, task_ids: tasks.map(task => task.id)});
-    clearPicked();
-    await refreshTasks();
-    toast(result.message, result.skipped.length ? "warning" : "info");
-  });
-}
 function boardActionLabel({label, count}) {
   return label + "（" + count + "）";
 }
@@ -1478,7 +1439,6 @@ function boardBatchActions(selected, {includeStatus = false} = {}) {
   };
   const actions = [
     ...status.filter(item => includeStatus || ["start_review", "stop_review", "accept", "approve", "reject", "unreject", "archive", "reopen"].includes(item.name)),
-    groupReviewAction(selected),
     ...boardExecutionChoices(selected).map(choice => ({...choice, count: choice.tasks.length,
       run: control => executeBoardItems(selected, control, choice.name)})),
     {name: "plan", label: taskActionLabels.plan, count: selected.filter(canPlanBoardItem).length,

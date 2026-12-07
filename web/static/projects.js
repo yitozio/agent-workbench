@@ -595,8 +595,7 @@ function renderProjects() {
       el("span", {class: "selection-count"}, "已选 " + count + " 个"),
       ...(selected && !selected.missing ? [button("审核设置…", event =>
         openReviewSettings(selected, event.currentTarget), "bar-btn"), button("清理已合并分支…", event =>
-        openBranchCleanup(selected, event.currentTarget), "bar-btn"), button("发布…", event =>
-        openRelease(selected, event.currentTarget), "bar-btn")] : []),
+        openBranchCleanup(selected, event.currentTarget), "bar-btn")] : []),
       ...Object.entries(projectStates).map(([key, label]) => el("button", {
         type: "button", class: "bar-btn", onclick: event => setProjectStatus([...wb.chosen], key, event.currentTarget),
       }, el("i", {class: "dot state-" + key, "aria-hidden": "true"}), "设为" + label)),
@@ -705,34 +704,6 @@ async function openBranchCleanup(project, control) {
   });
 }
 
-// 发布: fast-forward the release branch (dev) to the staging branch (feat) after one confirmation.
-async function openRelease(project, control, released = null) {
-  const path = "/projects/" + encodeURIComponent(project.id) + "/release";
-  await action(control, async () => {
-    const plan = await api(path);
-    const list = items => el("ul", {class: "folder-summary cleanup-list"},
-      items.map(item => el("li", {}, item.commit + " " + item.subject)));
-    const count = plan.commits.length;
-    const run = button(plan.blocked ? "正在审核，不能发布" : count ? "发布 " + count + " 个提交到 " + plan.target :
-      "没有要发布的提交", event => action(event.currentTarget, async () => {
-      const result = await api(path, "POST");
-      $("dialog").close();
-      toast(result.message);
-      await released?.();
-    }, dialogError), "primary", {disabled: !count || !!plan.blocked});
-    dialog(project.name + " · 发布 " + plan.stage + " 到 " + plan.target,
-      el("p", {}, plan.target + " 只做快进，保持线性、没有合并提交。发布后 " + plan.target + " 与 " + plan.stage + " 一致。"),
-      el("p", {class: "todo-meta"}, plan.repository),
-      ...(plan.blocked ? [el("p", {class: "task-review-conflict"}, plan.blocked)] : []),
-      ...(count ? [el("h4", {class: "cleanup-heading"}, "将发布的提交（" + count + "）"), list(plan.commits)] :
-        [el("p", {}, plan.target + " 已经包含 " + plan.stage + " 的全部提交。")]),
-      ...(plan.behind.length ? [el("h4", {class: "cleanup-heading"}, plan.target + " 有 " + plan.stage +
-        " 没有的提交（" + plan.behind.length + "），发布前先把 " + plan.stage + " rebase 到 " + plan.target),
-        list(plan.behind)] : []),
-      el("div", {class: "form-actions"}, button("取消", () => $("dialog").close(), "outline"), run));
-  });
-}
-
 async function openReviewSettings(project, control) {
   const path = "/projects/" + encodeURIComponent(project.id) + "/review-settings";
   await action(control, async () => {
@@ -762,8 +733,8 @@ async function openReviewSettings(project, control) {
     field("工作目录（项目内相对路径）", cwd), field("超时（秒）", timeout),
     field("停止网址（可选，发送 POST）", stop), field("就绪检查网址（可选）", ready),
     field("开始审核时打开（每行一个网址或相对路径）", targets),
-    field("审核通过后合并到（集成分支）", mergeBranch),
-    field("发布到（「发布…」把它快进到上面的分支）", releaseBranch),
+    field("集成分支（执行者交付时快进到这里）", mergeBranch),
+    field("发布到（发布分支，清理分支时保留；发布请新建任务人工完成）", releaseBranch),
     el("div", {class: "form-actions"}, button("取消", () => requestDialogClose($("dialog"))), save));
     dialog(project.name + " · 审核设置", form);
   });
@@ -840,9 +811,9 @@ function reviewFlowRow(row) {
     el("small", {class: "muted", title: row.path}, row.path),
     row.status !== "active" ? el("small", {class: "muted"}, projectStates[row.status] || row.status) : null))];
   if (row.error) {
-    cells.push(el("td", {colspan: "7", class: "review-flow-error"}, "读取失败：" + row.error));
+    cells.push(el("td", {colspan: "6", class: "review-flow-error"}, "读取失败：" + row.error));
   } else if (!row.git) {
-    cells.push(el("td", {colspan: "7", class: "muted"}, row.note));
+    cells.push(el("td", {colspan: "6", class: "muted"}, row.note));
   } else {
     const branch = (name, exists) => name ? el("span", {class: exists ? "" : "review-flow-missing",
       title: exists ? "" : "分支不存在"}, name + (exists ? "" : "（不存在）")) : el("span", {class: "muted"}, "未设置");
@@ -850,8 +821,6 @@ function reviewFlowRow(row) {
       el("td", {}, row.branch, row.dirty ? el("small", {class: "review-flow-dirty"}, "有未提交修改") : null),
       el("td", {}, branch(row.merge_branch, row.merge_exists)),
       el("td", {}, branch(row.release_branch, row.release_exists)),
-      el("td", {class: "num"}, row.pending == null ? "—" : String(row.pending) +
-        (row.behind ? "（落后 " + row.behind + "）" : "")),
       el("td", {class: "num"}, row.branches + " / " + row.worktrees),
       el("td", {class: "num"}, String(row.cleanable)),
       el("td", {class: "num", title: row.finished_leftovers.join("、")}, String(row.finished_leftovers.length)));
@@ -874,13 +843,13 @@ function paintReviewFlow(projects) {
   });
   const enabled = projects.filter(row => row.enabled).length;
   const table = el("div", {class: "review-flow-table"}, el("table", {},
-    el("thead", {}, el("tr", {}, ["项目", "当前分支", "审核通过后合并到", "发布到", "待发布",
+    el("thead", {}, el("tr", {}, ["项目", "当前分支", "审核通过后合并到", "发布到",
       "分支 / 工作树", "可清理", "已结束仍有残留", ""].map(text => el("th", {}, text)))),
     el("tbody", {}, rows.length ? rows.map(reviewFlowRow) :
-      el("tr", {}, el("td", {colspan: "9", class: "muted"}, "没有活动项目，取消勾选可查看全部")))));
+      el("tr", {}, el("td", {colspan: "8", class: "muted"}, "没有活动项目，取消勾选可查看全部")))));
   dialog("审核流程总览", el("div", {class: "review-flow"},
-    el("p", {class: "todo-meta"}, "任务在 .worktrees/<编号> 的 agent/<编号> 分支上完成；审核通过后压缩成一个提交落到「审核通过后合并到」，" +
-      "「发布…」把「发布到」快进过去。已启用 " + enabled + " / " + projects.length + " 个项目。"),
+    el("p", {class: "todo-meta"}, "任务在 .worktrees/<编号> 的 agent/<编号> 分支上完成，执行者交付时已快进到集成分支；审核通过、开始审核、结束审核只改任务状态；" +
+      "「发布到」是发布分支，清理分支时保留；发布请新建任务人工完成。已启用 " + enabled + " / " + projects.length + " 个项目。"),
     el("label", {class: "check-row"}, only, " 只看活动项目（" + projects.filter(row => row.status === "active").length + "）"),
     table,
     el("div", {class: "form-actions"}, button("关闭", () => $("dialog").close(), "outline"))));

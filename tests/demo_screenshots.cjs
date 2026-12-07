@@ -73,12 +73,6 @@ async function selectProject(page, name) {
   await page.waitForTimeout(400);
   await selectProject(page, "示例项目 A");
 
-  // 发布到 dev、清理已合并分支（在开始审核之前：审核中不能发布）
-  await page.getByRole("button", {name: "发布…", exact: true}).first().click();
-  await page.waitForTimeout(1200);
-  await shot(page, "release");
-  await closeDialog(page);
-  await selectProject(page, "示例项目 A");
   await page.getByRole("button", {name: "清理已合并分支…", exact: true}).first().click();
   await page.waitForTimeout(1200);
   await shot(page, "cleanup");
@@ -104,7 +98,7 @@ async function selectProject(page, name) {
   await shot(page, "execute");
   await closeDialog(page);
 
-  // 待审核：开始审核切到交付的提交，然后审核通过或退回
+  // 待审核：开始审核只改状态（交付已在集成分支），然后审核通过或退回
   await task(page, "支持导出 CSV");
   await shot(page, "task-detail");
   await taskAction(page, "开始审核");

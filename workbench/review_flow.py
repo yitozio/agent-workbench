@@ -1,15 +1,13 @@
-"""审核流程总览: where every registered project stands with the task review flow, and enabling it.
+"""Inspect project review branches.
 
-The flow: tasks are done on ``agent/<id>`` branches in ``.worktrees/<id>``; accepting squashes
-them onto the staging branch (「审核通过后合并到」, usually feat); 「发布…」 fast-forwards the
-release branch (「发布到」, usually dev). Enabling only creates the missing branches (never moves
-an existing one, never checks anything out) and fills the two review settings.
+Enabling the workflow creates missing branches and saves settings.
+Release work is assigned separately by the user.
 """
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from workbench import branch_cleanup, release
+from workbench import branch_cleanup
 from workbench import tasks as T
 from workbench.review import branch_exists, git, short
 from workbench.review_launch import config_path, read_settings, save_settings, validate
@@ -64,13 +62,11 @@ def overview_row(project):
         branches = local_branches(repo)
         trees = branch_cleanup.worktrees(repo)
         stage, target = settings.merge_branch, settings.release_branch
-        pending = release.summary(project, tasks)
         cleanup = branch_cleanup.plan(project)
         row.update(
             git=True, repository=str(repo), branch=current_branch(repo) or "（分离 HEAD）", dirty=dirty(repo),
             merge_branch=stage, merge_exists=bool(stage) and stage in branches,
             release_branch=target, release_exists=bool(target) and target in branches,
-            pending=pending["pending"] if pending else None, behind=pending["behind"] if pending else None,
             branches=len(branches), worktrees=len(trees) - 1,
             cleanable=sum(len(entry["delete"]) + len(entry["detached"]) for entry in cleanup["repositories"])
             + len(cleanup["leftovers"]),

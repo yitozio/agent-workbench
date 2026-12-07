@@ -249,7 +249,7 @@ async function api(path, method = "GET", body) {
     const message = Array.isArray(issue) ? issue.map(item => item.msg).join("；") : issue;
     throw new Error(message || "操作失败，请重试");
   }
-  if (["/tasks/action", "/tasks/group-review"].includes(path) && result.review_launch) {
+  if (path === "/tasks/action" && result.review_launch) {
     watchReviewLaunch(payload.project_id, result.review_launch);
   }
   return result;

@@ -347,11 +347,6 @@ class TaskAction(BaseModel, extra="forbid"):
     feedback: str = ""
 
 
-class TaskGroupReview(BaseModel, extra="forbid"):
-    project_id: str
-    task_ids: list[str]
-
-
 class TaskEdit(BaseModel, extra="forbid"):
     project_id: str
     task_id: str
@@ -1144,20 +1139,6 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
         with TASK_CHANGES:
             return run(project_of(identifier))
 
-    @app.get("/api/projects/{identifier}/release")
-    def get_release(identifier: str):
-        from workbench.release import plan
-
-        with TASK_CHANGES:
-            return plan(project_of(identifier))
-
-    @app.post("/api/projects/{identifier}/release")
-    def post_release(identifier: str):
-        from workbench.release import run
-
-        with TASK_CHANGES:
-            return run(project_of(identifier))
-
     @app.get("/api/projects/{identifier}/review-launch")
     def get_review_launch(identifier: str):
         return {"job": review_launch.status(project_of(identifier)), "instance": review_instance}
@@ -1341,34 +1322,15 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
         with TASK_CHANGES:
             return change_status(project, body.task_id, body.action, body.feedback, schedule_review=schedule)
 
-    @app.post("/api/tasks/group-review")
-    def task_group_review(body: TaskGroupReview, background: BackgroundTasks):
-        from workbench.review_group import start_group
-
-        project = project_of(body.project_id)
-        result = {}
-
-        def schedule(project, task, event):
-            job = review_launch.prepare(project, task, event)
-            result["review_launch"] = dict(job["status"])
-            background.add_task(review_launch.start, job)
-
-        with TASK_CHANGES:
-            result.update(start_group(project, body.task_ids, schedule))
-        return result
-
     @app.post("/api/tasks/open-review")
     def open_review_checkout(body: TaskRef):
         project = project_of(body.project_id)
         task = read_task(task_path(project, body.task_id))
-        if not task or task["archived"]:
-            raise ValueError("任务没有可打开的验收版本")
-        if task["status"] == "reviewing" and task["review_delivery"]:
-            directory = Path(task["review_delivery"]["repository"]).resolve()
-        elif task["status"] == "review" and task["review_checkout"]:
-            directory = Path(task["review_checkout"]["directory"]).resolve()
-        else:
-            raise ValueError("任务没有可打开的验收版本")
+        if not task or task["archived"] or task["status"] not in {"review", "reviewing"} or not task["review_delivery"]:
+            raise ValueError("任务没有可打开的交付仓库")
+        # The delivery is already on the integration branch: open the main checkout, never a task worktree.
+        from workbench.review import review_repository
+        directory = review_repository(project, task["review_delivery"])
         root = Path(project["path"]).resolve()
         if not directory.is_relative_to(root):
             raise ValueError("验收目录必须在项目目录内")

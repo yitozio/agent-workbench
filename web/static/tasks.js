@@ -59,10 +59,8 @@ async function taskAction(task, actionName, control, feedback = "") {
     if (actionName === "undispatch") appendUndispatchedTask(task);
     if (actionName === "dispatch") saveOrder(tk.order.filter(key => key !== taskKey(task)));
     await refreshTasks();
-    const directory = actionName === "accept" && reviewWorktree(task);
     if (saved.review_message) toast(saved.review_message + (saved.review_warning ? "；" + saved.review_warning : ""), saved.review_warning ? "warning" : "success");
     else if (saved.review_warning) toast(saved.review_warning, "warning");
-    else if (directory) toast("验收目录 " + directory + " 可以移除");
     if (actionName === "unreject") toast(task.id + " 已撤销退回");
     if (actionName === "redispatch") redispatchToast(task);
   }, error => toast(error.message, "error"));
@@ -70,11 +68,6 @@ async function taskAction(task, actionName, control, feedback = "") {
 function redispatchToast(task) {
   toast("已重新派发，可复制执行提示词", false,
     button("复制执行提示词", event => copySingleTaskPrompt(task, "executor", event.currentTarget), "toast-action"));
-}
-function reviewWorktree(task) {
-  const directory = task.review_checkout?.directory;
-  const parts = directory?.split(/[\\/]+/);
-  return parts?.at(-2) === ".worktrees" && parts.at(-1) === task.id ? directory : "";
 }
 function appendUndispatchedTask(task) {
   const key = taskKey(task);
@@ -132,28 +125,18 @@ function taskNextActions(task) {
     queued: ["repeat", "undispatch", "close"],
     "in-progress": ["redispatch", "halt", "close"],
     blocked: ["approve", "approveCopy", "plan", "edit", "reject", "close"],
-    review: ["start_review", "accept", "reject"],
-    reviewing: ["accept", "reject", "stop_review"],
+    // 审核通过 / 开始审核 / 结束审核 only set the status: the delivery is already on the integration branch.
+    review: ["accept", "start_review", "reject"],
+    reviewing: ["accept", "stop_review", "reject"],
     done: ["archive", "reopen"],
     closed: ["archive", "reopen"],
   }[task.status] || []);
   return names.filter(name => name !== "edit" || task.editable).map((name, index) => ({
     name, label: name === "toTodo" ? taskActionLabels.toTodo + "（1）" : name === "approve" && task.status === "blocked" ? "重新批准" :
-      directAccept(task, name) ? "直接审核通过" : task.review_group && groupActionLabels[name] || taskActionLabels[name],
+      taskActionLabels[name],
     kind: name === "close" ? "danger" : index === 0 && task.status !== "in-progress" ? "primary" : "normal",
-    icon: taskActionIcons[name], title: task.status === "in-progress" ? "请先确认执行者已经停止" :
-      directAccept(task, name) ? "不切换主目录，直接把任务分支压缩成一个提交合并到集成分支" : null,
+    icon: taskActionIcons[name], title: task.status === "in-progress" ? "请先确认执行者已经停止" : null,
   }));
-}
-// 待审核 tasks with a delivery can skip 开始审核: the merge runs without checking the delivery out.
-function directAccept(task, name) {
-  return name === "accept" && task.status === "review" && Boolean(task.review_delivery);
-}
-// Tasks in one 组合审核 share a temporary branch, so their actions apply to the whole group.
-const groupActionLabels = {accept: "一起通过", stop_review: "一起结束", reject: "退回（整组结束）"};
-function taskGroupMarker(task) {
-  if (!task.review_group || task.status !== "reviewing") return null;
-  return el("span", {class: "task-group-mark", title: "组合审核 " + task.review_group}, "组 " + task.review_group.replace(/^review\//, ""));
 }
 function runNextTaskAction(task, {name, label}, control = null) {
   if (["plan", "repeatPlan"].includes(name)) {
@@ -172,13 +155,6 @@ function runNextTaskAction(task, {name, label}, control = null) {
   if (name === "toTodo") return convertBoardItems([{kind: "task", item: task}], "todo", control);
   return runTaskAction(task, name, label, control);
 }
-// 审核通过 merges without asking: a conflict leaves the task in review with 「退回解决冲突」.
-function conflictFeedback(task) {
-  const branch = task.review_conflict_branch;
-  return "合并到 " + branch + " 有冲突的文件：" + task.review_conflict_files.join("、") +
-    "\n请把任务分支 rebase 到最新的 " + branch + "（不要 merge），解决冲突、重新验证后重新交付";
-}
-
 async function runTaskAction(task, name, label, control = null) {
   if (name === "reject" || name === "reopen") {
     // On the board the comment is typed in the task's own panel.
@@ -271,29 +247,15 @@ function taskActions(task) {
   }, item.name === "repeatPlan" && planningFeedbackChanged.has(taskKey(task)) ? "primary task-feedback-recopy" :
     item.kind === "primary" ? "primary" : item.kind === "danger" ? "outline task-danger-action" : "outline", {title: item.title}));
   if (task.status === "in-progress") controls.unshift(el("span", {class: "todo-meta"}, "AI 正在处理"));
-  const checkout = task.status === "reviewing" && task.review_base ? task.review_delivery : task.review_checkout;
-  if (task.status === "reviewing" && task.review_group) {
-    const members = (tk.tasks || []).filter(other => other.project_id === task.project_id &&
-      other.review_group === task.review_group && other.status === "reviewing").map(other => other.id);
-    controls.unshift(el("span", {class: "todo-meta"}, "正在组合审核：" + task.review_group + "，同组 " + members.join("、")));
-  } else if (task.status === "reviewing" && task.review_base && checkout) {
-    controls.unshift(el("span", {class: "todo-meta"}, "正在审核：" + checkout.branch + "@" + checkout.commit));
-  }
-  if (["review", "reviewing"].includes(task.status) && !task.archived && task.review_conflict_files?.length) {
-    controls.unshift(el("span", {class: "task-review-conflict"},
-      "合并到 " + task.review_conflict_branch + " 有冲突：" + task.review_conflict_files.join("、")),
-    button("退回解决冲突", event => {
-      event.stopPropagation();
-      taskAction(task, "reject", event.currentTarget, conflictFeedback(task));
-    }, "primary"));
-  }
-  if (!task.archived && ["review", "reviewing"].includes(task.status) && checkout) {
-    controls.unshift(button("用 VS Code 打开验收版本", event => {
+  const delivery = task.review_delivery;
+  if (!task.archived && ["review", "reviewing"].includes(task.status) && delivery) {
+    controls.unshift(el("span", {class: "todo-meta"}, "交付：" + delivery.branch + "@" + delivery.commit));
+    controls.unshift(button("用 VS Code 打开项目", event => {
       event.stopPropagation();
       action(event.currentTarget, () => api("/tasks/open-review", "POST", {
         project_id: task.project_id, task_id: task.id,
       }));
-    }, "outline", {title: checkout.branch + " · " + checkout.commit}));
+    }, "outline", {title: delivery.repository}));
   }
   if (canRemoveDependencies(task)) controls.push(dependencyRemoveButton(task));
   return controls;
