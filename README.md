@@ -6,12 +6,12 @@
 
 ## 功能概览
 
-- **今天**：今天和未来 7 天的日程、快到期的 Outlook 待办、活动项目的 Agent 任务（按阻塞、待审核、执行中等分组）和项目待办，一页看完。
+- **今天**：今天和未来 7 天的日程、快到期的 Outlook 待办、活动项目的 Agent 任务（按阻塞、待审核、执行中等分组）和项目待办，一页看完。Outlook 待办可按列表筛选，三个面板都能框选后批量操作。
 - **项目看板**：每个活动项目一行，读取项目里的 `PROGRESS.md` / `progress/*.md` 和 git 状态，显示目标和未完成数；项目下列出 Agent 任务和待办，单击展开详情，右键批准、审核、退回。
-- **项目管理**：添加「来源目录」后，其中每个一级子文件夹就是一个项目。项目分「活动 / 休眠 / 存档」（状态可自定义），新项目默认休眠；在这里还能写备注、改审核设置、清理分支。
+- **项目管理**：添加「来源目录」后，其中每个一级子文件夹就是一个项目。项目分「活动 / 休眠 / 存档」（状态可自定义），新项目默认休眠；在这里还能写备注、改审核设置、清理分支。项目或来源目录在工作台之外被改名、移走时显示「目录不存在」，可以一键重新关联到新目录。
 - **Agent 任务流程**：待规划 → 待确认 → 待执行 → 执行中 → 待审核 → 正审核 → 已完成。规划和执行都交给 AI：复制提示词粘贴给它即可。执行者遇到需要你处理的事标为「阻塞」并写明要你做什么；不满意的任务可以「退回重新规划」并写上意见。
 - **交付与审核**：执行者把验证后的单个提交快进到集成分支，删除任务分支和工作树，再提交审核；主目录始终停在集成分支。审核只改状态，工作台按审核设置重启其他项目的服务，并打开验收内容。工作台自身由用户按需重启。
-- **日历、待办、联系人**：与 Outlook.com 日历、Microsoft To Do 和联系人双向同步。所有改动先存本机，预览确认后才推送。
+- **日历、待办、联系人**：与 Outlook.com 日历、Microsoft To Do 和联系人双向同步。所有改动先存本机，预览确认后才推送。日、周视图按 24 小时时间网格显示；待办可以安排到日历，已完成的待办和 Agent 任务可以拖入日历或用「整理到日历」记入。
 - **工作量**：按天统计完成的任务、待办和参加的日程，以热图展示。
 - **数据和代码分开**：工作台自己的数据库和设置在用户目录的 `~/AgentWorkbench`（Windows 为 `%USERPROFILE%\AgentWorkbench`），任务文件跟着各项目放在 `.workbench/`，更新代码不影响数据。
 
@@ -201,6 +201,7 @@ uv run --locked --default-index https://pypi.org/simple python -m connectors.che
 | `project_sources` | 项目来源目录，由「来源目录」面板维护：`[{"path": "D:\\Projects", "label": "代码"}]`。 |
 | `project_states` | 自定义项目状态，由「状态」面板维护。 |
 | `project_extra_paths` | 不在来源目录里、单独加入的项目路径。 |
+| `log_level` | 可选，服务端日志 `data\workbench.log` 的记录级别，默认 `"INFO"`，可设为 `"DEBUG"`、`"WARNING"`、`"ERROR"`。 |
 | `write_allowlist` | 可选，限制可以写入的 Outlook 日历、待办列表和联系人文件夹：`{"calendars": [...], "todo_lists": [...], "contact_folders": [...]}`，值为 ID 数组。 |
 
 ## 数据存放位置
@@ -217,6 +218,7 @@ uv run --locked --default-index https://pypi.org/simple python -m connectors.che
 | `<数据目录>\data\workbench.sqlite3` | 项目列表、项目状态。 |
 | `<数据目录>\data\board-layout.json` | 看板布局。 |
 | `<数据目录>\data\launcher.log` | 启动和退出日志（含首次迁移记录）。 |
+| `<数据目录>\data\workbench.log` | 服务端日志：启动结束、接口报错和异常堆栈，超过 1 MB 轮转，最多保留 5 份。 |
 | `%LOCALAPPDATA%\TodoCalendar\` | Outlook 登录令牌缓存（目录名沿用旧项目名）。 |
 | 各项目的 `.workbench/` | 项目信息：Agent 任务、项目备注 `note.md`、项目待办 `todos.md`、审核设置 `review.json`。跟着项目走，不在数据目录。 |
 
@@ -245,9 +247,13 @@ uv run --locked --default-index https://pypi.org/simple python -m connectors.che
 - 确认已添加来源目录，并且项目是来源目录下的**一级**子文件夹。
 - 新项目默认「休眠」，看板默认只显示「活动」项目：到「项目管理」把它设为活动，或在看板的「项目状态」筛选里勾选其他状态。
 - 刚新建的文件夹可以在「项目管理」点「重新扫描目录」。
+- 状态显示「目录不存在」：文件夹在工作台之外被改名或移走了。点「修复…」重新关联到新目录，见 [使用说明](docs/使用说明.md#目录不存在的项目)。
 
 **启动没反应**
 查看 `%USERPROFILE%\AgentWorkbench\data\launcher.log`。常见原因是没有安装 uv，或网络无法访问 PyPI 下载依赖。
+
+**界面提示「服务器内部错误（HTTP 500）」**
+点提示里的「查看日志」，或打开 `%USERPROFILE%\AgentWorkbench\data\workbench.log`，里面记录了出错的请求和堆栈。
 
 ## 更多文档
 

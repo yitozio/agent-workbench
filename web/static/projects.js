@@ -19,7 +19,7 @@ function projectSortValue(project, key) {
     case "name": return project.name;
     case "source": return project.source;
     case "activity": return project.last_activity || "";
-    case "status": return projectOrder(project.status);
+    case "status": return project.missing ? Object.keys(projectStates).length : projectOrder(project.status);
     default: return project.open_todos || 0;
   }
 }
@@ -27,7 +27,7 @@ function projectSortValue(project, key) {
 function visibleProjects() {
   const query = wb.query.trim().toLowerCase();
   const rows = (wb.projects || []).filter(project => filterIncludes(wb.sourceFilter, project.source) &&
-    filterIncludes(wb.statusFilter, project.status) &&
+    filterIncludes(wb.statusFilter, projectStateKey(project)) &&
     (!query || (project.name + " " + project.note).toLowerCase().includes(query)));
   const {sort, dir} = projectList;
   return rows.sort((a, b) => {
@@ -361,7 +361,13 @@ function sourcesPanel() {
       "已移除来源「" + source.label + "」，目录里的文件没有改动"), "bar-btn plain", {
       title: "只是不再扫描这个目录，不会删除任何文件；重新添加后项目状态、备注和待办都还在",
     });
-    return el("div", {class: "source-row"}, label, el("code", {class: "source-path", title: source.path}, source.path), remove);
+    const gone = (wb.missingSources || []).includes(source.path);
+    return el("div", {class: "source-row" + (gone ? " missing" : "")}, label,
+      el("code", {class: "source-path", title: source.path}, source.path),
+      gone ? el("small", {class: "missing-tag"}, MISSING_LABEL) : null,
+      gone ? button("重新定位…", event => relocateSource(source, event.currentTarget), "bar-btn plain", {
+        title: "来源目录被改名或移走后，改到新位置，里面同名的项目会自动重新关联"}) : null,
+      remove);
   });
   const path = input("text", "", {placeholder: "要添加的目录完整路径，如 D:\\Projects", "aria-label": "新来源目录路径"});
   const alias = input("text", "", {placeholder: "别名（可选）", "aria-label": "新来源目录别名", class: "source-label"});
@@ -375,7 +381,11 @@ function sourcesPanel() {
     if (event.key === "Enter" && !event.isComposing) add();
   });
   return el("section", {class: "sources-panel", "aria-label": "来源目录"},
-    el("p", {class: "wb-hint"}, "工作台扫描这些目录下的一级文件夹作为项目。改别名直接在框里改，回车保存；移除只是不再扫描，不删除任何文件。"),
+    el("p", {class: "wb-hint"}, "工作台扫描这些目录下的一级文件夹作为项目。改别名直接在框里改，回车保存；移除只是不再扫描，不删除任何文件。",
+      " 添加出错时可", button("打开日志文件夹", event => {
+        event.currentTarget.disabled = true;
+        openLogFolder(event.currentTarget);
+      }, "bar-btn plain", {title: "打开数据目录下的 data 文件夹，workbench.log 记录了服务端报错"})),
     rows.length ? rows : el("p", {class: "todo-empty"}, "还没有来源目录"),
     el("div", {class: "source-row source-add"}, alias, path, addButton), singleProjectsPanel());
 }
@@ -421,9 +431,12 @@ function renderProjects() {
   const all = wb.projects || [];
   const ids = new Set(all.map(project => project.id));
   for (const id of [...wb.chosen]) if (!ids.has(id)) wb.chosen.delete(id);
-  const counts = Object.fromEntries(Object.keys(projectStates).map(key => [key, all.filter(p => p.status === key).length]));
+  const stateNames = {...projectStates, [MISSING_STATE]: MISSING_LABEL};
+  const counts = Object.fromEntries(Object.keys(stateNames).map(key => [key, all.filter(p => projectStateKey(p) === key).length]));
+  const shownStates = Object.keys(stateNames).filter(key => key !== MISSING_STATE || counts[key] ||
+    Array.isArray(wb.statusFilter) && wb.statusFilter.includes(key));
   $("view-summary").textContent = wb.projects ?
-    "共 " + all.length + " 个项目 · " + Object.entries(projectStates).map(([key, label]) => label + " " + counts[key]).join(" · ") :
+    "共 " + all.length + " 个项目 · " + shownStates.map(key => stateNames[key] + " " + counts[key]).join(" · ") :
     "正在扫描项目目录…";
 
   const search = input("search", wb.query, {placeholder: "搜索", "aria-label": "搜索项目或备注"});
@@ -434,7 +447,7 @@ function renderProjects() {
   const toolbar = el("div", {class: "mac-toolbar"},
     el("label", {class: "mac-search"}, el("span", {"aria-hidden": "true"}, "⌕"), search),
     multiFilter(wb, "sourceFilter", "来源", wb.sources.map(entry => [entry.label, entry.label]), drawRows, closeProjectsPanel),
-    multiFilter(wb, "statusFilter", "状态", Object.entries(projectStates).map(([key,label]) => [key,label,key,counts[key]]), drawRows, closeProjectsPanel),
+    multiFilter(wb, "statusFilter", "状态", shownStates.map(key => [key, stateNames[key], key, counts[key]]), drawRows, closeProjectsPanel),
     el("span", {class: "projects-group-label"}, "分组"),
     segmentedFilter([["none", "不分组"], ["state", "按状态"]], projectList.group, "项目管理分组", value => {
       projectList.group = value;
@@ -470,7 +483,7 @@ function renderProjects() {
   $("projects-sources").setAttribute("aria-expanded", String(Boolean(wb.sourcesOpen)));
   $("projects-states").setAttribute("aria-expanded", String(Boolean(wb.statesOpen)));
   $("projects-view").replaceChildren(...[toolbar, wb.statesOpen ? statesPanel() : null, wb.sourcesOpen ? sourcesPanel() : null,
-    wb.sourcesOpen ? null : noSourcesGuide(),
+    wb.sourcesOpen ? null : noSourcesGuide(), missingBanner(all),
     el("p", {class: "wb-hint"}, "点击选择，⌘/Ctrl 点击多选，⇧ 点击连续选择，在列表中拖动可框选；双击项目名重命名目录，右键更多操作。点右上角「来源目录」增删来源或改别名。备注和待办写在各项目的 .workbench 文件夹（note.md、todos.md，可直接编辑），重命名会改动磁盘目录名，其他内容只读。"),
     list].filter(Boolean));
   bindMarquee(list, body);
@@ -503,7 +516,7 @@ function renderProjects() {
           select_(project.id, {metaKey: true, shiftKey: event.shiftKey});
         },
       });
-      const status = statePicker(project.status, (value, control) => setProjectStatus(
+      const status = project.missing ? missingStatus(project) : statePicker(project.status, (value, control) => setProjectStatus(
         wb.chosen.has(project.id) && wb.chosen.size > 1 ? [...wb.chosen] : [project.id], value, control),
       {"aria-label": project.name + " 的状态", class: "pill-select"});
       const note = input("text", project.note, {placeholder: "添加备注", "aria-label": project.name + " 的备注",
@@ -522,7 +535,10 @@ function renderProjects() {
           if (event.target.closest("input, select, .state-picker")) return;
           if (!wb.chosen.has(project.id)) select_(project.id, {});
           const ids = wb.chosen.size > 1 ? [...wb.chosen] : [project.id];
+          const missing = ids.filter(id => all.find(entry => entry.id === id)?.missing);
           showContextMenu(event, [...(ids.length > 1 ? [] : [...projectMenuItems(project), "-"]),
+            ...(ids.length > 1 && missing.length ? [{label: "自动重新关联 " + missing.length + " 个目录不存在的项目…",
+              run: () => openAutoRelink(missing)}, "-"] : []),
             ...Object.entries(projectStates).map(([key, label]) => ({
               label: (ids.length > 1 ? ids.length + " 个项目" : "") + "设为" + label, dot: key,
               run: () => setProjectStatus(ids, key, null)}))]);
@@ -535,7 +551,8 @@ function renderProjects() {
           startRename(project);
         }}, project.name),
         project.is_new && !project.missing ? el("small", {class: "project-new"}, "新") : null,
-        project.missing ? el("small", {class: "missing-tag"}, "目录不存在") : null),
+        project.sync_error && !project.missing ? el("small", {class: "missing-tag", title: project.sync_error + "\n详情见日志"},
+          "文件读取失败") : null),
       el("span", {class: "mac-muted"}, project.source),
       el("span", {class: "mac-muted", title: project.last_activity || ""}, relativeDay(project.last_activity)),
       el("span", {}, status),
@@ -543,7 +560,7 @@ function renderProjects() {
       el("span", {}, note));
     };
     const grouped = projectList.group === "state";
-    const rowsByState = Object.keys(projectStates).map(key => [key, visible.filter(project => project.status === key)])
+    const rowsByState = Object.keys(stateNames).map(key => [key, visible.filter(project => projectStateKey(project) === key)])
       .filter(([, rows]) => rows.length);
     const changeCollapsed = keys => {
       projectList.collapsed = new Set(keys);
@@ -554,7 +571,7 @@ function renderProjects() {
       const collapsed = projectList.collapsed.has(key);
       const title = button([
         el("span", {"aria-hidden": "true"}, collapsed ? "▸" : "▾"), el("i", {class: "dot", "aria-hidden": "true"}),
-        projectStates[key], el("span", {class: "mac-muted"}, String(projects.length)),
+        stateNames[key], el("span", {class: "mac-muted"}, String(projects.length)),
       ], () => {
         const keys = new Set(projectList.collapsed);
         if (collapsed) keys.delete(key);
@@ -565,7 +582,7 @@ function renderProjects() {
       const heading = el("div", {class: "project-group-heading", role: "row",
         oncontextmenu: event => showContextMenu(event, [
           {label: "展开全部", run: () => changeCollapsed([])},
-          {label: "折叠全部", run: () => changeCollapsed(Object.keys(projectStates))},
+          {label: "折叠全部", run: () => changeCollapsed(Object.keys(stateNames))},
           {label: "选中本组全部项目", run: () => {
             wb.chosen.clear();
             projects.forEach(project => wb.chosen.add(project.id));

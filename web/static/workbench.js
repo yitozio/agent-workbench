@@ -148,6 +148,7 @@ async function loadWorkbench({background = false} = {}) {
     tasks.push(api("/projects").then(result => {
       wb.projects = result.projects;
       wb.sources = result.sources;
+      wb.missingSources = result.missing_sources || [];
       wb.extraPaths = result.extra_paths || [];
       applyStates(result.states);
     }));
@@ -1114,7 +1115,8 @@ function projectMenuItems(project) {
     await api("/projects/" + project.id + "/open", "POST", {app});
     toast("已用" + (app === "code" ? " VS Code " : "资源管理器") + "打开 " + project.name);
   });
-  const usable = !project.missing && project.available !== false;
+  if (project.missing) return relinkMenuItems(project);
+  const usable = project.available !== false;
   return [
     {label: "重命名", run: () => startRename(project), disabled: !usable},
     {label: "审核设置…", run: () => openReviewSettings(project), disabled: !usable},
@@ -1250,7 +1252,8 @@ function projectCard(card, items) {
     });
     return saved;
   };
-  const status = statePicker(card.status, changeStatus, {"aria-label": card.name + " 的状态", class: "wb-state"});
+  const status = card.missing ? missingStatus(card) :
+    statePicker(card.status, changeStatus, {"aria-label": card.name + " 的状态", class: "wb-state"});
   const {pending, matched} = items;
   // One full-width row per project: a one-line header, then one compact row per open item,
   // and the add-todo form as the last row.
@@ -1270,7 +1273,7 @@ function projectCard(card, items) {
       card.description ? el("span", {class: "wb-goal", title: card.description_full}, card.description) : null,
       count,
       status),
-    card.available ? null : notice("目录不存在或无法访问", "alert"),
+    card.available || card.missing ? null : notice("目录不存在或无法访问", "alert"),
     el("ul", {class: "todo-items board-rows", "aria-label": card.name + " 的未完成事项"},
       boardCardItems(card, items),
       matched ? null : el("li", {class: "board-empty"}, "无匹配事项"),
@@ -1454,8 +1457,9 @@ function boardProjectMenu(event, card) {
     paintPicked();
   }
   const selected = selectedBoardProjects();
-  const folder = selected.length === 1 && card.available ?
-    [{label: "打开项目目录…", run: () => openProjectDialog(card)}, ...projectMenuItems(card), "-"] : [];
+  const folder = selected.length !== 1 ? [] : card.available ?
+    [{label: "打开项目目录…", run: () => openProjectDialog(card)}, ...projectMenuItems(card), "-"] :
+    card.missing ? [...relinkMenuItems(card), "-"] : [];
   showContextMenu(event, [...folder, ...boardActionMenu(boardProjectActions(selected)),
     "-", {label: "取消选择", run: clearPicked}]);
 }

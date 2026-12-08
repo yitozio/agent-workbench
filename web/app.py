@@ -1,6 +1,7 @@
 import json
 import logging
 import re
+import traceback
 from datetime import datetime
 from workbench import calendar_records, calendar_suggest
 from workbench.workload import workload_entries, workload_range
@@ -16,7 +17,7 @@ from zipfile import BadZipFile
 
 import httpx
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from openpyxl.utils.exceptions import InvalidFileException
 from pydantic import BaseModel, Field
@@ -41,6 +42,7 @@ from workbench.projects import (
 from threading import RLock
 
 from workbench.folder import read_todos
+from workbench import logs
 from workbench.home import home as data_home
 from workbench.version import VersionCheck
 from workbench.review_launch import ReviewLaunch, ReviewSettings, read_settings as read_review_settings, save_settings as save_review_settings
@@ -317,6 +319,32 @@ class SourceList(BaseModel, extra="forbid"):
     sources: list[SourceEntry]
 
 
+class RelinkTarget(BaseModel, extra="forbid"):
+    path: str
+
+
+class RelinkPair(BaseModel, extra="forbid"):
+    id: str
+    path: str
+
+
+class RelinkBatch(BaseModel, extra="forbid"):
+    pairs: list[RelinkPair] = Field(min_length=1)
+
+
+class RelinkPlanRequest(BaseModel, extra="forbid"):
+    ids: list[str] = Field(min_length=1)
+
+
+class UndoToken(BaseModel, extra="forbid"):
+    token: str
+
+
+class SourceRelocation(BaseModel, extra="forbid"):
+    path: str
+    new_path: str
+
+
 class BoardLayout(BaseModel, extra="forbid"):
     sort: Literal["auto", "manual"] | None = None
     group: Literal["none", "source"] | None = None
@@ -422,6 +450,10 @@ def read_settings(home):
 
 def lifecycle_log(message):
     LOGGER.info("%s %s", datetime.now().astimezone().isoformat(timespec="seconds"), message)
+    logs.logger.info("%s", message)
+
+
+INTERNAL_ERROR = "服务器内部错误（HTTP 500），详情见日志"
 
 
 class PageWatch:
@@ -520,10 +552,12 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
     """``root`` is the application folder (code); ``home`` holds config.json and data/ (default: data_home())."""
     root = Path(root)
     home = Path(home) if home is not None else data_home()
+    log_file = logs.setup(home)
     store = Store(home / "data" / "calendar.sqlite3")
     lock = RLock()
     previews = Previews()
     settings = read_settings(home)
+    logs.logger.setLevel(logs.level_from(settings.get("log_level")))
     auto_exit = settings.get("auto_exit", True)
     if not isinstance(auto_exit, bool):
         raise ValueError("config.json 中的 auto_exit 必须是 true 或 false")
@@ -594,17 +628,32 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
         response.headers["X-Frame-Options"] = "DENY"
         return response
 
+    def request_line(request):
+        return f"{request.method} {request.url.path}"
+
     @app.exception_handler(ValueError)
-    async def invalid_request(_request, error):
+    async def invalid_request(request, error):
+        logs.logger.warning("%s → 400 %s", request_line(request), error)
         return JSONResponse({"detail": str(error)}, status_code=400)
 
     @app.exception_handler(KeyError)
-    async def missing(_request, error):
-        return JSONResponse({"detail": error.args[0] if error.args else "不存在"}, status_code=404)
+    async def missing(request, error):
+        detail = error.args[0] if error.args else "不存在"
+        logs.logger.warning("%s → 404 %s", request_line(request), detail)
+        return JSONResponse({"detail": detail}, status_code=404)
+
+    @app.exception_handler(Exception)
+    async def unexpected(request, error):
+        # Starlette re-raises after this response, so uvicorn still prints it to launcher.log too.
+        logs.logger.error("%s → 500 %s: %s\n%s", request_line(request), type(error).__name__, error,
+                          "".join(traceback.format_exception(error)).rstrip())
+        return JSONResponse({"detail": f"{INTERNAL_ERROR}：{type(error).__name__}: {error}", "log": True},
+                            status_code=500)
 
     @app.exception_handler(ConnectorError)
-    async def connector_error(_request, error):
+    async def connector_error(request, error):
         LOGGER.warning("Outlook 操作失败：%s", error)
+        logs.logger.warning("%s → Outlook 操作失败：%s", request_line(request), error)
         with store.transaction() as db:
             log(db, "error", str(error))
         return JSONResponse({"detail": str(error)}, status_code=401 if error.status == 401 else 502)
@@ -1036,7 +1085,48 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
         registry.scan()
         projects = registry.projects()
         return {"projects": with_activity(projects) if activity else projects, "sources": registry.sources,
+                "missing_sources": registry.missing_sources(),
                 "states": registry.states, "extra_paths": registry.extra_paths}
+
+    @app.get("/api/projects/{identifier}/relink-candidates")
+    def relink_candidates(identifier: str):
+        return {"candidates": registry.relink_candidates(identifier)}
+
+    @app.post("/api/projects/{identifier}/relink")
+    def relink_project(identifier: str, body: RelinkTarget):
+        return registry.relink(identifier, body.path)
+
+    @app.post("/api/project-relink/plan")
+    def relink_plan(body: RelinkPlanRequest):
+        return registry.auto_relink_plan(body.ids)
+
+    @app.post("/api/project-relink/apply")
+    def relink_batch(body: RelinkBatch):
+        return registry.relink_many([pair.model_dump() for pair in body.pairs])
+
+    @app.post("/api/project-relink/undo")
+    def relink_undo(body: UndoToken):
+        return registry.undo_relink(body.token)
+
+    @app.post("/api/projects/{identifier}/unregister")
+    def unregister_project(identifier: str):
+        return registry.unregister(identifier)
+
+    @app.get("/api/projects/{identifier}/todos.md")
+    def export_project_todos(identifier: str):
+        project, text = registry.open_todos_markdown(identifier)
+        name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", project["name"]) + "-待办.md"
+        from urllib.parse import quote
+        return Response(text or "# 项目待办\n\n（没有待办）\n", media_type="text/markdown; charset=utf-8",
+                        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(name)}"})
+
+    @app.get("/api/project-sources/candidates")
+    def source_candidates(path: str):
+        return {"candidates": registry.source_candidates(path)}
+
+    @app.post("/api/project-sources/relocate")
+    def relocate_source(body: SourceRelocation):
+        return registry.relocate_source(body.path, body.new_path)
 
     @app.post("/api/projects/rescan")
     def rescan_projects():
@@ -1073,6 +1163,11 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
         if body.dry_run:
             return registry.rename_plan(identifier, body.name, protected=[ROOT])
         return registry.rename(identifier, body.name, protected=[ROOT])
+
+    @app.post("/api/logs/open")
+    def open_log_folder():
+        open_folder(log_file.parent, "explorer")
+        return {"ok": True, "path": str(log_file)}
 
     @app.put("/api/project-sources")
     def put_project_sources(body: SourceList):

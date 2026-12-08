@@ -35,11 +35,18 @@
     if (!files.FileExists(config)) config = files.BuildPath(env("LOCALAPPDATA"), "AgentWorkbench\\config.json");
     if (!files.FileExists(config)) config = files.BuildPath(project, "config.json");
     if (files.FileExists(config)) {
+        // Close the file at once: this script waits for the service, and an open handle would
+        // keep the workbench from saving config.json (os.replace fails with access denied).
+        var stream = null;
         try {
-            var text = files.OpenTextFile(config, 1).ReadAll();
+            stream = files.OpenTextFile(config, 1);
+            var text = stream.ReadAll();
             var match = /"port"\s*:\s*(\d+)/.exec(text);
             if (match) port = parseInt(match[1], 10);
         } catch (error) {}
+        if (stream) {
+            try { stream.Close(); } catch (error) {}
+        }
     }
     var page = "http://127.0.0.1:" + port + "/";
     // A second launch cannot append to the log the running service holds open,

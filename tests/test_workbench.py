@@ -241,7 +241,8 @@ def test_page_watch_reports_silent_pages_without_exiting(caplog):
         now[0] = 600
         assert not watch.check()
     assert not exits
-    assert caplog.text.count("网页 frozen 暂无心跳，继续运行") == 1
+    console = [r.getMessage() for r in caplog.records if r.name == "uvicorn.error"]
+    assert sum("网页 frozen 暂无心跳，继续运行" in message for message in console) == 1
 
 
 def test_auto_exit_disabled_still_allows_explicit_exit(tmp_path, caplog):

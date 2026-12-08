@@ -8,6 +8,8 @@ import shutil
 import sqlite3
 import subprocess
 import threading
+from difflib import SequenceMatcher
+from uuid import uuid4
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -16,8 +18,9 @@ from html import unescape
 from pathlib import Path
 
 from core.models import CHINA
-from .folder import read_note, read_todos, write_note, write_todos
+from .folder import format_todos, read_note, read_todos, write_note, write_todos
 from .progress import headline, read_progress, read_text
+from .logs import logger
 from .tasks import list_tasks
 
 # No built-in folders: each user adds their own from 「来源目录」 (saved as project_sources in config.json).
@@ -56,6 +59,10 @@ GIT_TIMEOUT = 8
 LAYOUT_SORTS = ("auto", "manual")
 LAYOUT_GROUPS = ("none", "source")
 BAD_NAME_CHARS = set('<>:"/\\|?*')
+NAME_PREFIX = re.compile(r"^(\d{4,8})(?=[_\-\s.])")
+# Auto relink pairs only a candidate with at least this score that leads the runner-up by RELINK_LEAD.
+RELINK_CONFIDENT = 50
+RELINK_LEAD = 30
 RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL", *(f"COM{n}" for n in range(1, 10)), *(f"LPT{n}" for n in range(1, 10))}
 
 
@@ -100,7 +107,8 @@ def sources_from(raw):
         for entry in raw
     ):
         raise ValueError("project_sources 必须是含 path 的对象数组")
-    return [{"path": entry["path"], "label": entry.get("label") or Path(entry["path"]).name} for entry in raw]
+    return [{"path": entry["path"], "label": entry.get("label") or Path(entry["path"]).name or entry["path"]}
+            for entry in raw]
 
 
 class Registry:
@@ -111,6 +119,8 @@ class Registry:
         self.config_path = Path(config_path) if config_path else None
         self.states = states_from(self.config().get("project_states"))
         self.extra_paths = self.config().get("project_extra_paths", [])
+        # Why a project's .workbench files could not be read on the last sync, by project id.
+        self.sync_errors = {}
         # Serialises read-modify-write of the per-project files in .workbench/.
         self.files = threading.RLock()
         with self.transaction() as db:
@@ -122,6 +132,11 @@ class Registry:
             if "folder_synced" not in columns:
                 # 0 until the project's database-only note and todos were written into its folder.
                 db.execute("ALTER TABLE projects ADD COLUMN folder_synced INTEGER NOT NULL DEFAULT 0")
+            if "git_root" not in columns:
+                # First commit of the project's repository ("-" when not a repository), remembered so a
+                # folder renamed outside the workbench can still be recognised after the old path is gone.
+                db.execute("ALTER TABLE projects ADD COLUMN git_root TEXT NOT NULL DEFAULT ''")
+        self.relink_undo = {}
 
     @contextmanager
     def transaction(self):
@@ -147,7 +162,11 @@ class Registry:
             except OSError:
                 continue
             for entry in entries:
-                if entry.name.startswith(".") or not entry.is_dir():
+                try:
+                    if entry.name.startswith(".") or not entry.is_dir():
+                        continue
+                except OSError as error:
+                    logger.warning("扫描来源目录时跳过 %s：%s", entry, error)
                     continue
                 found[project_id(entry)] = (str(entry), entry.name, source["label"])
         individual = {project_id(path) for path in self.extra_paths}
@@ -159,7 +178,7 @@ class Registry:
         discovered = []
         with self.transaction() as db:
             db.execute("BEGIN IMMEDIATE")
-            known = {row["id"]: row for row in db.execute("SELECT id, source FROM projects")}
+            known = {row["id"]: row for row in db.execute("SELECT id, source, path FROM projects")}
             for identifier, (path, name, label) in found.items():
                 if identifier in known:
                     db.execute("UPDATE projects SET missing = 0, path = ?, name = ?, source = ? WHERE id = ?",
@@ -171,7 +190,9 @@ class Registry:
                                "VALUES (?, ?, ?, ?, ?, ?)",
                                (identifier, path, name, label, now(), "active" if identifier in individual else "dormant"))
             for identifier, row in known.items():
-                if identifier not in found and (row["source"] in scanned_labels or identifier in individual):
+                # A source folder that is itself gone (renamed or moved) leaves its projects missing too.
+                if identifier not in found and (row["source"] in scanned_labels or identifier in individual
+                                                or not os.path.isdir(row["path"])):
                     db.execute("UPDATE projects SET missing = 1 WHERE id = ?", (identifier,))
         self.sync()
         return discovered
@@ -219,9 +240,25 @@ class Registry:
         with self.files:
             raw = self.config()
             raw[key] = value
+            text = json.dumps(raw, ensure_ascii=False, indent=2) + "\n"
             temporary = self.config_path.with_name(self.config_path.name + ".tmp")
-            temporary.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            os.replace(temporary, self.config_path)
+            try:
+                temporary.write_text(text, encoding="utf-8")
+                os.replace(temporary, self.config_path)
+            except PermissionError as error:
+                # Another program holds config.json open without delete sharing, so it cannot be
+                # replaced; writing into the open file still works in that case.
+                logger.warning("无法替换 %s（%s），改为直接写入", self.config_path, error)
+                try:
+                    with open(self.config_path, "r+", encoding="utf-8", newline="") as handle:
+                        handle.write(text)
+                        handle.truncate()
+                except OSError as inner:
+                    raise ValueError(f"config.json 被其他程序占用，无法保存：{inner.strerror or inner}。"
+                                     "请关闭打开它的程序后重试") from inner
+                temporary.unlink(missing_ok=True)
+            except OSError as error:
+                raise ValueError(f"无法写入 config.json：{error.strerror or error}") from error
 
     def state_keys(self):
         return [state["key"] for state in self.states]
@@ -328,7 +365,8 @@ class Registry:
             )
             cutoff = (datetime.now(CHINA) - timedelta(days=7)).isoformat(timespec="seconds")
             return [dict(with_note(row), is_new=not row["state_changed"] and row["status"] == "dormant"
-                         and row["first_seen"] >= cutoff) for row in rows if self.in_sources(row["path"])]
+                         and row["first_seen"] >= cutoff, sync_error=self.sync_errors.get(row["id"]))
+                    for row in rows if self.in_sources(row["path"])]
 
     def project(self, db, identifier):
         row = db.execute("SELECT * FROM projects WHERE id = ?", (identifier,)).fetchone()
@@ -447,17 +485,7 @@ class Registry:
         old_id, new_id = plan["id"], plan["new_id"]
         try:
             with self.transaction() as db:
-                if new_id != old_id:
-                    db.execute("DELETE FROM projects WHERE id = ?", (new_id,))
-                    db.execute("UPDATE projects SET id = ? WHERE id = ?", (new_id, old_id))
-                    db.execute("UPDATE project_todos SET project_id = ? WHERE project_id = ?", (new_id, old_id))
-                    for row in db.execute("SELECT id, scope FROM agents").fetchall():
-                        scope = json.loads(row["scope"])
-                        if old_id in scope:
-                            scope = sorted({new_id if entry == old_id else entry for entry in scope})
-                            db.execute("UPDATE agents SET scope = ? WHERE id = ?", (json.dumps(scope), row["id"]))
-                db.execute("UPDATE projects SET path = ?, name = ?, source = ?, missing = 0 WHERE id = ?",
-                           (str(new), new.name, source or "单独登记", new_id))
+                self._migrate(db, old_id, new_id, new, source)
         except Exception:
             move(new, old)
             raise
@@ -486,13 +514,343 @@ class Registry:
             project = self.project(db, new_id)
         return {"project": project, "old_id": old_id, "warnings": warnings}
 
+    @staticmethod
+    def _migrate(db, old_id, new_id, new, source, *, merge=False):
+        """Point the registration of ``old_id`` at folder ``new`` (id ``new_id``) inside ``db``'s transaction.
+
+        Without ``merge`` a stale record for ``new_id`` is dropped (callers checked it holds nothing).
+        With ``merge`` the record keeps the old project's state, note and first-seen time, and the todos
+        of a record already registered for the new folder are moved over before that record is deleted.
+        """
+        if new_id != old_id:
+            if merge:
+                db.execute("UPDATE project_todos SET project_id = ? WHERE project_id = ?", (old_id, new_id))
+            db.execute("DELETE FROM projects WHERE id = ?", (new_id,))
+            db.execute("UPDATE projects SET id = ? WHERE id = ?", (new_id, old_id))
+            db.execute("UPDATE project_todos SET project_id = ? WHERE project_id = ?", (new_id, old_id))
+            for row in db.execute("SELECT id, scope FROM agents").fetchall():
+                scope = json.loads(row["scope"])
+                if old_id in scope:
+                    scope = sorted({new_id if entry == old_id else entry for entry in scope})
+                    db.execute("UPDATE agents SET scope = ? WHERE id = ?", (json.dumps(scope), row["id"]))
+        db.execute("UPDATE projects SET path = ?, name = ?, source = ?, missing = 0 WHERE id = ?",
+                   (str(new), Path(new).name, source or "单独登记", new_id))
+        if merge:
+            # Folder files win on the next sync; until then the database copies are written into
+            # the folder only where the folder has none.
+            db.execute("UPDATE projects SET folder_synced = 0, git_root = '' WHERE id = ?", (new_id,))
+
+    # ---- Folders renamed, moved or deleted outside the workbench -------------------------------
+
+    def _missing_project(self, db, identifier):
+        # Not self.project(): after a source moved, its old projects are no longer under any source.
+        row = db.execute("SELECT * FROM projects WHERE id = ?", (identifier,)).fetchone()
+        if row is None:
+            raise KeyError("找不到项目")
+        project = dict(row)
+        if not project["missing"] and Path(project["path"]).is_dir():
+            raise ValueError(f"「{project['name']}」的目录仍然存在，不需要重新关联")
+        return project
+
+    def _relink_target(self, db, identifier, new_path):
+        raw = str(new_path or "").strip().strip('"')
+        if not raw:
+            raise ValueError("请填写新目录的完整路径")
+        new = Path(os.path.abspath(raw))
+        if not Path(raw).is_absolute():
+            raise ValueError(f"请填写完整路径：{raw}")
+        if not new.is_dir():
+            raise ValueError(f"目录不存在或无法访问：{new}")
+        if new.name.startswith("."):
+            raise ValueError("以句点开头的文件夹不会被工作台扫描")
+        if self._source_label(new) is None and project_id(new) not in {project_id(p) for p in self.extra_paths}:
+            raise ValueError("新目录必须是来源目录下的一级文件夹，或已单独登记的路径")
+        new_id = project_id(new)
+        if new_id == identifier:
+            raise ValueError("新目录就是原来的目录")
+        target = db.execute("SELECT * FROM projects WHERE id = ?", (new_id,)).fetchone()
+        if target is not None and not target["missing"] and target["state_changed"]:
+            raise ValueError(f"「{target['name']}」已是单独管理过状态的项目，不能合并；"
+                             "如确实是同一个项目，请先在它上面「移除登记」不需要的那一条")
+        return new, new_id
+
+    def _snapshot(self, db, ids):
+        marks = ",".join("?" * len(ids))
+        return {
+            "projects": [dict(row) for row in db.execute(f"SELECT * FROM projects WHERE id IN ({marks})", ids)],
+            "todos": [dict(row) for row in db.execute(
+                f"SELECT * FROM project_todos WHERE project_id IN ({marks})", ids)],
+            "agents": [dict(row) for row in db.execute("SELECT id, scope FROM agents")],
+            "ids": list(ids), "extra_paths": list(self.extra_paths), "layout": self.layout()["order"],
+        }
+
+    def relink(self, identifier, new_path):
+        """Attach a project whose folder is gone to the folder it now lives in (nothing on disk moves)."""
+        return self.relink_many([{"id": identifier, "path": new_path}])
+
+    def relink_many(self, pairs):
+        """Relink several missing projects in one transaction; returns the projects and an undo token."""
+        if not pairs:
+            raise ValueError("没有要重新关联的项目")
+        with self.files:
+            plans, targets = [], set()
+            with self.transaction() as db:
+                for pair in pairs:
+                    project = self._missing_project(db, pair["id"])
+                    new, new_id = self._relink_target(db, pair["id"], pair["path"])
+                    if new_id in targets:
+                        raise ValueError(f"「{new.name}」被选给了多个项目，请分开处理")
+                    targets.add(new_id)
+                    plans.append((project, new, new_id))
+                snapshot = self._snapshot(db, sorted({key for project, _, new_id in plans
+                                                      for key in (project["id"], new_id)}))
+            with self.transaction() as db:
+                db.execute("BEGIN IMMEDIATE")
+                for project, new, new_id in plans:
+                    self._migrate(db, project["id"], new_id, new, self._source_label(new), merge=True)
+            moved = {os.path.normcase(project["path"]): str(new) for project, new, _ in plans}
+            ids = {project["id"]: new_id for project, _, new_id in plans}
+            if any(project_id(entry) in ids for entry in self.extra_paths):
+                paths = []
+                for entry in self.extra_paths:
+                    replacement = moved.get(os.path.normcase(entry), entry)
+                    if all(project_id(replacement) != project_id(path) for path in paths):
+                        paths.append(replacement)
+                self.write_config("project_extra_paths", paths)
+                self.extra_paths = paths
+            layout = self.layout()["order"]
+            if any(os.path.normcase(entry) in moved for entry in layout):
+                self.save_layout(order=[moved.get(os.path.normcase(entry), entry) for entry in layout])
+            token = uuid4().hex
+            self.relink_undo = {token: snapshot}  # only the latest relink can be undone
+            self.sync(set(ids.values()))
+            with self.transaction() as db:
+                projects = [self.project(db, new_id) for new_id in ids.values()]
+        for project, new, _ in plans:
+            logger.info("重新关联项目：%s → %s", project["path"], new)
+        return {"projects": projects, "undo": token}
+
+    def undo_relink(self, token):
+        """Restore the registry as it was before the latest relink (folder files are left as they are)."""
+        with self.files:
+            snapshot = self.relink_undo.pop(token, None)
+            if snapshot is None:
+                raise ValueError("只能撤销最近一次重新关联，或工作台重启后已无法撤销")
+            ids = snapshot["ids"]
+            moved = {project_id(row["path"]) for row in snapshot["projects"]}
+            with self.transaction() as db:
+                db.execute("BEGIN IMMEDIATE")
+                current = [row["id"] for row in db.execute("SELECT id, path FROM projects")
+                           if row["id"] in ids or project_id(row["path"]) in moved]
+                every = sorted(set(ids) | set(current))
+                more = ",".join("?" * len(every))
+                db.execute(f"DELETE FROM project_todos WHERE project_id IN ({more})", every)
+                db.execute(f"DELETE FROM projects WHERE id IN ({more})", every)
+                for row in snapshot["projects"]:
+                    db.execute(f"INSERT INTO projects ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
+                               list(row.values()))
+                for row in snapshot["todos"]:
+                    db.execute(f"INSERT INTO project_todos ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
+                               list(row.values()))
+                db.executemany("UPDATE agents SET scope = ? WHERE id = ?",
+                               [(row["scope"], row["id"]) for row in snapshot["agents"]])
+            if snapshot["extra_paths"] != self.extra_paths:
+                self.write_config("project_extra_paths", snapshot["extra_paths"])
+                self.extra_paths = snapshot["extra_paths"]
+            self.save_layout(order=snapshot["layout"])
+        return {"ids": ids}
+
+    def relink_candidates(self, identifier, limit=5):
+        """Folders that may be where a missing project went, best first, each with the reasons."""
+        with self.transaction() as db:
+            old = self._missing_project(db, identifier)
+            titles = [row["title"] for row in db.execute(
+                "SELECT title FROM project_todos WHERE project_id = ?", (identifier,))]
+            pool = [dict(row) for row in db.execute(
+                "SELECT * FROM projects WHERE missing = 0 AND state_changed = 0 AND id != ?", (identifier,))]
+        cutoff = (datetime.now(CHINA) - timedelta(days=7)).isoformat(timespec="seconds")
+        found = []
+        for row in pool:
+            path = Path(row["path"])
+            if not self.in_sources(path) or not path.is_dir():
+                continue
+            score, reasons = self._match(old, titles, path, row.get("git_root") or "")
+            if score > 0:
+                found.append({"id": row["id"], "name": row["name"], "path": str(path), "source": row["source"],
+                              "is_new": row["status"] == "dormant" and row["first_seen"] >= cutoff,
+                              "score": score, "reasons": reasons})
+        found.sort(key=lambda entry: (-entry["score"], entry["name"]))
+        return found[:limit]
+
+    def _match(self, old, titles, path, git_root=""):
+        score, reasons = 0, []
+        old_name, name = old["name"], path.name
+        old_prefix, prefix = NAME_PREFIX.match(old_name), NAME_PREFIX.match(name)
+        if old_name.lower() == name.lower():
+            score += 60
+            reasons.append("文件夹名称相同（可能移到了另一个来源目录）")
+        else:
+            if old_prefix and prefix and old_prefix.group(1) == prefix.group(1):
+                score += 50
+                reasons.append(f"开头编号相同（{prefix.group(1)}_）")
+            strip = lambda text: NAME_PREFIX.sub("", text).strip(" _-.").lower()
+            ratio = SequenceMatcher(None, strip(old_name), strip(name)).ratio()
+            if ratio >= 0.5:
+                score += round(ratio * 30)
+                reasons.append(f"去掉编号后名称相似度 {ratio:.0%}")
+        if old.get("git_root") not in (None, "", "-"):
+            root = git_root if git_root else root_commit(path)
+            if root == old["git_root"]:
+                score += 60
+                reasons.append(f"git 首个提交相同（{root[:7]}）")
+        note = read_note(path)
+        if old.get("note") and note and note.strip() == old["note"].strip():
+            score += 40
+            reasons.append(".workbench/note.md 与保存的备注一致")
+        items = read_todos(path)
+        if titles and items:
+            same = len(set(titles) & {item["title"] for item in items})
+            if same == len(set(titles)) == len({item["title"] for item in items}):
+                score += 40
+                reasons.append(f".workbench/todos.md 与保存的待办一致（{same} 条）")
+            elif same * 2 >= len(set(titles)):
+                score += 20
+                reasons.append(f"有 {same} 条待办与保存的相同")
+        tasks = path / ".workbench" / "tasks"
+        if tasks.is_dir():
+            count = len(list(tasks.glob("*.md")))
+            if count:
+                score += 15
+                reasons.append(f"目录中有 Agent 任务（.workbench/tasks，{count} 个）")
+        return score, reasons
+
+    def auto_relink_plan(self, ids):
+        """Pair missing projects with a clearly leading candidate; the rest are listed for manual handling."""
+        pairs, manual, wanted = [], [], {}
+        for identifier in ids:
+            with self.transaction() as db:
+                project = self.project(db, identifier)
+            if not project["missing"]:
+                continue
+            candidates = self.relink_candidates(identifier)
+            best = candidates[0] if candidates else None
+            runner = candidates[1]["score"] if len(candidates) > 1 else 0
+            if best and best["score"] >= RELINK_CONFIDENT and best["score"] - runner >= RELINK_LEAD:
+                pairs.append({"id": identifier, "name": project["name"], "old_path": project["path"],
+                              "target": best})
+                wanted.setdefault(best["id"], []).append(identifier)
+            else:
+                manual.append({"id": identifier, "name": project["name"], "old_path": project["path"],
+                               "reason": "没有找到可能的新目录" if not best else "候选不够明确，请逐个确认",
+                               "candidates": candidates})
+        for pair in [pair for pair in pairs if len(wanted[pair["target"]["id"]]) > 1]:
+            pairs.remove(pair)
+            manual.append({"id": pair["id"], "name": pair["name"], "old_path": pair["old_path"],
+                           "reason": "同一个目录同时像多个项目，请逐个确认", "candidates": [pair["target"]]})
+        return {"pairs": pairs, "manual": manual}
+
+    def open_todos_markdown(self, identifier):
+        with self.transaction() as db:
+            project = self.project(db, identifier)
+            items = [dict(row) for row in db.execute(
+                "SELECT * FROM project_todos WHERE project_id = ? ORDER BY id", (identifier,))]
+        return project, format_todos(items) if items else ""
+
+    def unregister(self, identifier):
+        """Forget a project whose folder is gone: its record, todos and agent scope entries. Disk is untouched."""
+        with self.files:
+            with self.transaction() as db:
+                db.execute("BEGIN IMMEDIATE")
+                project = self._missing_project(db, identifier)
+                todos = db.execute("SELECT COUNT(*) FROM project_todos WHERE project_id = ?",
+                                   (identifier,)).fetchone()[0]
+                db.execute("DELETE FROM project_todos WHERE project_id = ?", (identifier,))
+                db.execute("DELETE FROM projects WHERE id = ?", (identifier,))
+                for row in db.execute("SELECT id, scope FROM agents").fetchall():
+                    scope = json.loads(row["scope"])
+                    if identifier in scope:
+                        db.execute("UPDATE agents SET scope = ? WHERE id = ?",
+                                   (json.dumps([entry for entry in scope if entry != identifier]), row["id"]))
+            if any(project_id(entry) == identifier for entry in self.extra_paths):
+                paths = [entry for entry in self.extra_paths if project_id(entry) != identifier]
+                self.write_config("project_extra_paths", paths)
+                self.extra_paths = paths
+        logger.info("移除项目登记：%s（%s 条待办）", project["path"], todos)
+        return {"id": identifier, "name": project["name"], "todos": todos}
+
+    # ---- Source folders renamed or moved -------------------------------------------------------
+
+    def missing_sources(self):
+        return [source["path"] for source in self.sources if not Path(source["path"]).is_dir()]
+
+    def source_candidates(self, path, limit=5):
+        """Folders next to a vanished source (in its old parent) holding many of its projects' names."""
+        old = Path(path)
+        with self.transaction() as db:
+            names = {row["name"].lower() for row in db.execute("SELECT path, name FROM projects")
+                     if os.path.normcase(str(Path(row["path"]).parent)) == os.path.normcase(str(old))}
+        parent = old.parent
+        if not names or not parent.is_dir() or parent == old:
+            return []
+        configured = {os.path.normcase(str(Path(source["path"]))) for source in self.sources}
+        found = []
+        try:
+            folders = [entry for entry in parent.iterdir() if entry.is_dir() and not entry.name.startswith(".")]
+        except OSError:
+            return []
+        for folder in folders:
+            if os.path.normcase(str(folder)) in configured:
+                continue
+            try:
+                children = {entry.name.lower() for entry in folder.iterdir() if entry.is_dir()}
+            except OSError:
+                continue
+            same = len(names & children)
+            if same:
+                found.append({"path": str(folder), "matches": same, "total": len(names)})
+        found.sort(key=lambda entry: (-entry["matches"], entry["path"]))
+        return found[:limit]
+
+    def relocate_source(self, path, new_path):
+        """Point a source at its new location and relink its projects found there under the same name."""
+        key = os.path.normcase(str(Path(path)))
+        index = next((at for at, source in enumerate(self.sources)
+                      if os.path.normcase(str(Path(source["path"]))) == key), None)
+        if index is None:
+            raise KeyError("找不到这个来源目录")
+        raw = str(new_path or "").strip().strip('"')
+        if not raw or not Path(raw).is_absolute():
+            raise ValueError("请填写新位置的完整路径")
+        new = Path(os.path.abspath(raw))
+        old = Path(self.sources[index]["path"])
+        with self.transaction() as db:
+            olds = [dict(row) for row in db.execute("SELECT id, path, name FROM projects")
+                    if os.path.normcase(str(Path(row["path"]).parent)) == key]
+        sources = [dict(source) for source in self.sources]
+        sources[index]["path"] = str(new)
+        self.set_sources(sources)  # validates the new path and scans it
+        pairs = [{"id": row["id"], "path": str(new / row["name"])} for row in olds
+                 if (new / row["name"]).is_dir() and project_id(new / row["name"]) != row["id"]]
+        relinked = self.relink_many(pairs) if pairs else {"projects": [], "undo": None}
+        unmatched = [row["name"] for row in olds if not (new / row["name"]).is_dir()]
+        logger.info("来源目录 %s 改到 %s，重新关联 %s 个项目", old, new, len(pairs))
+        return {"sources": self.sources, "relinked": len(pairs), "unmatched": unmatched}
+
     def sync(self, ids=None):
         """Mirror every reachable project's .workbench files into the database."""
         with self.files, self.transaction() as db:
             rows = db.execute("SELECT id, path FROM projects WHERE missing = 0").fetchall()
             for row in rows:
                 if (ids is None or row["id"] in ids) and self.in_sources(row["path"]):
-                    self.sync_project(db, row["id"])
+                    try:
+                        self.sync_project(db, row["id"])
+                    except Exception as error:
+                        # One unreadable project must not fail the request that scanned it.
+                        logger.warning("读取项目 %s 的 .workbench 文件失败，已跳过：%s: %s",
+                                       row["path"], type(error).__name__, error, exc_info=True)
+                        self.sync_errors[row["id"]] = f"读取 .workbench 文件失败：{error}"
+                    else:
+                        self.sync_errors.pop(row["id"], None)
 
     def sync_project(self, db, identifier):
         """Read the project's todos.md into the database (the folder wins) and return its items.
@@ -518,6 +876,8 @@ class Registry:
                 except ValueError:
                     return None
                 db.execute("UPDATE projects SET folder_synced = 1 WHERE id = ?", (identifier,))
+            if not project.get("git_root"):
+                db.execute("UPDATE projects SET git_root = ? WHERE id = ?", (root_commit(path) or "-", identifier))
             items = read_todos(path) or []
             others = {row[0] for row in db.execute(
                 "SELECT id FROM project_todos WHERE project_id != ?", (identifier,))}
@@ -724,6 +1084,15 @@ def git(path, *args):
     except (OSError, subprocess.TimeoutExpired):
         return None
     return result.stdout if result.returncode == 0 else None
+
+
+def root_commit(path):
+    """Hash of the repository's first commit, or None for a folder that is not a git repository."""
+    if not (Path(path) / ".git").exists():
+        return None
+    output = git(path, "rev-list", "--max-parents=0", "HEAD")
+    roots = sorted((output or "").split())
+    return roots[0] if roots else None
 
 
 def git_info(path):

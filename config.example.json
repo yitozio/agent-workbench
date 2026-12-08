@@ -1,4 +1,5 @@
 {
   "outlook_client_id": "",
-  "auto_exit": true
+  "auto_exit": true,
+  "log_level": "INFO"
 }

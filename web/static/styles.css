@@ -806,3 +806,27 @@ textarea.auto-grow, .board-editor textarea.auto-grow {
 .no-sources-guide p { margin: 0; flex: 1 1 240px; }
 .outlook-missing { margin: 0 0 10px; padding: 8px 12px; border-radius: 8px; font-size: 13px; color: var(--muted);
   background: var(--soft, rgba(127, 127, 127, .08)); }
+
+/* Folders gone outside the workbench (T261208-06) */
+.state-missing { --state: #d70015; }
+.missing-status { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.missing-state { display: inline-flex; align-items: center; gap: 5px; color: #d70015; font-weight: 600; font-size: 13px; white-space: nowrap; }
+.missing-was { color: var(--muted); font-size: 11px; white-space: nowrap; }
+.missing-status .missing-fix { min-height: 22px; padding: 1px 8px; }
+.missing-banner { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 0 0 10px; padding: 8px 12px;
+  border-radius: 8px; background: color-mix(in srgb, #d70015 9%, transparent); color: var(--text, inherit); font-size: 13px; }
+.source-row.missing { grid-template-columns: 180px minmax(0, 1fr) auto auto auto; }
+.source-row.missing .source-path { color: var(--muted); text-decoration: line-through; }
+.relink-candidates { display: grid; gap: 8px; margin: 10px 0; max-height: 46vh; overflow: auto; }
+.relink-candidate { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px; align-items: start; padding: 8px 10px;
+  border: 1px solid var(--line, rgba(127,127,127,.25)); border-radius: 8px; cursor: pointer; }
+.relink-candidate:has(input:checked) { border-color: var(--accent, #0a84ff); }
+.relink-main { display: grid; gap: 2px; min-width: 0; }
+.relink-where { font-size: 12px; overflow-wrap: anywhere; color: var(--muted); }
+.relink-reasons { margin: 2px 0 0; padding-left: 18px; font-size: 12px; }
+.relink-locate { display: flex; align-items: center; gap: 8px; }
+.relink-locate .relink-path { flex: 1; min-width: 0; }
+.form-actions .spacer { flex: 1; }
+.relink-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.relink-table td, .relink-table th { padding: 6px; text-align: left; vertical-align: top; border-top: 1px solid var(--line, rgba(127,127,127,.2)); }
+.relink-table small { overflow-wrap: anywhere; }

@@ -243,18 +243,47 @@ async function api(path, method = "GET", body) {
     headers["Content-Type"] = "application/json";
   }
   const response = await fetch("/api" + path, {method, body, headers});
-  const result = await response.json();
-  if (!response.ok) {
-    const issue = result.detail;
+  const text = await response.text();
+  let result = null;
+  try {
+    result = text ? JSON.parse(text) : {};
+  } catch {
+    result = null;
+  }
+  if (!response.ok || result === null) {
+    // A plain-text reply (e.g. "Internal Server Error") is not JSON: say what happened instead.
+    const issue = result?.detail;
     const message = Array.isArray(issue) ? issue.map(item => item.msg).join("；") : issue;
-    throw new Error(message || "操作失败，请重试");
+    const internal = response.status >= 500 || result === null;
+    const error = new Error(message || (internal ? `服务器内部错误（HTTP ${response.status}），详情见日志` : "操作失败，请重试"));
+    error.log = internal || Boolean(result?.log);
+    throw error;
   }
   if (path === "/tasks/action" && result.review_launch) {
     watchReviewLaunch(payload.project_id, result.review_launch);
   }
   return result;
 }
-async function action(control, task, errorHandler = error => toast(error.message, "error")) {
+async function openLogFolder(control) {
+  try {
+    const result = await api("/logs/open", "POST");
+    toast("已打开日志文件夹：" + result.path, "success", null, 3000);
+  } catch (error) {
+    toast(error.message, "error");
+  } finally {
+    if (control?.isConnected) control.disabled = false;
+  }
+}
+function logButton() {
+  return button("查看日志", event => {
+    event.currentTarget.disabled = true;
+    openLogFolder(event.currentTarget);
+  }, "bar-btn plain", {title: "打开数据目录下的 data 文件夹，workbench.log 记录了服务端报错"});
+}
+function showError(error) {
+  toast(error.message, "error", error.log ? logButton() : null);
+}
+async function action(control, task, errorHandler = showError) {
   if (busy) return;
   busy = true;
   if (control) control.disabled = true;
