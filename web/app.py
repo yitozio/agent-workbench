@@ -4,7 +4,7 @@ import re
 from datetime import datetime
 from workbench import calendar_records, calendar_suggest
 from workbench.workload import workload_entries, workload_range
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from secrets import token_urlsafe
 from threading import Event, Lock, RLock, Thread
@@ -42,6 +42,7 @@ from threading import RLock
 
 from workbench.folder import read_todos
 from workbench.home import home as data_home
+from workbench.version import VersionCheck
 from workbench.review_launch import ReviewLaunch, ReviewSettings, read_settings as read_review_settings, save_settings as save_review_settings
 from workbench.tasks import STATUSES as TASK_STATUSES, TRANSITIONS
 from workbench.folder import read_todos
@@ -556,9 +557,28 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
         with httpx.Client(timeout=30, follow_redirects=False) as client:
             yield Outlook(auth[client_id], client, include_contacts=include_contacts)
 
-    app = FastAPI(title="AI Agent 工作台", docs_url=None, redoc_url=None, openapi_url=None)
+    version = VersionCheck(root)
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        if connector_factory is None:
+            version.start()
+        try:
+            yield
+        finally:
+            version.stop()
+
+    app = FastAPI(title="AI Agent 工作台", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(HOSTS))
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+    @app.get("/api/version")
+    def app_version():
+        return version.info()
+
+    @app.post("/api/version/check")
+    def check_app_version():
+        return version.check()
 
     @app.middleware("http")
     async def local_requests(request: Request, call_next):

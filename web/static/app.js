@@ -1783,4 +1783,59 @@ setInterval(() => { if ($("service-reconnect").hidden) pageBeat(); }, 15000);
 document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && pageBeat());
 window.addEventListener("pagehide", () => navigator.sendBeacon("/api/pages/" + pageId + "/close"));
 for (const event of ["pageshow", "focus", "online"]) window.addEventListener(event, pageBeat);
+let versionInfo;
+function showVersion(info) {
+  versionInfo = info;
+  const version = $("brand-version");
+  version.hidden = !info.version;
+  version.textContent = info.version ? "v" + info.version : "";
+  version.title = [info.branch, info.commit].filter(Boolean).join(" · ");
+  const badge = $("brand-update");
+  const update = info.update;
+  badge.hidden = !update?.available && !update?.error;
+  badge.textContent = update?.error ? "无法检查更新" : "有更新";
+  badge.title = update?.error ?? "";
+  badge.toggleAttribute("data-error", Boolean(update?.error));
+}
+
+function openVersionUpdates() {
+  const info = versionInfo;
+  const update = info?.update;
+  if (!info) return;
+  const messages = [
+    update?.behind ? "当前分支落后 " + update.behind + " 个提交。" : "",
+    update?.latest_tag ? "远程最新版本 " + update.latest_tag + "。" : "",
+  ].filter(Boolean);
+  const summary = update?.error ? "无法检查更新。" :
+    update?.checked_at ? messages.join(" ") || "当前已是最新版本。" : "尚未完成更新检查。";
+  const commands = info.directory
+    ? "Set-Location -LiteralPath '" + info.directory.replaceAll("'", "''") + "'\ngit pull\n.\\start-workbench.ps1 -Restart"
+    : null;
+  const check = button("检查更新", async event => {
+    const control = event.currentTarget;
+    control.disabled = true;
+    control.textContent = "正在检查…";
+    try {
+      showVersion(await api("/version/check", "POST"));
+      if (control.isConnected && $("dialog").open) openVersionUpdates();
+    } catch (error) {
+      showVersion({...info, update: {error: error.message}});
+      if (control.isConnected && $("dialog").open) openVersionUpdates();
+    }
+  }, "outline", {disabled: !update});
+  dialog("工作台 " + $("brand-version").textContent, el("p", {title: update?.error ?? ""}, summary),
+    ...(commands && update?.available ? [
+      el("p", {}, "在应用目录更新后重启工作台。"),
+      el("pre", {class: "version-commands"}, commands),
+      button("复制命令", () => navigator.clipboard.writeText(commands).then(() => toast("已复制命令")), "outline"),
+    ] : []), check);
+}
+
+$("brand-version").addEventListener("click", openVersionUpdates);
+$("brand-update").addEventListener("click", openVersionUpdates);
+function refreshVersion() {
+  api("/version").then(showVersion).catch(() => {});
+}
+refreshVersion();
+setInterval(refreshVersion, 60000);
 reload().then(() => { autoPull(true); return loadWorkbench(); }).catch(error => toast(error.message, "error"));

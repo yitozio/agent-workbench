@@ -809,6 +809,22 @@ async function verifyHomeBatchToDos(browser, url) {
   }
 }
 
+async function verifyVersionBadge(browser, url) {
+  const page = await browser.newPage({baseURL: url});
+  try {
+    await page.goto("/#home");
+    const badge = page.locator("#brand-version");
+    await badge.waitFor();
+    assert.match(await badge.textContent(), /^v\d+\.\d+\.\d+/);
+    const info = await (await page.request.get("/api/version")).json();
+    assert.equal(await badge.getAttribute("title"), info.branch + " · " + info.commit);
+    const screenshot = process.env.WORKBENCH_VERSION_SCREENSHOT;
+    if (screenshot) await page.locator(".masthead").screenshot({path: screenshot});
+  } finally {
+    await page.close();
+  }
+}
+
 async function smoke(url) {
   const browser=await chromium.launch({channel:process.env.WORKBENCH_BROWSER || "msedge"});
   try {
@@ -816,6 +832,7 @@ async function smoke(url) {
       await verifyBoardTodoSave(browser, url, process.env.WORKBENCH_BOARD_TODO_SCREENSHOT);
       await verifyHomeTodoLists(browser, url);
       await verifyHomeBatchToDos(browser, url);
+      await verifyVersionBadge(browser, url);
       await verifyCalendarRecords(browser, url, process.env.WORKBENCH_RECORD_SCREENSHOTS);
       if (process.env.WORKBENCH_RECORD_SMOKE_ONLY) return;
       await verifyCalendarSuggestions(browser, url, process.env.WORKBENCH_SUGGEST_SCREENSHOTS);

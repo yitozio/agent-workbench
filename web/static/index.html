@@ -33,9 +33,13 @@
 <body>
   <header class="masthead">
     <div class="topbar">
-      <a class="brand" href="/" aria-label="AI Agent 工作台">
-        <span class="brand-icon" aria-hidden="true"><i></i><i></i><i></i><i></i></span> Agent 工作台
-      </a>
+      <div class="brand-area">
+        <a class="brand" href="/" aria-label="AI Agent 工作台">
+          <span class="brand-icon" aria-hidden="true"><i></i><i></i><i></i><i></i></span> Agent 工作台
+        </a>
+        <button class="link brand-version" id="brand-version" hidden></button>
+        <button class="link brand-update" id="brand-update" hidden></button>
+      </div>
       <nav aria-label="主导航">
         <button class="nav active" data-view="home" aria-current="page">今天</button>
         <button class="nav" data-view="board">项目看板</button>
