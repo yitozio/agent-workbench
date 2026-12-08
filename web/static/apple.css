@@ -457,9 +457,12 @@ h3.board-group-title .board-item-group-toggle { font-size: inherit; }
 .project-filter-panel label,.state-arrows {display:flex;align-items:center;gap:6px}
 .project-filter-panel label {box-sizing:border-box;min-height:40px;padding:6px 10px;gap:10px;cursor:pointer}
 .project-filter-panel input[type="checkbox"] {box-sizing:border-box;width:24px;height:24px;flex:0 0 24px;border-radius:6px;margin:0}
-.board-rows .board-selectable.picked, #todo-items .outlook-list-row.picked { background: color-mix(in srgb, var(--brand) 13%, #fff); }
+.board-rows .board-selectable.picked, #todo-items .outlook-list-row.picked,
+#home-view :is(.board-selectable, .outlook-list-row).picked { background: color-mix(in srgb, var(--brand) 13%, #fff); }
 .board-rows input.board-choice { border-radius: 50%; }
-.board-rows .task-row { grid-template-columns: auto auto minmax(0, 1fr) auto; }
+#board-view .board-rows :is(.task-row, .board-todo) { grid-template-columns: auto 5rem minmax(0, 1fr) auto; }
+.task-filter-neutral { --task: #aeaeb2; }
+.pill.task-filter-neutral { color: var(--muted); }
 :root { --board-selection-reserve: 120px; }
 #board-view { padding-bottom: var(--board-selection-reserve); }
 .board-selection {
@@ -477,7 +480,8 @@ h3.board-group-title .board-item-group-toggle { font-size: inherit; }
 .board-selection > span { font-size: 13px; font-weight: 650; }
 .task-board {user-select:none}
 #board-view .board-select-text,
-#board-view .board-select-text .todo-title, #todo-items .board-select-text, #todo-items .board-select-text .todo-title { user-select: text; cursor: text; }
+#board-view .board-select-text .todo-title, #todo-items .board-select-text, #todo-items .board-select-text .todo-title,
+#home-view .board-select-text, #home-view .board-select-text .todo-title { user-select: text; cursor: text; }
 .task-board .task-card.picked {outline:2px solid #3478e5;outline-offset:-2px;background:#eaf3ff}
 .task-marquee {position:fixed;pointer-events:none;z-index:1000;border:1px solid #3478e5;background:#3478e526}
 .drag-ghost .drag-count {position:absolute;right:2px;top:2px;background:#2367c9;color:white;border-radius:1em;padding:0 6px}
@@ -630,6 +634,7 @@ dialog.task-image-preview {
 #todo-view:has(#todo-selection:not([hidden])) { padding-bottom: var(--board-selection-reserve); }
 .todo-selection-hint { color: var(--muted); font-size: 13px; margin: 8px 12px; }
 #todo-items.marquee-active, #todo-items.marquee-active * { user-select: none; }
+#home-view .marquee-active, #home-view .marquee-active * { user-select: none; }
 
 #confirm-message { white-space: pre-wrap; }
 

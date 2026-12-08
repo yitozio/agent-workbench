@@ -354,6 +354,10 @@ function taskRow(item, listColors, categoryColors, selectable = false) {
   onRowClick(row, inline.expand, inline.edit, view);
   row.addEventListener("contextmenu", event => {
     if (event.target.closest(".outlook-todo-detail, .inline-title-input")) return;
+    if (selectable && view === "home" && !todoPicked.has(item.local_id)) {
+      setTodoSelection(new Set([item.local_id]));
+      todoAnchor = item.local_id;
+    }
     if (selectable && todoPicked.size > 1 && todoPicked.has(item.local_id)) {
       return showContextMenu(event, todoBatchActions().map(entry =>
         ({...entry, run: () => entry.managesAction ? entry.run() : action(null, entry.run)})));
@@ -415,6 +419,10 @@ function clearTodoSelection() {
 function setTodoSelection(selection) {
   todoPicked = selection;
   for (const [id, row] of todoVisibleRows) row.classList.toggle("picked", selection.has(id));
+  if (view === "home") {
+    if (selection.size) clearPicked();
+    return;
+  }
   const toolbar = $("todo-selection");
   toolbar.hidden = !selection.size;
   toolbar.replaceChildren(...(selection.size ? [
@@ -434,7 +442,7 @@ function pickTodo(event, id) {
   todoAnchor = id;
 }
 
-function bindTodoSelection(list) {
+function bindTodoSelection(list, {home = false} = {}) {
   list.addEventListener("pointerdown", down => {
     if (down.button !== 0 || down.pointerType !== "mouse") return;
     if (down.altKey) {
@@ -494,6 +502,7 @@ function bindTodoSelection(list) {
     window.addEventListener("pointerup", end);
     window.addEventListener("pointercancel", end);
   });
+  if (home) return;
   document.addEventListener("click", event => {
     if (view !== "todo" || !todoPicked.size || $("dialog").open || event.defaultPrevented ||
         event.target.closest("#todo-items, #todo-pager, #todo-selection, button, input, select, textarea, a, label, [role=menu]")) return;

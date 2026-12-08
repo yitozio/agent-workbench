@@ -275,7 +275,8 @@ function projectTodoRow(todo, {showProject = false} = {}) {
       await loadWorkbench();
     });
   }, "icon-btn wb-remove", {title: "删除", "aria-label": "删除 " + todo.title});
-  const edit = async () => {
+  const edit = async event => {
+    if (showProject && (event?.ctrlKey || event?.metaKey || event?.shiftKey || event?.altKey)) return;
     const title = await askText({title: "修改待办", label: "标题", value: todo.title});
     if (title === null || title.trim() === todo.title) return;
     action(null, async () => {
@@ -292,10 +293,27 @@ function projectTodoRow(todo, {showProject = false} = {}) {
       toast("已转为待规划任务 " + task.id + "，选中它后点「复制选中的规划提示词」交给 AI");
     });
   }, "link mini-link", {title: "转为待规划的 Agent 任务"});
-  return el("li", {class: "todo-row wb-todo" + (done ? " done" : "")}, box,
-    el("div", {class: "todo-detail"}, button(todo.title, edit, "todo-title", {title: "点击修改"}),
-      showProject ? el("span", {class: "todo-meta"}, todo.project_name) : null),
+  const row = el("li", {class: "todo-row wb-todo" + (showProject ? " home-project-todo" : "") + (done ? " done" : "")}, box,
+    el("div", {class: "todo-detail"}, button(todo.title, edit, "todo-title", {title: showProject ? todo.title : "点击修改"}),
+      showProject ? el("span", {class: "todo-meta", title: todo.project_name}, todo.project_name) : null),
     el("div", {class: "todo-tools"}, promote, remove));
+  if (showProject) {
+    selectableBoardRow(row, "todo", todo, null);
+    row.addEventListener("contextmenu", event => {
+      pickContextRow(row);
+      const selected = boardSelectedItems();
+      if (selected.length > 1) return showBoardBatchMenu(event, selected);
+      const run = todoActions(todo);
+      showContextMenu(event, [
+        {label: "编辑", run: edit},
+        ...boardTitleMenu(selected),
+        {label: "标记完成", run: () => run.toggle(null)},
+        {label: "转为任务", run: () => run.promote(null)},
+        {label: "删除", danger: true, run: () => run.remove(null)},
+      ]);
+    });
+  }
+  return row;
 }
 
 // Inline editors on the board. Only one is open at a time; switching away from unsaved edits asks first.
@@ -357,6 +375,7 @@ function onRowClick(node, expand, edit, activeView = "board") {
     !event.target.closest("input, .todo-tools, .board-editor-row, .board-project-tag, .outlook-todo-detail");
   node.addEventListener("click", event => {
     if (!rowGesture(event)) return;
+    if (activeView === "home" && !event.target.closest(".todo-title, .todo-detail")) return;
     clearTimeout(boardRowClickTimer);
     if (event.detail > 1) return;
     const open = () => {
@@ -523,10 +542,20 @@ function boardItemKey(kind, item) {
   return JSON.stringify([kind, item.project_id, item.id]);
 }
 function boardSelectedItems() {
-  return [...$("board-view").querySelectorAll(".board-selectable")]
+  return [...$(view === "home" ? "home-view" : "board-view").querySelectorAll(".board-selectable")]
     .filter(row => tk.picked.has(row.dataset.key)).map(row => row.boardItem);
 }
+function homeBoardScope(row) {
+  const scope = row.closest("[data-home-select]");
+  if (!scope) return null;
+  clearTodoSelection();
+  if (tk.anchor && ![...scope.querySelectorAll(".board-selectable")].some(node => node.dataset.key === tk.anchor)) {
+    clearPicked();
+  }
+  return scope;
+}
 function pickContextRow(row) {
+  if (view === "home" && row) homeBoardScope(row);
   if (row && !tk.picked.has(row.dataset.key)) {
     tk.picked = new Set([row.dataset.key]);
     tk.anchor = row.dataset.key;
@@ -537,12 +566,18 @@ function selectableBoardRow(row, kind, item, box) {
   row.classList.add("board-selectable");
   row.dataset.key = boardItemKey(kind, item);
   row.boardItem = {kind, item};
-  const pick = event => pickBoardItem(row, event, $("board-view"), ".board-selectable", true);
-  box.addEventListener("click", event => {
+  const pick = event => pickBoardItem(row, event, view === "home" ? homeBoardScope(row) : $("board-view"),
+    ".board-selectable", Boolean(box));
+  box?.addEventListener("click", event => {
     event.stopPropagation();
     pick(event);
   });
   row.addEventListener("click", event => {
+    if (!box) {
+      if (event.altKey || getSelection()?.toString() ||
+          event.target.closest("input, textarea, select, a, .todo-tools, button:not(.todo-title)")) return;
+      return pick(event);
+    }
     if (!(event.ctrlKey || event.metaKey || event.shiftKey) || event.target.closest(".todo-tools, .board-project-tag")) return;
     event.preventDefault();
     pick(event);
@@ -723,6 +758,8 @@ function boardTodoRow(todo) {
       "aria-expanded": String(open)});
   title.hidden = editing;
   const row = el("li", {class: "todo-row wb-todo board-todo" + (done ? " done" : "") + (open ? " editing" : "")}, box,
+    el("span", {class: "task-row-status"},
+      el("span", {class: "pill task-filter-neutral"}, el("i", {"aria-hidden": "true"}), done ? "已完成" : "待办")),
     el("div", {class: "todo-detail"}, title, editing ? inlineTitleInput("待办标题") : null),
     el("div", {class: "todo-tools"},
       done ? el("span", {class: "todo-meta", title: "完成时间"}, stampShort(todo.done_at)) : null,
@@ -793,13 +830,12 @@ function boardTaskRow(task, position = 0, {home = false} = {}) {
     onkeydown: event => event.target === event.currentTarget && event.key === "Enter" && openTask(task),
     oncontextmenu: event => taskMenu(event, task)}, box,
   el("span", {class: "task-row-status"}, taskPill(task.status),
-    task.archived ? el("span", {class: "task-archived-mark"}, "已存档") : null, taskDependencyMarkers(task)),
+    task.archived ? el("span", {class: "task-archived-mark"}, "已存档") : null),
   el("div", {class: "todo-detail"}, title),
-  el("span", {class: "todo-meta task-row-id"}, position ? position + " · " : null, task.id, taskDispatchMarker(task),
+  el("span", {class: "todo-meta task-row-id"}, taskDependencyMarkers(task), position ? position + " · " : null, task.id, taskDispatchMarker(task),
     task.status === "done" ? calendarRecordMark(calendarSourceKey(task, "task")) : null),
   home ? el("span", {class: "todo-meta home-task-project", title: task.project_name}, task.project_name) : null);
-  if (home) row.dataset.key = boardItemKey("task", task);
-  else selectableBoardRow(row, "task", task, box);
+  selectableBoardRow(row, "task", task, box);
   onRowClick(row, () => openTaskInline(task, "view", true), () => editTask(task), home ? "home" : "board");
   return open ? [row, el("li", {class: "board-editor-row"}, taskPanel(task, home ? renderHome : renderBoard))] : row;
 }
@@ -852,6 +888,51 @@ function lunarNote(day) {
   return el("span", {class: "home-lunar" + (festival ? " festival" : "")}, full + (festival ? " " + festival : ""));
 }
 
+const homeTodoListStorage = "wb-home-todo-lists";
+const homeTodoListFilter = {list: []};
+
+function homeOutlookTodoPanel(items, listColors, categoryColors) {
+  const lists = state.catalog.todo_lists;
+  const hidden = new Set(readStored(homeTodoListStorage, []));
+  const entries = lists.map(({id, name}) => [
+    id, name, {color: listColors.get(id) ?? "var(--sys-gray)"},
+    items.filter(item => item.container_id === id).length,
+  ]);
+  const selected = lists.filter(({id}) => !hidden.has(id)).map(({id}) => id);
+  homeTodoListFilter.list = selected.length || !lists.length ? selected : "none";
+  const body = el("div", {});
+  const draw = () => {
+    const visible = items.filter(item => filterIncludes(homeTodoListFilter.list, item.container_id));
+    todoFilteredRows = visible;
+    todoVisibleRows = new Map(visible.map(item => [item.local_id, taskRow(item, listColors, categoryColors, true)]));
+    if (!todoVisibleRows.has(todoAnchor)) todoAnchor = undefined;
+    const list = el("ul", {class: "todo-items"}, [...todoVisibleRows.values()]);
+    bindTodoSelection(list, {home: true});
+    body.replaceChildren(visible.length
+      ? list
+      : emptyLine(homeTodoListFilter.list.length ? "所选列表没有近期到期的待办" : "近期没有到期的待办"));
+    setTodoSelection(pruneSelection(todoPicked, todoVisibleRows.keys()));
+  };
+  const filter = multiFilter(homeTodoListFilter, "list", "列表", entries, () => {
+    writeStored(homeTodoListStorage, lists.filter(({id}) => !filterIncludes(homeTodoListFilter.list, id)).map(({id}) => id));
+    draw();
+  });
+  draw();
+  const section = panel("Outlook 待办", el("div", {class: "home-todo-filter"},
+    el("span", {class: "todo-meta"}, "已过期和 7 天内到期"), filter), body);
+  section.classList.add("home-outlook-todos");
+  return section;
+}
+
+function homeSelectionPanel(kind, title, extra, body) {
+  const section = panel(title, extra, body);
+  section.dataset.homeSelect = kind;
+  section.addEventListener("pointerdown", event => {
+    if (event.target.closest(".todo-items")) boardMarquee(event, ".board-selectable", false, section);
+  });
+  return section;
+}
+
 function renderHome() {
   const today = state.today;
   $("view-summary").textContent = dateLabel(today, true) + " · " + weekdays[(new Date(today + "T00:00:00Z").getUTCDay() + 6) % 7] +
@@ -867,7 +948,7 @@ function renderHome() {
   const outlookTodos = state.items.filter(item => item.kind === "todo" && item.sync_state !== "deleted" &&
       item.status !== "completed" && item.due_date && item.due_date <= horizon)
     .sort((a, b) => a.due_date.localeCompare(b.due_date) || a.title.localeCompare(b.title, "zh-CN"));
-  const listColors = todoListColors();
+  const listColors = todoListColors(state.catalog.todo_lists);
   const categoryColors = todoCategoryColors();
   const projectTodos = (wb.todos || []).filter(todo => todo.project_status === "active");
   todayAgenda.clear();
@@ -877,15 +958,16 @@ function renderHome() {
         panel(["今天的日程", lunarNote(today)], button("打开日历", () => switchView("calendar"), "link"),
           todayEvents.length ? el("ul", {class: "todo-items"}, todayEvents.map(item => agendaRow(item, true))) : emptyLine("今天没有日程")),
         panel("未来 7 天", null, upcoming.length ? el("ul", {class: "agenda-days"}, upcoming) : emptyLine("未来 7 天没有日程")),
-        panel("Outlook 待办", el("span", {class: "todo-meta"}, "已过期和 7 天内到期"),
-          outlookTodos.length ? el("ul", {class: "todo-items"}, outlookTodos.map(item => taskRow(item, listColors, categoryColors))) : emptyLine("近期没有到期的待办")),
-        panel("项目待办", button("打开看板", () => switchView("board"), "link"),
+        homeOutlookTodoPanel(outlookTodos, listColors, categoryColors),
+        homeSelectionPanel("todo", "项目待办", button("打开看板", () => switchView("board"), "link"),
           projectTodos.length ? el("ul", {class: "todo-items"}, projectTodos.map(todo => projectTodoRow(todo, {showProject: true}))) :
             emptyLine("活动项目没有未完成的待办"))),
-      panel("Agent 任务", button("打开看板", async () => {
+      homeSelectionPanel("task", "Agent 任务", button("打开看板", async () => {
         if (!await leaveEditor()) return;
         await switchView("board");
       }, "link"), homeAgentTasks())));
+  prunePicked(new Set([...$("home-view").querySelectorAll(".board-selectable")].map(row => row.dataset.key)));
+  paintProjectSelection();
   refreshTodayAgenda();
 }
 
@@ -1467,6 +1549,12 @@ function boardBatchActions(selected, {includeStatus = false} = {}) {
   return [preferred, ...actions.filter(item => item !== preferred)];
 }
 function paintProjectSelection() {
+  if (view === "home") {
+    for (const row of $("home-view").querySelectorAll(".board-selectable")) {
+      row.classList.toggle("picked", tk.picked.has(row.dataset.key));
+    }
+    return;
+  }
   const toolbar = $("board-selection");
   const projects = view === "board" ? selectedBoardProjects() : [];
   for (const head of $("board-view").querySelectorAll(".project-head[data-key]")) {
@@ -1854,9 +1942,10 @@ async function switchView(name) {
   if (!allViews.includes(name)) return false;
   if (["home", "board"].includes(view) && name !== view && !await leaveEditor()) return false;
   if (name !== view) closeMultiFilter();
-  if (view === "board" && name !== "board") {
+  if ((view === "board" || view === "home") && name !== view) {
     clearPicked();
   }
+  if ((view === "home" || view === "todo") && name !== view) clearTodoSelection();
   if (view === "projects" && name !== "projects") {
     closeProjectsPanel();
     const bar = $("project-selection");
@@ -1877,6 +1966,18 @@ async function switchView(name) {
 }
 
 function bindWorkbench() {
+  document.addEventListener("click", event => {
+    if (view !== "home" || $("dialog").open || event.defaultPrevented ||
+        event.target.closest(".board-selectable, .outlook-list-row, .board-editor-row, button, input, select, textarea, a, label, [role=menu]")) return;
+    clearPicked();
+    clearTodoSelection();
+  });
+  document.addEventListener("keydown", event => {
+    if (view !== "home" || event.key !== "Escape" || event.defaultPrevented ||
+        event.target.closest("dialog, input:not([type=checkbox]), textarea, select, [contenteditable]")) return;
+    clearPicked();
+    clearTodoSelection();
+  });
   document.addEventListener("pointerdown", dismissInlineDetailOutside, true);
   document.addEventListener("pointerdown", event => {
     if (view !== "board" || event.target.closest("dialog, #board-selection, #toast, .context-menu, .state-picker-menu, .project-filter-panel, .masthead")) return;

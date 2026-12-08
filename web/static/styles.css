@@ -586,6 +586,7 @@ textarea.auto-grow, .board-editor textarea.auto-grow {
 .task-row.task-created-highlight, .task-card.task-created-highlight { outline: 2px solid var(--brand); outline-offset: -2px; }
 
 .task-row-status, .task-dependency-markers { display: inline-flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.task-row-id .task-dependency-marker { margin-right: 6px; }
 .task-dependency-marker {
   padding: 2px 5px; border: 0; border-radius: 5px; background: #fff0cf; color: #784600;
   font-size: 11px; line-height: 1.3; cursor: pointer; white-space: nowrap;
@@ -625,17 +626,22 @@ textarea.auto-grow, .board-editor textarea.auto-grow {
 
 .event-form-date { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 5rem); align-items: center; gap: 8px; }
 
-.todo-items > .outlook-list-row {
+.home-todo-filter { display: flex; align-items: baseline; justify-content: flex-end; flex-wrap: wrap; gap: 6px 10px; }
+.wb-panel.home-outlook-todos { overflow: visible; }
+.todo-items > .outlook-list-row, .todo-items > .home-project-todo {
   min-height: 30px; grid-template-columns: auto minmax(0, 1fr) minmax(0, auto);
   align-items: center; gap: 0 10px; padding: 3px 14px 3px 16px;
 }
 .outlook-list-row + .outlook-list-row, .outlook-todo-detail + .outlook-list-row { border-top: .5px solid var(--line); }
-.outlook-list-row > input[type="checkbox"] { width: 17px; height: 17px; margin: 0; }
+.outlook-list-row > input[type="checkbox"], .home-project-todo > input[type="checkbox"] { width: 17px; height: 17px; margin: 0; }
 .outlook-list-row .todo-detail { display: block; }
-.outlook-list-row .todo-title, .outlook-row-meta > * {
+.outlook-list-row .todo-title, .outlook-row-meta > *, .home-project-todo .todo-detail > * {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.outlook-list-row .todo-title, .outlook-list-row .inline-title-input { font-size: 14px; font-weight: 500; }
+.outlook-list-row .todo-title, .outlook-list-row .inline-title-input, .home-project-todo .todo-title { font-size: 14px; font-weight: 500; }
+.home-project-todo .todo-detail { grid-template-columns: minmax(0, 1fr) fit-content(40%); align-items: center; gap: 10px; }
+.home-project-todo .todo-meta { justify-self: end; max-width: 100%; font-size: 12px; }
+.home-project-todo .wb-remove { width: 22px; height: 22px; padding: 0; font-size: 15px; line-height: 1; }
 .outlook-row-meta { display: flex; min-width: 0; gap: 8px; color: var(--muted); font-size: 12px; }
 .outlook-row-meta > span { max-width: min(22vw, 13rem); }
 .outlook-row-meta > :last-child { flex: none; }

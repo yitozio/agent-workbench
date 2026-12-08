@@ -135,6 +135,8 @@ with TemporaryDirectory(prefix="workbench-views-") as directory:
     }), encoding="utf-8")
     mailbox = Mailbox()
     mailbox.seed("todo", "test-list", "首页待办回归", categories=["工作"])
+    mailbox.catalog_data["todo_lists"].append({"id": "home-other", "name": "第二清单"})
+    mailbox.seed("todo", "home-other", "第二清单待办")
     mailbox.seed("event", "test-cal", "导航测试日程")
     day = today().isoformat()
     for number, title in enumerate(("归档样品材料", "复核样品编号"), 1):

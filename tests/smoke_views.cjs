@@ -695,6 +695,11 @@ async function verifyBoardTodoSave(browser, url, screenshot) {
     assert.equal(await title.inputValue(), "快捷键添加的待办");
     assert.equal(await draft.inputValue(), "");
     assert.deepEqual(posts, ["快捷键添加的待办"]);
+    const todo = title.locator("xpath=ancestor::li[contains(@class, 'board-todo')]");
+    assert.equal((await todo.locator(".task-row-status .pill").textContent()).trim(), "待办");
+    const agentTitle = todo.locator("xpath=..").locator(".task-row .todo-detail").first();
+    const titleOffset = Math.abs((await title.boundingBox()).x - (await agentTitle.boundingBox()).x);
+    assert.ok(titleOffset <= 2, "Project todo and Agent task titles align");
     if (screenshot) await page.screenshot({path: screenshot});
 
     await title.fill("快捷键保存的待办");
@@ -716,11 +721,101 @@ async function verifyBoardTodoSave(browser, url, screenshot) {
   }
 }
 
+async function verifyHomeTodoLists(browser, url) {
+  const page = await browser.newPage({baseURL: url, viewport: {width: 1360, height: 900}});
+  try {
+    const {projects} = await (await page.request.get("/api/projects")).json();
+    const project = projects.find(item => item.name === "smoke");
+    assert.ok((await page.request.post("/api/projects", {data: {ids: [project.id], status: "active"}})).ok());
+    const created = await page.request.post("/api/projects/" + project.id + "/todos", {data: {title: "首页项目待办行高"}});
+    assert.ok(created.ok(), await created.text());
+    try {
+      assert.ok((await page.request.post("/api/outlook/pull")).ok());
+      await page.goto("/#home");
+      const outlook = page.locator("#home-view .outlook-list-row").filter({hasText: "首页待办回归"});
+      const other = page.locator("#home-view .outlook-list-row").filter({hasText: "第二清单待办"});
+      const local = page.locator("#home-view .home-project-todo").filter({hasText: "首页项目待办行高"});
+      await outlook.waitFor();
+      await other.waitFor();
+      await local.waitFor();
+      assert.ok(Math.abs((await outlook.boundingBox()).height - (await local.boundingBox()).height) <= 2);
+      await page.getByRole("button", {name: "列表：全部"}).click();
+      const screenshot = process.env.WORKBENCH_HOME_TODO_SCREENSHOT;
+      if (screenshot) await page.locator("#home-view .home-column").screenshot({path: screenshot});
+      await page.getByRole("group", {name: "列表"}).getByRole("checkbox", {name: /第二清单/}).uncheck();
+      await other.waitFor({state: "hidden"});
+      await page.reload();
+      await outlook.waitFor();
+      assert.equal(await other.count(), 0);
+    } finally {
+      const todo = await created.json();
+      await page.request.delete("/api/project-todos/" + todo.id);
+    }
+  } finally {
+    await page.close();
+  }
+}
+
+async function verifyHomeBatchToDos(browser, url) {
+  const page = await browser.newPage({baseURL: url, viewport: {width: 1360, height: 900}});
+  const ids = [];
+  try {
+    const {projects} = await (await page.request.get("/api/projects")).json();
+    const project = projects.find(item => item.name === "smoke");
+    for (const title of ["首页框选一", "首页框选二"]) {
+      const response = await page.request.post("/api/projects/" + project.id + "/todos", {data: {title}});
+      assert.ok(response.ok(), await response.text());
+      ids.push((await response.json()).id);
+    }
+    await page.goto("/#home");
+    const outlook = page.locator("#home-view .outlook-list-row");
+    const local = page.locator("#home-view .home-project-todo").filter({hasText: "首页框选"});
+    const tasks = page.locator("#home-view .task-row");
+    const picked = page.locator("#home-view .todo-row.picked");
+    const menu = page.getByRole("menu");
+    await local.nth(1).waitFor();
+    async function dragPair(rows) {
+      await rows.nth(1).evaluate(row => row.scrollIntoView({block: "center"}));
+      const first = await rows.nth(0).boundingBox();
+      const second = await rows.nth(1).boundingBox();
+      await page.mouse.move(first.x + 4, first.y + 4);
+      await page.mouse.down();
+      await page.mouse.move(second.x + 10, second.y + second.height - 4, {steps: 8});
+      await page.locator(".task-marquee").waitFor();
+      await page.mouse.up();
+      assert.equal(await picked.count(), 2);
+      assert.equal(await rows.nth(0).evaluate(row => row.classList.contains("picked")), true);
+      assert.equal(await rows.nth(1).evaluate(row => row.classList.contains("picked")), true);
+      await rows.nth(1).click({button: "right", position: {x: 4, y: 4}});
+    }
+    await dragPair(outlook);
+    await menu.getByRole("menuitem", {name: "移到项目待办", exact: true}).waitFor();
+    await page.keyboard.press("Escape");
+    await dragPair(tasks);
+    await menu.getByRole("menuitem", {name: "取消选择", exact: true}).waitFor();
+    await page.keyboard.press("Escape");
+    await dragPair(local);
+    const finish = menu.getByRole("menuitem", {name: "完成待办（2）", exact: true});
+    await finish.waitFor();
+    const screenshot = process.env.WORKBENCH_HOME_BATCH_SCREENSHOT;
+    if (screenshot) await page.screenshot({path: screenshot});
+    await finish.click();
+    await local.first().waitFor({state: "hidden"});
+    const {todos} = await (await page.request.get("/api/project-todos?status=done")).json();
+    assert.equal(todos.filter(todo => ids.includes(todo.id)).length, 2);
+  } finally {
+    for (const id of ids) await page.request.delete("/api/project-todos/" + id);
+    await page.close();
+  }
+}
+
 async function smoke(url) {
   const browser=await chromium.launch({channel:process.env.WORKBENCH_BROWSER || "msedge"});
   try {
     if (!process.env.WORKBENCH_SMOKE_READONLY) {
       await verifyBoardTodoSave(browser, url, process.env.WORKBENCH_BOARD_TODO_SCREENSHOT);
+      await verifyHomeTodoLists(browser, url);
+      await verifyHomeBatchToDos(browser, url);
       await verifyCalendarRecords(browser, url, process.env.WORKBENCH_RECORD_SCREENSHOTS);
       if (process.env.WORKBENCH_RECORD_SMOKE_ONLY) return;
       await verifyCalendarSuggestions(browser, url, process.env.WORKBENCH_SUGGEST_SCREENSHOTS);

@@ -202,7 +202,16 @@ function focusDependency(task, dep) {
   setTimeout(() => row.classList.remove("task-created-highlight"), 1600);
 }
 function taskDependencyMarkers(task) {
-  return (task.dependencies || []).filter(dep => !dep.satisfied).map(dep => {
+  const pending = (task.dependencies || []).filter(dep => !dep.satisfied);
+  // Several dependencies collapse into one badge so the row stays a single line; the tooltip lists them.
+  if (pending.length > 1) {
+    const title = pending.map(dep => [dep.id + (dep.returned ? "（已退回）" : ""), dep.title, dep.label].filter(Boolean).join(" · ")).join("\n");
+    return [button("等 " + pending.length + " 项", event => {
+      event.stopPropagation();
+      focusDependency(task, pending[0]);
+    }, "task-dependency-marker", {title, "aria-label": "等待 " + pending.map(dep => dep.id).join("、")})];
+  }
+  return pending.map(dep => {
     const title = [dep.returned ? "前置任务 " + dep.id + " 已退回" : dep.id, dep.title, dep.label].filter(Boolean).join(" · ");
     return button("等 " + dep.id + (dep.returned ? " · 已退回" : ""), event => {
       event.stopPropagation();
@@ -640,7 +649,7 @@ function boardTitleMenu(selected) {
   ];
 }
 function taskMenu(event, task) {
-  if (view === "board") {
+  if (view === "board" || view === "home") {
     pickContextRow(event.target.closest(".task-card, .task-row"));
     const selected = selectedBoardTitles();
     if (selected.length > 1) return showBoardBatchMenu(event, selected);
@@ -728,7 +737,7 @@ function pickCard(card, event) {
 function isBoardProjectKey(key) {
   return key.startsWith("project:");
 }
-function boardMarquee(down, selector, projects = false) {
+function boardMarquee(down, selector, projects = false, homeScope = null) {
   const target = down.target;
   if (down.altKey && !down.button && !projects) {
     const row = target.closest(selector);
@@ -741,10 +750,13 @@ function boardMarquee(down, selector, projects = false) {
   const control = target.closest("button,input,select,a,textarea,[draggable=true]");
   if (down.button || busy || tk.dragging || wb.dragging || target.closest(".board-editor-row, .task-drawer") ||
       (control && !control.matches(".todo-title"))) return;
-  const board = down.currentTarget instanceof Element ? down.currentTarget : $("board-view");
+  const board = homeScope ?? (down.currentTarget instanceof Element ? down.currentTarget : $("board-view"));
   const initial = new Set(tk.picked);
   const initialAnchor = tk.anchor;
-  const base = down.ctrlKey || down.metaKey ? [...initial].filter(key => isBoardProjectKey(key) === projects) : [];
+  const homeKeys = homeScope && new Set([...homeScope.querySelectorAll(selector)].map(row => row.dataset.key));
+  const base = down.ctrlKey || down.metaKey
+    ? [...initial].filter(key => homeKeys ? homeKeys.has(key) : isBoardProjectKey(key) === projects)
+    : [];
   const origin = {x: down.pageX, y: down.pageY};
   const box = el("div", {class: "task-marquee"});
   let pointer = {x: down.clientX, y: down.clientY};
@@ -782,6 +794,7 @@ function boardMarquee(down, selector, projects = false) {
     if (!box.isConnected) {
       if (Math.hypot(pointer.x - down.clientX, pointer.y - down.clientY) < 5) return;
       getSelection()?.removeAllRanges();
+      if (homeScope) clearTodoSelection();
       board.classList.add("marquee-active");
       board.setPointerCapture(event.pointerId);
       document.body.append(box);
@@ -808,7 +821,7 @@ function boardMarquee(down, selector, projects = false) {
       tk.anchor = lastHit || (base.includes(initialAnchor) ? initialAnchor : null);
       document.addEventListener("click", swallowClick, true);
       setTimeout(() => document.removeEventListener("click", swallowClick, true), 0);
-    } else if (!target.closest(selector + ", .board-rows, .project-head")) {
+    } else if (!homeScope && !target.closest(selector + ", .board-rows, .project-head")) {
       // A click on the page itself clears the selection, without affecting row clicks.
       tk.picked.clear();
       tk.anchor = null;
@@ -1068,7 +1081,7 @@ function bindTasks() {
     if (view !== "board") clearPicked();
   }));
   document.addEventListener("keydown", event => {
-    if (view === "board" && (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey &&
+    if ((view === "board" || view === "home") && (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey &&
         event.key.toLowerCase() === "c" && !getSelection()?.toString() &&
         !event.target.closest("input:not([type=checkbox]),textarea,select,[contenteditable],dialog")) {
       const selected = selectedBoardTitles();
