@@ -3,7 +3,7 @@ const path = require("node:path");
 const {chromium} = require(process.env.CALENDAR_PLAYWRIGHT || "playwright");
 
 async function main() {
-  const browser = await chromium.launch({executablePath: process.env.CALENDAR_CHROMIUM});
+  const browser = await chromium.launch({executablePath: process.env.CALENDAR_CHROMIUM, channel: process.env.CALENDAR_CHROMIUM ? undefined : "msedge"});
   try {
     const page = await browser.newPage({viewport: {width: 1440, height: 1050}, reducedMotion: "reduce"});
     const errors = [];
@@ -21,7 +21,12 @@ async function main() {
     const card = title => page.locator(".event").filter({hasText: "Fixture " + title});
     const day = index => page.locator(".day[data-day]").nth(index);
     const mode = name => page.locator('[data-mode="' + name + '"]').click();
-    const shots = path.resolve("progress/T261203-08");
+    const shots = process.env.CALENDAR_BATCH_SCREENSHOTS && path.resolve(process.env.CALENDAR_BATCH_SCREENSHOTS);
+    const timeline = index => day(index).locator(".calendar-time-column");
+    const pinnedMorning = () => page.locator("#calendar-grid").evaluate(async grid => {
+      grid.scrollTop = 8 * 56;
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
     const expectCount = async count => {
       await bar.getByText(new RegExp("^已选 " + count + " 条")).waitFor();
       assert.equal(await page.locator(".event-selected").count(), count);
@@ -34,11 +39,12 @@ async function main() {
       return result.request().postDataJSON();
     };
     async function boxThrough(lastDay, count, append = false) {
-      const first = await day(0).boundingBox();
-      const last = await day(lastDay).boundingBox();
+      await pinnedMorning();
+      const first = await timeline(0).boundingBox();
+      const last = await timeline(lastDay).boundingBox();
       const beta = await card("Beta").boundingBox();
       const x = first.x + 1;
-      const y = first.y + 37;
+      const y = first.y + 8.6 * 56;
       if (append) await page.keyboard.down("Control");
       await page.mouse.move(x, y);
       await page.mouse.down();
@@ -54,6 +60,7 @@ async function main() {
     await page.goto(url + "/#calendar");
     await mode("week");
     await card("Beta").waitFor();
+    await pinnedMorning();
     const rightClick = title => card(title).click({button: "right"});
     const menuAction = name => menu.getByRole("menuitem", {name, exact: true});
     async function undo() {
@@ -79,7 +86,7 @@ async function main() {
     await rightClick("Alpha");
     await menuAction("移动…").waitFor();
     assert.ok(await menuAction("删除").isEnabled());
-    await page.screenshot({path: path.join(shots, "05-single-menu.png")});
+    if (shots) await page.screenshot({path: path.join(shots, "05-single-menu.png")});
     await menuAction("移动…").click();
     await checkDayMove(await waitBatch(() => page.locator("#dialog").getByRole("button", {name: "移动", exact: true}).click()));
     await rightClick("Alpha");
@@ -88,16 +95,19 @@ async function main() {
     await card("Alpha").waitFor({state: "hidden"});
     await undo();
 
+    await pinnedMorning();
     const single = await card("Alpha").boundingBox();
-    const nextDay = await day(1).boundingBox();
-    await checkDayMove(await waitBatch(async () => {
+    const nextDay = await timeline(1).boundingBox();
+    const snapped = await waitBatch(async () => {
       await page.mouse.move(single.x + 15, single.y + 15);
       await page.mouse.down();
-      await page.mouse.move(nextDay.x + nextDay.width / 2, nextDay.y + 90, {steps: 14});
+      await page.mouse.move(nextDay.x + nextDay.width / 2, nextDay.y + 9.3 * 56 + 15, {steps: 14});
       await page.locator(".calendar-drop-label").getByText(/移动 1 条到/).waitFor();
-      await page.screenshot({path: path.join(shots, "06-single-drag.png")});
+      if (shots) await page.screenshot({path: path.join(shots, "06-single-drag.png")});
       await page.mouse.up();
-    }));
+    });
+    assert.deepEqual([snapped.action, snapped.value, snapped.ids.length], ["minutes", 1455, 1]);
+    await undo();
     for (const title of ["Alpha", "Beta"]) await card(title).click({modifiers: ["Control"]});
     await expectCount(2);
     await rightClick("Gamma");
@@ -134,7 +144,7 @@ async function main() {
     const todayRow = page.locator(".agenda-row").filter({hasText: "Fixture Alpha"});
     await todayRow.click({button: "right"});
     await menuAction("移动…").waitFor();
-    await page.screenshot({path: path.join(shots, "07-today-menu.png")});
+    if (shots) await page.screenshot({path: path.join(shots, "07-today-menu.png")});
     await menuAction("删除").click();
     await confirmDelete("Alpha");
     await todayRow.waitFor({state: "hidden"});
@@ -158,16 +168,16 @@ async function main() {
     await page.getByText("批量操作 · 已选 3 条").waitFor();
     await page.keyboard.press("Escape");
     const from = await card("Alpha").boundingBox();
-    const target = await day(1).boundingBox();
+    const target = await timeline(1).boundingBox();
     const move = await waitBatch(async () => {
       await page.mouse.move(from.x + 15, from.y + 15);
       await page.mouse.down();
-      await page.mouse.move(target.x + target.width / 2, target.y + 90, {steps: 14});
+      await page.mouse.move(target.x + target.width / 2, target.y + 9.01 * 56 + 15, {steps: 14});
       await page.locator(".calendar-drop-label").getByText(/移动 3 条到/).waitFor();
       if (process.env.CALENDAR_BATCH_SCREENSHOTS) await page.screenshot({path: path.join(shots, "03-drag.png")});
       await page.mouse.up();
     });
-    assert.deepEqual([move.action, move.value, move.ids.length], ["days", 1, 3]);
+    assert.deepEqual([move.action, move.value, move.ids.length], ["minutes", 1440, 3]);
     const after = await state();
     for (const title of ["Alpha", "Beta", "Gamma"]) {
       for (const field of ["start_at", "end_at"]) {
@@ -215,6 +225,25 @@ async function main() {
     await page.locator(".day[data-day]").filter({hasNot: page.locator(".event")}).first().dblclick({position: {x: 10, y: 50}});
     await page.locator("#item-dialog[open]").waitFor();
     assert.match(await page.locator("#item-dialog-title").textContent(), /新建日程/);
+    await page.keyboard.press("Escape");
+    const date = find(before, "Alpha").start_at.slice(0, 10);
+    for (const [title, start, end] of [["长日程", "09:00", "10:30"], ["重叠日程", "09:30", "11:00"]]) {
+      const created = await page.request.post(url + "/api/items", {data: {kind: "event", title,
+        start_at: date + "T" + start, end_at: date + "T" + end}});
+      assert.ok(created.ok(), await created.text());
+    }
+    await page.reload();
+    await mode("week");
+    await pinnedMorning();
+    const long = await page.locator(".event").filter({hasText: "长日程"}).boundingBox();
+    const overlap = await page.locator(".event").filter({hasText: "重叠日程"}).boundingBox();
+    const column = await timeline(0).boundingBox();
+    assert.ok(Math.abs(long.y - column.y - 9 * 56) <= 1);
+    assert.ok(Math.abs(long.height - 1.5 * 56) <= 1);
+    assert.ok(long.x + long.width <= overlap.x + 1 || overlap.x + overlap.width <= long.x + 1);
+    if (shots) await page.screenshot({path: path.join(shots, "time-grid.png")});
+    await timeline(0).dblclick({position: {x: 8, y: 12.1 * 56}});
+    await page.locator("#item-dialog[open]").waitFor();
     assert.deepEqual(errors, []);
     console.log("Playwright calendar selection, batch moves, undo, deletion and ordinary interactions passed");
   } finally {

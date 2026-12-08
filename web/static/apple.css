@@ -655,3 +655,31 @@ dialog:has(.review-flow) { width: min(1320px, calc(100% - 24px)); }
 .review-flow-enabled td:first-child { box-shadow: inset 3px 0 0 var(--state-active); }
 .review-flow-actions { white-space: nowrap; }
 .review-flow-actions button { padding: 3px 10px; min-height: 0; font-size: 12.5px; margin-left: 4px; }
+.ios-groups { display: grid; gap: 16px; }
+.ios-group-head { display: flex; align-items: center; gap: 8px; padding: 0 10px 5px; }
+#dialog-content .ios-group-head h3 { margin: 0 auto 0 0; font-size: 12px; color: var(--muted); text-transform: uppercase; }
+.ios-group-head button { font-size: 12px; }
+.ios-group-body { border-radius: 13px; overflow: hidden; background: var(--paper); border: 1px solid var(--line); }
+.ios-row + .ios-row { border-top: 1px solid var(--line); }
+.ios-row-main { display: flex; align-items: center; gap: 10px; min-height: 48px; padding: 8px 12px; }
+.ios-row-main > input[type="checkbox"] { flex: none; width: 18px; height: 18px; border-radius: 50%; margin: 0; }
+.ios-row-copy { flex: 1; min-width: 0; display: grid; }
+.ios-row-copy strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ios-row-sub { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.ios-row-trail { display: flex; align-items: center; gap: 8px; max-width: 45%; text-align: end; }
+button.ios-row-trail { background: transparent; border: 0; padding: 4px 0; }
+button.ios-row-trail > span:last-child { font-size: 21px; color: var(--muted); }
+.ios-row-actions { opacity: 0; flex: none; }
+.ios-row:hover .ios-row-actions, .ios-row:focus-within .ios-row-actions { opacity: 1; }
+.ios-row-actions button { color: var(--muted); }
+@media (hover: none) { .ios-row-actions { opacity: 1; } }
+.ios-row-expansion:not(:empty) { padding: 8px 12px 12px; border-top: 1px solid var(--line); }
+#dialog[open]:has(.ios-sheet) { display: flex; flex-direction: column; overflow: hidden; }
+#dialog:has(.ios-sheet) .dialog-head { flex: none; }
+#dialog-content:has(.ios-sheet) { min-height: 0; padding: 0; display: flex; flex-direction: column; gap: 0; }
+.ios-sheet { min-height: 0; display: flex; flex-direction: column; }
+.ios-sheet-options { position: absolute; top: 17px; right: 66px; z-index: 2; }
+.ios-sheet-body { min-height: 0; overflow: auto; padding: 12px 20px 16px; background: var(--wash); }
+.sheet-footer { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  border-top: 1px solid var(--line); background: var(--paper); padding: 10px 20px; }
+.sheet-footer > div { display: flex; gap: 8px; }

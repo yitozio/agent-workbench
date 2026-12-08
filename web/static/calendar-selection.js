@@ -105,7 +105,8 @@ function finishCalendarGesture() {
 function bindCalendarSelection() {
   const grid = $("calendar-grid");
   grid.addEventListener("pointerdown", event => {
-    if (event.button !== 0 || event.pointerType !== "mouse" || !event.isPrimary || busy) return;
+    if (event.button !== 0 || event.pointerType !== "mouse" || !event.isPrimary || busy ||
+        event.target.closest(".calendar-completion")) return;
     const day = event.target.closest(".day[data-day]");
     if (!day) return;
     const card = event.target.closest(".event");
@@ -113,11 +114,16 @@ function bindCalendarSelection() {
     const move = Boolean(item);
     if (move && event.ctrlKey) return;
     if (!move && event.target.closest("button")) return;
+    if (move && !writable(item)) return;
     const items = move && pickedEvents.has(item.local_id) ? pickedCalendarItems() : [item];
-    const ids = move ? calendarWritableIds(items, writable) : [];
+    const minute = card?.dataset.minute;
+    const timeColumn = card?.closest(".calendar-time-column");
+    const ids = move ? calendarWritableIds(minute === undefined ? items : items.filter(entry => !entry.all_day), writable) : [];
     if (move && !ids.length) return;
     calendarGesture = {grid, pointer: event.pointerId, x: event.clientX, y: event.clientY,
-      originDay: day.dataset.day, move, ids, append: event.ctrlKey, target: null};
+      originDay: day.dataset.day, move, ids, append: event.ctrlKey, target: null,
+      minute, grabMinutes: timeColumn ? (event.clientY - card.getBoundingClientRect().top) * 1440 /
+        timeColumn.getBoundingClientRect().height : 0};
   });
   grid.addEventListener("dragstart", event => {
     if (calendarGesture) event.preventDefault();
@@ -140,9 +146,14 @@ function bindCalendarSelection() {
     }
     if (gesture.move) {
       const day = document.elementFromPoint(x, y)?.closest(".day[data-day]");
-      setCalendarDropTarget(gesture, day && grid.contains(day) ? day : null);
+      const timed = gesture.minute !== undefined;
+      const column = day && document.elementFromPoint(x, y)?.closest(".calendar-time-column");
+      setCalendarDropTarget(gesture, day && grid.contains(day) && (!timed || column) ? timed ? column : day : null);
+      gesture.destination = gesture.target ? day.dataset.day : null;
+      gesture.dropMinute = timed && column ? calendarTimeAt(column, y, gesture.grabMinutes) : null;
       gesture.overlay.hidden = !gesture.target;
-      gesture.overlay.textContent = gesture.target ? "移动 " + gesture.ids.length + " 条到 " + dateLabel(gesture.target.dataset.day) : "";
+      gesture.overlay.textContent = gesture.target ? "移动 " + gesture.ids.length + " 条到 " + dateLabel(gesture.destination) +
+        (gesture.dropMinute === null ? "" : " " + calendarTimeLabel(gesture.dropMinute)) : "";
       Object.assign(gesture.overlay.style, {left: x + 12 + "px", top: y + 12 + "px"});
       return;
     }
@@ -155,15 +166,18 @@ function bindCalendarSelection() {
   window.addEventListener("pointerup", event => {
     const gesture = calendarGesture;
     if (!gesture || event.pointerId !== gesture.pointer) return;
-    const destination = gesture.target?.dataset.day;
+    const destination = gesture.destination;
     finishCalendarGesture();
     if (!gesture.overlay) {
       if (!gesture.move && !gesture.append && grid.contains(event.target)) setCalendarSelection(new Set());
       return;
     }
     if (gesture.move) {
-      const offset = destination && calendarDayOffset(gesture.originDay, destination);
-      if (offset) action(null, () => saveCalendarBatch(gesture.ids, "days", {value: offset}, "移动"));
+      if (!destination) return;
+      const days = calendarDayOffset(gesture.originDay, destination);
+      const timed = gesture.minute !== undefined;
+      const offset = timed ? days * 1440 + gesture.dropMinute - Number(gesture.minute) : days;
+      if (offset) action(null, () => saveCalendarBatch(gesture.ids, timed ? "minutes" : "days", {value: offset}, "移动"));
       return;
     }
     const ids = [...calendarCards].filter(([card]) => calendarIntersects(gesture.rect, card.getBoundingClientRect()))

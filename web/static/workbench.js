@@ -1957,10 +1957,12 @@ async function switchView(name) {
   if (view === "calendar" && name !== view) {
     finishCalendarGesture();
     setCalendarSelection(new Set());
+    calendarRangeKey = undefined;
   }
   view = name;
   render();
   if (view === "todo") refreshSuggestionCount();
+  if (view === "calendar") refreshCalendarCompletions().catch(() => {});
   if (workbenchViews.has(view)) loadWorkbench().catch(error => toast(error.message, "error"));
   return true;
 }

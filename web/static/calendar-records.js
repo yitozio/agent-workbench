@@ -9,21 +9,26 @@ function calendarRecord(key) {
 
 function calendarRecordMark(key) {
   const record = calendarRecord(key);
-  return record ? el("span", {class: "todo-category-tag calendar-record-mark",
-    title: record.title + " · " + record.start_at.slice(0, 10)}, "已记入") : null;
+  if (!record) return null;
+  const start = record.start_at;
+  const [, month, day] = start.slice(0, 10).split("-").map(Number);
+  const when = month + "/" + day + (record.all_day ? " 全天" : " " + start.slice(11, 16));
+  return el("span", {class: "todo-category-tag calendar-record-mark",
+    title: record.title + " · " + when}, record.method === "scheduled" ? "已排入 " + when : "已记入");
 }
 
 function calendarRecordMenu(key) {
   const record = calendarRecord(key);
   const event = record && state.items.find(item => item.local_id === record.event_id);
+  const scheduled = record?.method === "scheduled";
   return [
-    {label: "加入日历…", run: () => openCalendarRecords([key])},
+    ...(scheduled ? [] : [{label: "加入日历…", run: () => openCalendarRecords([key])}]),
     ...(event ? [
       {label: "打开日程", run: () => openItem(event)},
-      {label: "取消标记", run: () => action(null, async () => {
+      {label: scheduled ? "取消安排" : "取消标记", run: () => action(null, async () => {
         await api("/calendar-records/remove", "POST", {source: key});
         await reload();
-        toast("已取消日历标记");
+        toast(scheduled ? "已取消安排，日程仍保留" : "已取消日历标记");
       })},
     ] : []),
   ];
@@ -153,6 +158,31 @@ async function writeCalendarOperations(operations, {replace_existing = true} = {
   $("dialog").close();
   toast("已写入本地日历 " + result.changed + " 条，需推送到 Outlook", "success");
   await reload().catch(error => toast("已写入本地日历，但刷新失败：" + error.message, "warning"));
+}
+
+function openScheduleTodos(items) {
+  return action(null, async () => {
+    const keys = items.map(item => calendarSourceKey(item, "todo")).filter(key => !calendarRecord(key));
+    if (!keys.length) return;
+    const operations = keys.map(key => ({mode: "schedule", sources: [key]}));
+    const {defaults} = await api("/calendar-records/defaults", "POST", {operations});
+    const editors = defaults.map(values => calendarEventInputs(values));
+    const save = button("确认安排", event => action(event.currentTarget, () => {
+      const entries = operations.map((op, index) => {
+        const values = editors[index].read();
+        if (values.all_day && values.start_at === values.end_at) {
+          values.end_at = step(values.start_at.slice(0, 10), 1);
+        }
+        return {...op, values};
+      });
+      localStorage.setItem("wb-record-calendar", entries.at(-1).values.container_id);
+      return writeCalendarOperations(entries);
+    }, dialogError), "primary");
+    dialog("安排到日历",
+      ...(items.length > keys.length ? [notice("已跳过 " + (items.length - keys.length) + " 条有关联日程的待办")] : []),
+      el("div", {class: "calendar-record-inputs"}, editors.map(editor => editor.node)),
+      el("div", {class: "form-actions"}, button("取消", () => $("dialog").close()), save));
+  });
 }
 
 function openCalendarRecords(keys, skipped = 0) {

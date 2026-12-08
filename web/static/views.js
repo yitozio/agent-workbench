@@ -215,9 +215,72 @@ const calendarCards = new Map();
 function refreshCalendarCards() {
   if (document.hidden || $("calendar-view").hidden) return;
   const now = Date.now();
+  updateCalendarNow(now);
   for (const [card, item] of calendarCards) {
     card.classList.toggle("event-past", isAgendaPast(item, now, true));
   }
+}
+
+function calendarWallTime(now) {
+  return new Date(now + 8 * 3600000).toISOString();
+}
+
+function calendarClockMinutes(value) {
+  return Number(value.slice(11, 13)) * 60 + Number(value.slice(14, 16));
+}
+
+function updateCalendarNow(now) {
+  const wallTime = calendarWallTime(now);
+  for (const line of $("calendar-grid").querySelectorAll(".calendar-now")) {
+    line.hidden = line.closest(".day").dataset.day !== wallTime.slice(0, 10);
+    line.style.top = calendarClockMinutes(wallTime) / 14.4 + "%";
+  }
+}
+
+function calendarTimeAt(column, y, grabMinutes = 0) {
+  const bounds = column.getBoundingClientRect();
+  const minute = (y - bounds.top) * 1440 / bounds.height - grabMinutes;
+  return Math.max(0, Math.min(1425, Math.floor(minute / 15) * 15));
+}
+
+function calendarTimeLabel(minutes) {
+  return String(Math.floor(minutes / 60)).padStart(2, "0") + ":" + String(minutes % 60).padStart(2, "0");
+}
+
+function calendarTimedCards(items, day, now) {
+  const segments = items.map(item => {
+    const start = item.start_at.startsWith(day) ? calendarClockMinutes(item.start_at) : 0;
+    const end = item.end_at.startsWith(day) ? calendarClockMinutes(item.end_at) : 1440;
+    return {item, start, end: Math.min(1440, Math.max(end, start + 15))};
+  });
+  const cards = [];
+  let group = [], lanes = [], groupEnd = 0;
+  const finish = () => {
+    for (const {item, start, end, lane} of group) {
+      const card = eventCard(item, day, now);
+      card.dataset.minute = start;
+      card.classList.toggle("event-short", end - start < 30);
+      Object.assign(card.style, {
+        top: start / 14.4 + "%", height: (end - start) / 14.4 + "%",
+        left: lane * 100 / lanes.length + "%", width: 100 / lanes.length + "%",
+      });
+      cards.push(card);
+    }
+  };
+  for (const segment of segments) {
+    if (segment.start >= groupEnd && group.length) {
+      finish();
+      group = [];
+      lanes = [];
+    }
+    let lane = lanes.findIndex(end => end <= segment.start);
+    if (lane < 0) lane = lanes.length;
+    lanes[lane] = segment.end;
+    group.push({...segment, lane});
+    groupEnd = Math.max(...lanes);
+  }
+  finish();
+  return cards;
 }
 
 setInterval(refreshCalendarCards, 60000);
@@ -257,7 +320,9 @@ function renderCalendar(rows, range) {
   const grid = $("calendar-grid");
   finishCalendarGesture();
   const rangeKey = [calendarMode, range.start, range.end, activeDay].join("/");
-  if (rangeKey !== calendarRangeKey) {
+  const rangeChanged = rangeKey !== calendarRangeKey;
+  const previousScroll = grid.scrollTop;
+  if (rangeChanged) {
     pickedEvents.clear();
     calendarRangeKey = rangeKey;
   }
@@ -268,6 +333,16 @@ function renderCalendar(rows, range) {
     .sort((a, b) => Number(b.all_day) - Number(a.all_day) ||
       a.start_at.localeCompare(b.start_at) || a.title.localeCompare(b.title, "zh-CN"));
   const cells = [];
+  const timed = calendarMode !== "month";
+  const completions = timed ? completionsIn(range) : [];
+  const shelves = timed && showCalendarCompletions;
+  const completionKeys = new Set(completions.map(entry => entry.source));
+  for (const key of pickedCompletions) {
+    if (!completionKeys.has(key)) pickedCompletions.delete(key);
+  }
+  const completionToggle = $("calendar-completions-toggle");
+  completionToggle.textContent = "已完成" + (completions.length ? " · " + completions.length : "");
+  completionToggle.setAttribute("aria-pressed", String(shelves));
   for (let day = range.start; day < range.end; day = step(day, 1)) {
     const next = step(day, 1);
     const dayEvents = events.filter(item => item.start_at < next + "T00:00:00" &&
@@ -288,19 +363,42 @@ function renderCalendar(rows, range) {
       "aria-label": dateLabel(day) + " " + weekdays[weekday],
       "data-day": day,
       ondblclick: event => {
-        if (!event.target.closest("button")) addEvent();
+        if (event.target.closest("button")) return;
+        const column = event.target.closest(".calendar-time-column");
+        if (!column) return addEvent();
+        const start_at = day + "T" + calendarTimeLabel(calendarTimeAt(column, event.clientY));
+        openItem(null, day, {kind: "event", template: {start_at, end_at: defaultEventEnd(start_at, false), all_day: false}});
       },
     }, el("header", {class: "day-head"}, dayNumber,
       el("span", {class: "day-lunar" + (lunar.festival ? " festival" : ""), title: "农历" + lunar.full}, lunar.label),
       calendarMode === "month" ? null : el("span", {class: "day-weekday"}, weekdays[weekday]), add),
-    el("div", {class: "day-body"}, dayEvents.map(item => eventCard(item, day, now)))));
+    el("div", {class: timed ? "day-body calendar-all-day" : "day-body"},
+      dayEvents.filter(item => !timed || item.all_day).map(item => eventCard(item, day, now))),
+    shelves ? completionShelf(completions.filter(entry => entry.completed.slice(0, 10) === day)) : null,
+    timed ? el("div", {class: "calendar-time-column" + (weekday >= 5 ? " weekend" : "")},
+      calendarTimedCards(dayEvents.filter(item => !item.all_day), day, now),
+      el("span", {class: "calendar-now", "aria-hidden": "true"}, "")) : null));
   }
   const monthLabels = calendarMode === "month" ?
     weekdays.map(label => el("div", {class: "month-weekday"}, label)) : [];
-  grid.className = "calendar-grid calendar-" + calendarMode;
-  grid.replaceChildren(...monthLabels, ...cells, ...(!events.length ? [
+  grid.className = "calendar-grid calendar-" + calendarMode + (timed ? " calendar-timeline" : "");
+  grid.classList.toggle("calendar-timeline-completions", shelves);
+  const ruler = timed ? [
+    el("div", {class: "calendar-ruler-head"}, ""),
+    el("div", {class: "calendar-ruler-all-day"}, "全天"),
+    el("div", {class: "calendar-time-ruler", "aria-hidden": "true"},
+      Array.from({length: 24}, (_, hour) => el("span", {}, calendarTimeLabel(hour * 60)))),
+  ] : [];
+  grid.replaceChildren(...ruler, ...monthLabels, ...cells, ...(!timed && !events.length ? [
     el("p", {class: "calendar-empty"}, "这段时间暂无日程"),
   ] : []));
+  if (timed) {
+    if (shelves) grid.style.setProperty("--all-day-height", grid.querySelector(".calendar-all-day").offsetHeight + "px");
+    updateCalendarNow(now);
+    const wallTime = calendarWallTime(now);
+    const minute = activeDay === wallTime.slice(0, 10) ? Math.max(480, calendarClockMinutes(wallTime) - 45) : 480;
+    grid.scrollTop = rangeChanged ? grid.querySelector(".calendar-time-ruler").offsetHeight * minute / 1440 : previousScroll;
+  }
   const visibleIds = new Set([...calendarCards.values()].map(item => item.local_id));
   setCalendarSelection(new Set([...pickedEvents].filter(id => visibleIds.has(id))));
 }
@@ -347,7 +445,7 @@ function taskRow(item, listColors, categoryColors, selectable = false) {
     el("div", {class: "outlook-row-meta"},
       item.container_name ? el("span", {class: "todo-list-name", title: item.container_name},
         filterDot({color: listColors.get(item.container_id) ?? "var(--sys-gray)"}), item.container_name) : null,
-      categories, complete ? calendarRecordMark(recordKey) : null,
+      categories, calendarRecordMark(recordKey),
       item.due_date ? el("time", {datetime: item.due_date, class: overdue ? "late" : ""}, due) : el("span", {}, due)));
   const inline = outlookInline(item, row, title);
   if (selectable) row.addEventListener("click", event => pickTodo(event, item.local_id));
@@ -367,7 +465,8 @@ function taskRow(item, listColors, categoryColors, selectable = false) {
       {label: "编辑", run: inline.edit, disabled: inline.readOnly},
       {label: "复制标题", run: () => navigator.clipboard.writeText(item.title)},
       {label: complete ? "重新打开" : "标记完成", run: () => box.click(), disabled: inline.readOnly},
-      ...(complete ? calendarRecordMenu(recordKey) : []),
+      ...(!calendarRecord(recordKey) ? [{label: "安排到日历…", run: () => openScheduleTodos([item])}] : []),
+      ...(complete || calendarRecord(recordKey)?.method === "scheduled" ? calendarRecordMenu(recordKey) : []),
       {label: "移到项目待办…", run: () => openMoveToProject([item]), disabled: inline.readOnly},
       {label: "删除", danger: true, disabled: inline.readOnly, run: async () => {
         if (!await askConfirm({title: "删除待办", message: "删除这条待办？", danger: true})) return;
@@ -399,8 +498,11 @@ function todoBatchActions() {
   };
   const pending = editable.filter(item => item.status !== "completed").map(item => item.local_id);
   const completed = editable.filter(item => item.status === "completed").map(item => item.local_id);
-  const finished = selected.filter(item => item.status === "completed");
+  const finished = selected.filter(item => item.status === "completed" &&
+    calendarRecord(calendarSourceKey(item, "todo"))?.method !== "scheduled");
   return [
+    ...(selected.some(item => !calendarRecord(calendarSourceKey(item, "todo")))
+      ? [{label: "安排到日历…", managesAction: true, run: () => openScheduleTodos(selected)}] : []),
     ...(finished.length ? [{label: "加入日历…", managesAction: true, run: () =>
       openCalendarRecords(finished.map(item => calendarSourceKey(item, "todo")), selected.length - finished.length)}] : []),
     {label: "移到项目待办", run: () => openMoveToProject(selected)},

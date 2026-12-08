@@ -374,6 +374,7 @@ async function reload() {
   refreshOptions();
   render();
   refreshSuggestionCount();
+  if (view === "calendar") refreshCalendarCompletions().catch(() => {});
 }
 function render() {
   $("exit-app").disabled = !state.can_exit;
@@ -394,6 +395,7 @@ function render() {
     return;
   }
   const calendar = view === "calendar";
+  $("calendar-completions").hidden = !calendar || calendarMode === "month";
   const todo = view === "todo";
   $("todo-calendar-suggest").hidden = !todo;
   const contacts = view === "contacts";
@@ -1691,6 +1693,7 @@ for (const id of ["filter-calendar", "filter-list", "filter-category", "filter-s
 }
 if (typeof bindTableActions === "function") bindTableActions();
 bindCalendarPicker();
+bindCalendarCompletions();
 document.addEventListener("keydown", event => {
   if (event.key === "Escape" && !$("dialog").open && !$("item-dialog").open && !$("confirm-dialog").open) dismissDrawer();
 });

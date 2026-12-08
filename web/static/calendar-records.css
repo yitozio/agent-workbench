@@ -39,27 +39,8 @@
   color: white;
   font-size: .8em;
 }
-.calendar-suggest-panel {
-  display: grid;
-  gap: .75rem;
-}
-.calendar-suggest-group h3 {
-  margin: .3rem 0;
-  font-size: 1rem;
-}
-.calendar-suggest-row {
-  padding: .55rem .65rem;
-  border: 1px solid var(--line, #ccd0d7);
-  border-radius: .6rem;
-  margin-bottom: .4rem;
-}
-.calendar-suggest-row-heading {
-  display: flex;
-  align-items: center;
-  gap: .45rem;
-  flex-wrap: wrap;
-}
-.calendar-suggest-row-heading > span { flex: 1 1 auto; }
+.calendar-suggest-panel > details { margin-top: 12px; color: var(--muted); }
+.calendar-suggest-panel .suggestion-reason { display: block; }
 .calendar-suggest-panel ul {
   display: grid;
   gap: .3rem;
@@ -73,4 +54,3 @@
   flex-wrap: wrap;
   gap: .45rem;
 }
-.calendar-suggest-panel small { color: var(--sys-gray); }

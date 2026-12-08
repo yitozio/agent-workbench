@@ -27,6 +27,8 @@
   <script defer src="/static/workload.js"></script>
   <link rel="stylesheet" href="/static/calendar-records.css">
   <script defer src="/static/calendar-records.js"></script>
+  <script defer src="/static/calendar-completions.js"></script>
+  <script defer src="/static/grouped-list.js"></script>
   <script defer src="/static/calendar-suggest.js"></script>
   <script defer src="/static/app.js"></script>
 </head>
@@ -110,6 +112,10 @@
           <button data-table-kind="todo" aria-pressed="false">待办事项</button>
         </div>
         <button id="calendar-picker-toggle" class="outline" aria-controls="calendar-picker" aria-expanded="false">日历 · 全部</button>
+        <div id="calendar-completions" class="calendar-completions" hidden>
+          <button id="calendar-completions-toggle" class="outline" aria-pressed="false">已完成</button>
+          <button id="calendar-completions-ignored" class="link">已忽略…</button>
+        </div>
         <label id="calendar-filter" hidden>日历 <select id="filter-calendar"></select></label>
         <label id="event-filter" hidden>发生状态
           <select id="filter-event">

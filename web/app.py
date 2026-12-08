@@ -501,7 +501,7 @@ class CalendarRecordValues(BaseModel):
 
 
 class CalendarRecordOperation(BaseModel):
-    mode: Literal["create", "merge", "combine"]
+    mode: Literal["create", "merge", "combine", "schedule"]
     sources: list[str]
     event_id: str | None = None
     values: CalendarRecordValues = Field(default_factory=CalendarRecordValues)
@@ -1213,7 +1213,15 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
         with store.read(workbench_path=registry.path) as db:
             sources = completed_calendar_sources(db)
             result = []
+            scheduled = iter(calendar_records.schedule_defaults(db, [
+                key for op in body.operations if op.mode == "schedule" for key in op.sources
+            ]))
             for op in body.operations:
+                if op.mode == "schedule":
+                    if len(op.sources) != 1:
+                        raise ValueError("每条日程只能安排一条待办")
+                    result.append(next(scheduled))
+                    continue
                 if not op.sources or any(key not in sources for key in op.sources):
                     raise ValueError("请选择已完成的事项")
                 result.append(calendar_records.defaults([sources[key] for key in op.sources], today()))

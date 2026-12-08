@@ -425,7 +425,7 @@ async function verifyCalendarSuggestions(browser, url, folder) {
     await report("suggestions");
     await assertStyledButtons(page);
     const row = dialog.locator(".calendar-suggest-row").filter({hasText: mergeTitle});
-    await row.getByRole("button", {name: "调整"}).click();
+    await row.getByRole("button", {name: "调整 " + mergeTitle}).click();
     await row.getByRole("button", {name: "每条新建一条日程"}).click();
     await row.getByRole("textbox", {name: "标题"}).waitFor();
     await report("adjust");
@@ -433,7 +433,8 @@ async function verifyCalendarSuggestions(browser, url, folder) {
     await row.getByRole("radio", {name: /校对实验方案会议/}).check();
     await row.getByRole("button", {name: "应用修改"}).click();
     await dialog.getByRole("checkbox", {name: "选择 " + skippedTitle}).uncheck();
-    const write = dialog.getByRole("button", {name: "写入所选（3）"});
+    await dialog.getByRole("status").getByText("已选 3 条", {exact: true}).waitFor();
+    const write = dialog.getByRole("button", {name: "写入日历（3）"});
     await write.click();
     await dialog.waitFor({state: "hidden"});
     await assertCount(1);
@@ -441,11 +442,15 @@ async function verifyCalendarSuggestions(browser, url, folder) {
     assert.deepEqual(saved.map(row => row.method).sort(), ["combined", "combined", "merged"]);
 
     await open();
-    await dialog.getByRole("button", {name: "忽略 " + skippedTitle}).click();
+    const skipped = dialog.locator(".calendar-suggest-row").filter({hasText: skippedTitle});
+    await skipped.hover();
+    const ignore = skipped.getByRole("button", {name: "忽略 " + skippedTitle});
+    assert.equal(await ignore.evaluate(node => getComputedStyle(node.parentElement).opacity), "1");
+    await ignore.click();
     await dialog.getByText("最近 14 天的已完成事项都已记入日历").waitFor();
     await page.reload();
     await open();
-    await dialog.getByText("已忽略 1 条").click();
+    await dialog.getByText("已忽略（1）").click();
     await report("ignored");
     await dialog.getByRole("button", {name: "恢复 " + skippedTitle}).click();
     await dialog.getByRole("checkbox", {name: "选择 " + skippedTitle}).waitFor();
@@ -825,6 +830,79 @@ async function verifyVersionBadge(browser, url) {
   }
 }
 
+async function verifyScheduleTodo(browser, url) {
+  const page = await browser.newPage({baseURL: url, viewport: {width: 1360, height: 900}});
+  try {
+    const response = await page.request.post("/api/items", {data: {kind: "todo", title: "浏览器安排测试"}});
+    assert.ok(response.ok(), await response.text());
+    const todo = await response.json();
+    await page.goto("/#todo");
+    await page.locator("#filter-text").fill(todo.title);
+    const row = page.locator("#todo-items .outlook-list-row").filter({hasText: todo.title});
+    await row.click({button: "right"});
+    await page.getByRole("menuitem", {name: "安排到日历…"}).click();
+    const dialog = page.getByRole("dialog", {name: "安排到日历"});
+    await dialog.getByRole("checkbox", {name: "全天"}).check();
+    await dialog.getByRole("button", {name: "确认安排"}).click();
+    await row.getByText(/已排入 .*全天/).waitFor();
+    const screenshot = process.env.WORKBENCH_TODO_SCHEDULE_SCREENSHOT;
+    if (screenshot) await page.screenshot({path: screenshot});
+    await row.click({button: "right"});
+    await page.getByRole("menuitem", {name: "打开日程"}).waitFor();
+    await page.getByRole("menuitem", {name: "取消安排"}).click();
+    await row.getByText(/已排入/).waitFor({state: "hidden"});
+  } finally {
+    await page.close();
+  }
+}
+
+async function verifyCalendarCompletionShelf(browser, url) {
+  const page = await browser.newPage({baseURL: url, viewport: {width: 1360, height: 980}});
+  try {
+    const title = "当天已完成拖放";
+    const created = await page.request.post("/api/items", {data: {kind: "todo", title, status: "completed"}});
+    assert.ok(created.ok(), await created.text());
+    const item = await created.json();
+    await page.goto("/#calendar");
+    const toggle = page.locator("#calendar-completions-toggle");
+    const shelfItem = page.locator(".calendar-completion").filter({hasText: title});
+    await page.waitForFunction(() => /已完成 · \d+/.test(document.querySelector("#calendar-completions-toggle").textContent));
+    assert.equal(await shelfItem.count(), 0);
+    await toggle.click();
+    await shelfItem.waitFor();
+    await page.locator("#calendar-grid").evaluate(async grid => {
+      grid.scrollTop = 8 * 56;
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    const column = page.locator(".day.today .calendar-time-column");
+    const slot = await column.boundingBox();
+    const chip = await shelfItem.boundingBox();
+    await page.mouse.move(chip.x + 8, chip.y + 8);
+    await page.mouse.down();
+    await page.mouse.move(slot.x + 12, slot.y + 10.05 * 56, {steps: 10});
+    await page.mouse.up();
+    await shelfItem.waitFor({state: "hidden"});
+    const {records} = await (await page.request.get("/api/calendar-records")).json();
+    assert.match(records["todo:" + item.local_id].start_at, /T10:00:00$/);
+    const ignore = page.locator(".calendar-completion").filter({hasText: "备份原始读数"});
+    await ignore.click({button: "right"});
+    await page.getByRole("menuitem", {name: "忽略", exact: true}).click();
+    await ignore.waitFor({state: "hidden"});
+    await page.locator("#calendar-completions-ignored").click();
+    await page.getByRole("button", {name: "恢复 备份原始读数"}).click();
+    await page.getByText("没有已忽略的事项", {exact: true}).waitFor();
+    await page.getByRole("button", {name: "关闭", exact: true}).click();
+    await page.getByRole("dialog", {name: "已忽略"}).waitFor({state: "hidden"});
+    await ignore.waitFor();
+    const screenshot = process.env.WORKBENCH_CALENDAR_SHELF_SCREENSHOT;
+    if (screenshot) await page.screenshot({path: screenshot, animations: "disabled"});
+    await toggle.click();
+    await ignore.waitFor({state: "hidden"});
+  } finally {
+    await page.close();
+  }
+}
+
 async function smoke(url) {
   const browser=await chromium.launch({channel:process.env.WORKBENCH_BROWSER || "msedge"});
   try {
@@ -833,9 +911,11 @@ async function smoke(url) {
       await verifyHomeTodoLists(browser, url);
       await verifyHomeBatchToDos(browser, url);
       await verifyVersionBadge(browser, url);
+      await verifyScheduleTodo(browser, url);
       await verifyCalendarRecords(browser, url, process.env.WORKBENCH_RECORD_SCREENSHOTS);
       if (process.env.WORKBENCH_RECORD_SMOKE_ONLY) return;
       await verifyCalendarSuggestions(browser, url, process.env.WORKBENCH_SUGGEST_SCREENSHOTS);
+      await verifyCalendarCompletionShelf(browser, url);
       if (process.env.WORKBENCH_SUGGEST_SMOKE_ONLY) return;
     }
     await checkNavOrder(browser, url, process.env.WORKBENCH_NAV_SCREENSHOTS);

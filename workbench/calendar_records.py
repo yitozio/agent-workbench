@@ -1,8 +1,8 @@
-"""Record completed work against local calendar events."""
+"""Associate completed work and scheduled todos with local calendar events."""
 import re
 from datetime import date, datetime, time, timedelta
 
-from core.models import container_for, iso, local_datetime
+from core.models import CHINA, container_for, iso, local_datetime
 from core.store import edit, editable, get_item, metadata, new_item, record_undo
 
 TABLE = "workbench.calendar_records"
@@ -61,9 +61,30 @@ def note_line(source):
     return source.get("note") or f"✓ 完成：{source['title']}（待办）"
 
 
+def schedule_defaults(db, keys, now=None):
+    now = now or datetime.now(CHINA)
+    upcoming = now.replace(minute=0, second=0, microsecond=0, tzinfo=None) + timedelta(
+        minutes=(now.minute // 30 + 1) * 30)
+    result = []
+    previous_end = None
+    for key in keys:
+        if not key.startswith("todo:"):
+            raise ValueError("请选择 Outlook 待办")
+        item = get_item(db, key.removeprefix("todo:"))
+        if item["kind"] != "todo" or item["sync_state"] == "deleted":
+            raise ValueError("找不到 Outlook 待办")
+        day = date.fromisoformat(item["due_date"]) if item["due_date"] else now.date()
+        preferred = datetime.combine(day, upcoming.time())
+        start = max(preferred, previous_end) if previous_end else preferred
+        previous_end = start + timedelta(hours=1)
+        result.append(dict(title=item["title"], notes=item["notes"], all_day=False,
+                           start_at=iso(start), end_at=iso(previous_end)))
+    return result
+
+
 def records(db):
     return {row["source"]: dict(row) for row in db.execute(f"""
-        SELECT r.*, i.title, i.start_at FROM {TABLE} r
+        SELECT r.*, i.title, i.start_at, i.all_day FROM {TABLE} r
         LEFT JOIN items i ON i.local_id = r.event_id AND i.kind = 'event' AND i.sync_state != 'deleted'
         WHERE i.local_id IS NOT NULL OR r.method = 'ignored'
     """)}
@@ -94,24 +115,27 @@ def apply(db, operations, sources, day, written_at, *, replace_existing=True):
         raise ValueError("请选择要写入的事项")
     catalog = metadata(db)
     changes, previous, event_ids = {}, {}, set()
-    existing = records(db) if not replace_existing else {}
+    existing = records(db)
+    scheduled = iter(schedule_defaults(db, [key for op in operations if op["mode"] == "schedule" for key in op["sources"]]))
     for index, op in enumerate(operations, 1):
         keys = op["sources"]
         try:
             mode = op["mode"]
             minimum = 2 if mode == "combine" else 1
-            if len(keys) < minimum or (mode == "create" and len(keys) != 1):
+            if len(keys) < minimum or (mode in ("create", "schedule") and len(keys) != 1):
                 raise ValueError("所选事项数量与操作方式不符")
             for key in keys:
                 if key in previous:
                     raise ValueError("同一事项只能写入一次")
-                if key in existing:
-                    raise ValueError("所选事项已被整理，请刷新推荐")
-                if key not in sources:
+                record = existing.get(key)
+                if record and (not replace_existing or record["method"] == "scheduled" or
+                               (mode == "schedule" and record["event_id"])):
+                    raise ValueError("所选事项已记入或被整理，请刷新后重试")
+                if mode != "schedule" and key not in sources:
                     raise ValueError("找不到已完成的事项")
                 row = db.execute(f"SELECT * FROM {TABLE} WHERE source = ?", (key,)).fetchone()
                 previous[key] = dict(row) if row else None
-            entries = [sources[key] for key in keys]
+            entries = [sources[key] for key in keys] if mode != "schedule" else []
             if mode == "merge":
                 item = get_item(db, op["event_id"])
                 merge_target(item, catalog)
@@ -119,13 +143,14 @@ def apply(db, operations, sources, day, written_at, *, replace_existing=True):
                 notes = "\n".join(filter(None, [item["notes"].rstrip("\n"), *(note_line(entry) for entry in entries)]))
                 edit(db, item, {"notes": notes}, catalog)
             else:
-                values = {**defaults(entries, day), **op.get("values", {}), "kind": "event"}
+                preset = next(scheduled) if mode == "schedule" else defaults(entries, day)
+                values = {**preset, **op.get("values", {}), "kind": "event"}
                 require_calendar(container_for("event", values.get("container_id"), catalog))
                 item = new_item(db, values, catalog)
                 changes[item["local_id"]] = None
             event_id = item["local_id"]
             event_ids.add(event_id)
-            method = {"create": "created", "merge": "merged", "combine": "combined"}[mode]
+            method = {"create": "created", "merge": "merged", "combine": "combined", "schedule": "scheduled"}[mode]
             db.executemany(f"INSERT OR REPLACE INTO {TABLE} VALUES (?, ?, ?, ?)",
                            [(key, event_id, method, written_at) for key in keys])
         except ValueError as error:
