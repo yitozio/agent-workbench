@@ -612,6 +612,7 @@ def append_section(text, name, entry):
 
 RULES = """工作规则：
 - 遵守你的全局 Agent 规则（例如 ~/.codex/AGENTS.md、~/.claude/CLAUDE.md）：一个任务一个 agent/<task-name> 分支，维护 PROGRESS.md，按规范提交 commit（footer 写 Agent 标识），不批量删除文件。
+- 提交信息不得包含 Co-Authored-By、Claude-Session、Generated with 等 AI 署名行（GitHub 会把 Co-Authored-By 算作贡献者），footer 只写 Agent: 标识。
 - 只在列出的项目目录内工作。
 - 尽量把任务拆成可以相互独立执行的任务。depends 只填写缺了它就无法开始的任务（需要它产出的接口、数据或文件，或必然修改同一段代码而冲突）；只是相关、或先做更好的，不写 depends，在说明里写一句即可。
 - 任务文件位于项目的 .workbench/tasks/ 目录，由 AI Agent 工作台管理。执行者只改 status、executor、updated 字段和「执行总结」「执行记录」「阻塞」段落，不改「审核意见」。不要把 .workbench/ 目录提交到 git。"""

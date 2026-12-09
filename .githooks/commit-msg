@@ -1,0 +1,11 @@
+#!/bin/sh
+# 拒绝带 AI 署名行的提交信息：GitHub 会把 Co-Authored-By 算作贡献者。
+# 启用：git config core.hooksPath .githooks
+msg_file="$1"
+hits=$(grep -v '^#' "$msg_file" | grep -inE '^[[:space:]]*(co-authored-by:|claude-session:)|noreply@anthropic\.com|generated with \[?(claude|codex|chatgpt)|^🤖')
+if [ -n "$hits" ]; then
+    echo "commit-msg: 提交信息不得包含 AI 署名行（Co-Authored-By、Claude-Session、Generated with 等），footer 只写 Agent: 标识。" >&2
+    echo "$hits" >&2
+    exit 1
+fi
+exit 0
