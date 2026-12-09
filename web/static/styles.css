@@ -81,23 +81,42 @@ main { padding: 20px 32px 14px; max-width: 1536px; margin: auto; }
 .filters label { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 14px; }
 .filters select { min-width: 110px; max-width: 238px; padding-block: 7px; }
 .filters .search { margin-left: auto; }
-#calendar-picker-toggle { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
-#calendar-picker-toggle[aria-expanded="true"] { background: var(--wash); border-color: #a5bbf3; }
-.calendar-picker { padding: 10px 12px 12px; border-bottom: 1px solid var(--line); background: #f8fafd; }
-.calendar-picker-actions { display: flex; gap: 8px; margin-bottom: 8px; }
-.calendar-picker-actions .outline { padding: 4px 10px; min-height: 30px; }
-.calendar-choices {
-  display: grid; grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr));
-  gap: 6px; list-style: none; padding: 0; margin: 0;
+.workspace:has(> .view-sidebar:not([hidden])) { display: flex; }
+.workspace-content { flex: 1; min-width: 0; }
+.view-sidebar {
+  flex: 0 0 220px; width: 220px; min-width: 0; align-self: stretch;
+  border-inline-end: 1px solid var(--line); background: var(--wash);
 }
-.calendar-choice {
-  display: flex; align-items: center; justify-content: space-between; gap: 8px;
-  padding: 5px 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--paper);
+.view-sidebar.collapsed { flex-basis: 44px; width: 44px; }
+.view-sidebar-heading {
+  display: flex; align-items: center; justify-content: space-between; gap: 4px; padding: 8px;
 }
-.calendar-choice label { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1; cursor: pointer; }
-.calendar-choice-name { overflow-wrap: anywhere; font-size: 14px; }
-.calendar-choice .link { flex: 0 0 auto; font-size: 13px; padding: 3px; }
-.calendar-swatch { width: 12px; height: 12px; flex: 0 0 12px; border-radius: 50%; }
+.view-sidebar-heading strong { padding-inline-start: 4px; font-size: 14px; }
+.view-sidebar-heading .outline { min-width: 28px; padding: 2px 6px; }
+.view-sidebar.collapsed strong { display: none; }
+.view-sidebar-body { padding: 0 8px 8px; }
+.view-sidebar-actions { display: flex; gap: 6px; margin-bottom: 6px; }
+.view-sidebar-actions .outline { padding: 4px 10px; min-height: 30px; }
+.view-sidebar-choices {
+  list-style: none; padding: 0; margin: 0; max-height: max(160px, calc(100dvh - 275px));
+  overflow: auto; padding-inline-end: 2px;
+}
+.view-sidebar-choice {
+  display: flex; align-items: center; gap: 4px; border-radius: 6px; min-height: 32px;
+}
+.view-sidebar-choice:is(:hover, :focus-within) { background: var(--paper); }
+.view-sidebar-choice label {
+  display: flex; align-items: center; gap: 5px; min-width: 0; flex: 1; cursor: pointer;
+}
+.view-sidebar-choice input { margin: 3px; flex: none; }
+.view-sidebar-choice .dot { flex: none; }
+.view-sidebar-name { overflow-wrap: anywhere; font-size: 14px; }
+.view-sidebar-count { margin-inline-start: auto; color: var(--muted); font-size: 12px; }
+.view-sidebar-choice .link { flex: none; font-size: 12px; padding: 3px; opacity: 0; }
+.view-sidebar-choice:is(:hover, :focus-within) .link { opacity: 1; }
+@media (hover: none) {
+  .view-sidebar-choice .link { opacity: 1; }
+}
 .search input { width: 170px; padding-block: 7px; }
 .calendar-modes button, .table-kinds button { font-size: 14px; font-weight: 650; }
 .calendar-modes button:not(:first-child), .table-kinds button:not(:first-child) { border-left: 0; }
@@ -701,8 +720,13 @@ textarea.auto-grow, .board-editor textarea.auto-grow {
 
 .event-form-date { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 5rem); align-items: center; gap: 8px; }
 
-.home-todo-filter { display: flex; align-items: baseline; justify-content: flex-end; flex-wrap: wrap; gap: 6px 10px; }
-.wb-panel.home-outlook-todos { overflow: visible; }
+.home-outlook-todos .wb-panel-head { align-items: center; flex-wrap: wrap; }
+.home-todo-filter { display: flex; align-items: center; min-width: 0; gap: 6px 10px; }
+.home-todo-filter > .todo-meta { white-space: nowrap; }
+.home-todo-filter > .project-filter { min-width: 0; }
+.home-todo-filter > .project-filter > button {
+  display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 .todo-items > .outlook-list-row, .todo-items > .home-project-todo {
   min-height: 30px; grid-template-columns: auto minmax(0, 1fr) minmax(0, auto);
   align-items: center; gap: 0 10px; padding: 3px 14px 3px 16px;

@@ -59,6 +59,13 @@ async function selectProject(page, name) {
   page.on("pageerror", error => errors.push(error.message));
   await page.goto(url);
   await page.waitForTimeout(2000);
+  if (process.argv.includes("--calendar-only")) {
+    await open(page, "日历");
+    await shot(page, "calendar");
+    await browser.close();
+    if (errors.length) throw new Error("page errors: " + errors.join("; "));
+    return;
+  }
   // 启动后的「今天」
   await shot(page, "today");
 

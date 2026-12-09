@@ -918,6 +918,7 @@ function homeOutlookTodoPanel(items, listColors, categoryColors) {
     writeStored(homeTodoListStorage, lists.filter(({id}) => !filterIncludes(homeTodoListFilter.list, id)).map(({id}) => id));
     draw();
   });
+  filter.dataset.align = "end";
   draw();
   const section = panel("Outlook 待办", el("div", {class: "home-todo-filter"},
     el("span", {class: "todo-meta"}, "已过期和 7 天内到期"), filter), body);

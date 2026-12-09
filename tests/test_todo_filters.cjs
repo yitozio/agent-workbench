@@ -5,6 +5,7 @@ const path = require("node:path");
 
 const scope = vm.createContext({
   document: {addEventListener() {}},
+  window: {addEventListener() {}},
   setInterval() {},
   readStored: (_, fallback) => fallback,
   state: {today: "2026-12-03"},

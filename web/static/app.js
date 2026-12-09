@@ -373,7 +373,8 @@ function refreshOptions() {
   category.replaceChildren(el("option", {value: ""}, "全部分类"),
     ...names.map(name => el("option", {value: name}, name)));
   category.value = names.includes(chosen) ? chosen : "";
-  refreshCalendarPicker();
+  refreshCalendarChoices();
+  refreshTodoListChoices();
 }
 function filtered() {
   if (view === "todo") return todoFilterView().rows;
@@ -414,11 +415,13 @@ function render() {
     const controls = $(name + "-controls");
     if (controls) controls.hidden = view !== name;
   }
+  $("calendar-sidebar").hidden = view !== "calendar";
+  $("todo-sidebar").hidden = view !== "todo";
   $("filters").hidden = workbench;
   if (workbench) {
     $("quick-capture").hidden = true;
     for (const id of ["calendar-view", "calendar-controls", "todo-view", "contacts-view", "contact-controls",
-      "table-view", "table-controls", "calendar-picker"]) $(id).hidden = true;
+      "table-view", "table-controls"]) $(id).hidden = true;
     markActiveNav();
     renderWorkbench();
     return;
@@ -438,9 +441,6 @@ function render() {
   for (const note of document.querySelectorAll(".outlook-missing")) note.hidden = state.configured || Boolean(state.config_error);
   $("table-view").hidden = $("table-controls").hidden = $("table-kind-controls").hidden = !editing;
   $("calendar-filter").hidden = !editing || kind !== "event";
-  const calendarPickerToggle = $("calendar-picker-toggle");
-  calendarPickerToggle.hidden = !calendar;
-  $("calendar-picker").hidden = !calendar || calendarPickerToggle.getAttribute("aria-expanded") === "false";
   $("event-filter").hidden = !editing || kind !== "event";
   $("todo-filters").hidden = !todo;
   $("list-filter").hidden = $("status-filter").hidden = !editing || kind !== "todo";
@@ -1721,7 +1721,13 @@ for (const id of ["filter-calendar", "filter-list", "filter-category", "filter-s
   });
 }
 if (typeof bindTableActions === "function") bindTableActions();
-bindCalendarPicker();
+const savedCalendars = readStored("calendar-filter-selection", null);
+if (Array.isArray(savedCalendars)) selectedCalendars = new Set(savedCalendars);
+for (const [name, title] of [["calendar", "日历"], ["todo", "待办列表"]]) bindViewSidebar(name, title);
+$("calendar-select-all").addEventListener("click", () => selectCalendars(null));
+$("calendar-clear-selection").addEventListener("click", () => selectCalendars(new Set()));
+$("todo-select-all").addEventListener("click", () => selectTodoLists([]));
+$("todo-clear-selection").addEventListener("click", () => selectTodoLists("none"));
 bindCalendarCompletions();
 document.addEventListener("keydown", event => {
   if (event.key === "Escape" && !$("dialog").open && !$("item-dialog").open && !$("confirm-dialog").open) dismissDrawer();

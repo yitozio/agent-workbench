@@ -63,11 +63,6 @@ function singleSelectedCalendar() {
 
 function updateCalendarSelection() {
   const count = selectedCalendars?.size;
-  const name = count === 1 ? calendarEntries.get(singleSelectedCalendar())?.name : null;
-  const toggle = $("calendar-picker-toggle");
-  toggle.textContent = "日历 · " +
-    (count === undefined ? "全部" : name || (count === 0 ? "未选择" : count + " 个"));
-  toggle.title = toggle.textContent;
   $("calendar-select-all").disabled = !calendarEntries.size || selectedCalendars === null;
   $("calendar-clear-selection").disabled = !calendarEntries.size || count === 0;
   for (const checkbox of $("calendar-choices").querySelectorAll("input")) {
@@ -77,11 +72,12 @@ function updateCalendarSelection() {
 
 function selectCalendars(selection) {
   selectedCalendars = selection;
+  writeStored("calendar-filter-selection", selection === null ? null : [...selection]);
   updateCalendarSelection();
   render();
 }
 
-function refreshCalendarPicker() {
+function refreshCalendarChoices() {
   const entries = options("event");
   defaultCalendarId = entries.find(entry => entry.default)?.id || "";
   calendarEntries = new Map(entries.map(entry => [entry.id, entry]));
@@ -96,34 +92,56 @@ function refreshCalendarPicker() {
     selectedCalendars = new Set([...selectedCalendars].filter(id => calendarEntries.has(id)));
   }
   calendarColors = assignCalendarColors(calendarEntries);
-  const choices = [...calendarEntries.values()].map(({id, name}) => {
-    const checkbox = input("checkbox", id, {onchange: () => {
-      const selected = new Set(selectedCalendars || calendarEntries.keys());
-      if (checkbox.checked) selected.add(id);
-      else selected.delete(id);
-      selectCalendars(selected);
-    }});
-    const swatch = el("span", {class: "calendar-swatch", "aria-hidden": "true"});
-    swatch.style.backgroundColor = calendarColors.get(id);
-    const label = el("label", {}, checkbox, swatch, el("span", {class: "calendar-choice-name"}, name));
-    return el("li", {class: "calendar-choice"}, label,
-      button("仅看", () => selectCalendars(new Set([id])), "link", {"aria-label": "仅看" + name}));
-  });
+  const choices = [...calendarEntries.values()].map(({id, name, writable}) =>
+    sidebarChoice(id, name, calendarColors.get(id), {readonly: writable === false,
+      onChange(checked) {
+        const selected = new Set(selectedCalendars || calendarEntries.keys());
+        if (checked) selected.add(id);
+        else selected.delete(id);
+        selectCalendars(selected);
+      },
+      onOnly: () => selectCalendars(new Set([id])),
+    }));
   $("calendar-choices").replaceChildren(...(choices.length ? choices : [
     el("li", {class: "muted"}, "拉取 Outlook 后显示日历。"),
   ]));
   updateCalendarSelection();
 }
 
-function bindCalendarPicker() {
-  const toggle = $("calendar-picker-toggle");
-  toggle.addEventListener("click", () => {
-    const open = toggle.getAttribute("aria-expanded") === "false";
+function sidebarChoice(id, name, color, {count, readonly = false, onChange, onOnly}) {
+  const checkbox = input("checkbox", id, {"aria-label": name});
+  checkbox.addEventListener("change", () => onChange(checkbox.checked));
+  const swatch = filterDot({color});
+  const lock = readonly ? el("span", {role: "img", "aria-label": "只读", title: "只读"}, "🔒") : null;
+  const badge = count === undefined ? null :
+    el("span", {class: "view-sidebar-count", title: count + " 项未完成"}, String(count));
+  return el("li", {class: "view-sidebar-choice"},
+    el("label", {}, checkbox, swatch, el("span", {class: "view-sidebar-name"}, name), lock, badge),
+    button("仅看", onOnly, "link", {"aria-label": "仅看" + name}));
+}
+
+function bindViewSidebar(name, title) {
+  const sidebar = $(name + "-sidebar");
+  const toggle = $(name + "-sidebar-toggle");
+  const media = matchMedia("(min-width: 900px)");
+  const key = name + "-sidebar-expanded";
+  let preference = readStored(key, null);
+  function update() {
+    const open = preference ?? media.matches;
+    sidebar.classList.toggle("collapsed", !open);
+    $(name + "-sidebar-body").hidden = !open;
     toggle.setAttribute("aria-expanded", String(open));
-    $("calendar-picker").hidden = !open;
+    toggle.title = open ? "收起" : "展开";
+    toggle.setAttribute("aria-label", toggle.title + title + "侧栏");
+    toggle.textContent = open ? "‹" : "›";
+  }
+  toggle.addEventListener("click", () => {
+    preference = toggle.getAttribute("aria-expanded") !== "true";
+    writeStored(key, preference);
+    update();
   });
-  $("calendar-select-all").addEventListener("click", () => selectCalendars(null));
-  $("calendar-clear-selection").addEventListener("click", () => selectCalendars(new Set()));
+  media.addEventListener("change", update);
+  update();
 }
 
 function shortDate(iso) {

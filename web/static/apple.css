@@ -156,7 +156,6 @@ main { padding-top: 22px; }
 .status.conflict, .status.error, .status.deleted { color: var(--danger); background: rgba(255, 59, 48, .12); }
 
 /* Calendar */
-.calendar-picker { background: transparent; border-bottom: .5px solid var(--line); }
 .day.today .date-number { background: var(--sys-red); color: #fff; border-radius: 999px; }
 .day-lunar.festival, .day.today .day-lunar, .home-lunar.festival { color: var(--sys-red); }
 .event { border-radius: 10px; }
@@ -452,11 +451,20 @@ h3.board-group-title .board-item-group-toggle { font-size: inherit; }
 .quick-buttons { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 #quick-open[aria-pressed="true"] { background: color-mix(in srgb, #0a84ff 14%, transparent); color: #0a84ff; }
 
-.project-filter {position:relative}
-.project-filter-panel {position:absolute;top:100%;left:0;z-index:12;min-width:10rem;width:max-content;max-width:90vw;max-height:50vh;overflow:auto;background:white;color:#202124;padding:6px;border:1px solid #ccc;border-radius:10px;box-shadow:0 5px 18px #0002}
-.project-filter-panel label,.state-arrows {display:flex;align-items:center;gap:6px}
-.project-filter-panel label {box-sizing:border-box;min-height:40px;padding:6px 10px;gap:10px;cursor:pointer}
-.project-filter-panel input[type="checkbox"] {box-sizing:border-box;width:24px;height:24px;flex:0 0 24px;border-radius:6px;margin:0}
+.project-filter-panel {
+  position: fixed; inset: auto; margin: 0; box-sizing: border-box;
+  min-width: min(10rem, calc(100vw - 20px)); width: max-content;
+  max-width: calc(100vw - 20px); max-height: 55vh; overflow: auto;
+  overscroll-behavior: contain; background: var(--paper); color: var(--ink);
+  padding: 5px; border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 5px 18px #0002;
+}
+.project-filter-panel label, .state-arrows { display: flex; align-items: center; gap: 6px; }
+.project-filter-panel label {
+  min-height: 30px; padding: 4px 8px; gap: 7px; cursor: pointer; overflow-wrap: anywhere;
+}
+.project-filter-panel label:hover { background: var(--wash); border-radius: 5px; }
+.project-filter-panel input[type="checkbox"] { width: 17px; height: 17px; flex: 0 0 17px; margin: 0; }
+.project-filter-count { margin-inline-start: auto; padding-inline-start: 6px; font-variant-numeric: tabular-nums; }
 .board-rows .board-selectable.picked, #todo-items .outlook-list-row.picked,
 #home-view :is(.board-selectable, .outlook-list-row).picked { background: color-mix(in srgb, var(--brand) 13%, #fff); }
 .board-rows input.board-choice { border-radius: 50%; }
@@ -611,7 +619,6 @@ dialog.task-image-preview {
   max-width: 180px;
 }
 #item-search.mac-search input#filter-text { background: transparent; box-shadow: none; }
-.workspace:has(#todo-filters [aria-expanded="true"]) { overflow: visible; }
 #item-search:not(.mac-search) .todo-search-icon { display: none; }
 .state-todo-pending { --state: var(--sys-blue); }
 .state-todo-completed { --state: var(--sys-green); }

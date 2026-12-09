@@ -12,24 +12,51 @@ function normalizeMultiFilter(selection, keys) {
   return active.length === keys.length ? [] : active;
 }
 
+function positionMultiFilter(toggle, panel) {
+  const gap = 4;
+  const margin = 8;
+  const {clientWidth: width, clientHeight: height} = document.documentElement;
+  const anchor = toggle.getBoundingClientRect();
+  panel.style.maxHeight = "";
+  if (!panel.matches(":popover-open")) panel.showPopover();
+  const natural = panel.getBoundingClientRect();
+  const below = height - anchor.bottom - gap - margin;
+  const above = anchor.top - gap - margin;
+  const upwards = below < natural.height && above > below;
+  panel.style.maxHeight = Math.max(0, Math.min(height * 0.55, upwards ? above : below)) + "px";
+  const menuWidth = panel.getBoundingClientRect().width;
+  const alignEnd = toggle.parentElement.dataset.align === "end" ||
+    anchor.left > width / 2 || anchor.left + menuWidth > width - margin;
+  const left = alignEnd ? anchor.right - menuWidth : anchor.left;
+  panel.style.left = Math.max(margin, Math.min(left, width - margin - menuWidth)) + "px";
+  panel.style.top = (upwards ? anchor.top - gap - panel.offsetHeight : anchor.bottom + gap) + "px";
+}
+
+function expandedMultiFilter() {
+  return document.querySelector('.project-filter button[aria-expanded="true"]');
+}
+
 function closeMultiFilter(restoreFocus = false) {
-  const open = document.querySelector(".project-filter button[aria-expanded=true]");
-  if (open) {
-    if (restoreFocus) open.focus({preventScroll: true});
-    open.setAttribute("aria-expanded","false");
-    open.nextElementSibling.hidden = true;
-  }
+  const toggle = expandedMultiFilter();
   openMultiFilter = null;
+  if (!toggle) return;
+  toggle.nextElementSibling.hidePopover();
+  toggle.setAttribute("aria-expanded", "false");
+  if (restoreFocus) toggle.focus({preventScroll: true});
 }
 
 document.addEventListener("pointerdown", event => {
-  if (openMultiFilter && !event.target.closest(".project-filter")) closeMultiFilter();
+  if (openMultiFilter && !expandedMultiFilter()?.parentElement.contains(event.target)) closeMultiFilter();
 }, true);
 document.addEventListener("keydown", event => {
   if (event.key !== "Escape" || !openMultiFilter || document.querySelector("dialog[open], .context-menu")) return;
   closeMultiFilter(true);
   event.stopImmediatePropagation();
 });
+window.addEventListener("resize", () => closeMultiFilter());
+document.addEventListener("scroll", event => {
+  if (openMultiFilter && !event.target.closest?.(".project-filter-panel")) closeMultiFilter();
+}, true);
 
 function filterDot(dot) {
   if (!dot) return null;
@@ -50,15 +77,15 @@ function multiFilter(filters, key, label, entries, redraw, onOpen) {
   const keys = entries.map(entry => entry[0]);
   filters[key] = normalizeMultiFilter(filters[key], keys);
   const open = openMultiFilter?.filters === filters && openMultiFilter.key === key;
-  const panel = el("div", {class:"project-filter-panel", hidden:!open, role:"group", "aria-label":label});
+  const panel = el("div", {class:"project-filter-panel", popover:"manual", role:"group", "aria-label":label});
   const toggle = button("", () => {
-    const opening = panel.hidden;
+    const opening = !panel.matches(":popover-open");
     closeMultiFilter();
     if (opening) {
       onOpen?.();
       openMultiFilter = {filters, key};
-      panel.hidden = false;
-      toggle.setAttribute("aria-expanded","true");
+      toggle.setAttribute("aria-expanded", "true");
+      positionMultiFilter(toggle, panel);
     }
   }, "outline", {"aria-expanded":String(open)});
   const options = [["", "全部"], ...entries];
@@ -74,11 +101,21 @@ function multiFilter(filters, key, label, entries, redraw, onOpen) {
         else next.delete(value);
         filters[key] = !next.size ? "none" : next.size === keys.length ? [] : [...next];
       }
+      const focused = document.activeElement === box;
+      const scrollTop = panel.scrollTop;
       update();
       redraw();
+      const current = expandedMultiFilter();
+      if (!current) return;
+      const nextPanel = current.nextElementSibling;
+      positionMultiFilter(current, nextPanel);
+      nextPanel.scrollTop = scrollTop;
+      if (focused) (nextPanel.querySelector('[data-filter-option="' + index + '"]') || current)
+        .focus({preventScroll: true});
     });
     panel.append(el("label", {}, box, filterDot(dot),
-      name + (count === undefined ? "" : " " + count)));
+      el("span", {}, name), count === undefined ? null :
+        el("span", {class: "project-filter-count"}, " " + count)));
     return box;
   });
   function update() {
@@ -92,5 +129,9 @@ function multiFilter(filters, key, label, entries, redraw, onOpen) {
     options.forEach(([value], i) => inputs[i].checked = filterIncludes(selection, value));
   }
   update();
+  if (open) queueMicrotask(() => {
+    if (toggle.isConnected && toggle.getAttribute("aria-expanded") === "true" &&
+        !panel.matches(":popover-open")) positionMultiFilter(toggle, panel);
+  });
   return el("div", {class:"project-filter"}, toggle, panel);
 }

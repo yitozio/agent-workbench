@@ -21,6 +21,11 @@ if __name__ == "__main__":
         }), encoding="utf-8")
         mailbox = Mailbox()
         mailbox.catalog_data["todo_lists"].append({"id": "other-list", "name": "第二清单"})
+        mailbox.catalog_data["calendars"].append({"id": "other-cal", "name": "第二日历", "writable": False})
+        for calendar, title in [("test-cal", "主日历日程"), ("other-cal", "第二日历日程")]:
+            mailbox.seed("event", calendar, title, subject=title,
+                         start={"dateTime": str(today()) + "T10:00:00", "timeZone": TZ},
+                         end={"dateTime": str(today()) + "T11:00:00", "timeZone": TZ})
         for title, container, offset, category, status in [
             ("过期待办", "test-list", -1, [], "notStarted"),
             ("今日待办", "test-list", 0, ["工作"], "notStarted"),

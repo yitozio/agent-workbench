@@ -5,7 +5,7 @@ const todoFilterState = {
   category: readStored("todo-filter-category", []),
   status: readStored("todo-filter-status", []),
 };
-const todoFilterLabels = {list: "待办列表", category: "分类", status: "状态"};
+const todoFilterLabels = {category: "分类", status: "状态"};
 const todoStatusEntries = [
   ["pending", "未完成", "todo-pending"], ["completed", "已完成", "todo-completed"],
   ["overdue", "已过期", "todo-overdue"], ["today", "今天到期", "todo-today"],
@@ -47,6 +47,51 @@ function todoListColors(lists = options("todo")) {
   return assignCalendarColors(new Map(lists.map(entry => [entry.id, entry])));
 }
 
+function filterableTodos() {
+  return state.items.filter(item => item.kind === "todo" && item.sync_state !== "deleted" &&
+    !(item.sync_state === "conflict" && item.conflict?.previous === "deleted"));
+}
+
+function updateTodoListSelection() {
+  const selection = todoFilterState.list;
+  const boxes = $("todo-choices").querySelectorAll("input");
+  $("todo-select-all").setAttribute("aria-pressed", String(Array.isArray(selection) && !selection.length));
+  $("todo-clear-selection").setAttribute("aria-pressed", String(selection === "none"));
+  for (const box of boxes) box.checked = filterIncludes(selection, box.value);
+}
+
+function selectTodoLists(selection) {
+  todoFilterState.list = selection;
+  writeStored("todo-filter-list", selection);
+  todoPage = 1;
+  render();
+}
+
+function refreshTodoListChoices() {
+  const lists = options("todo");
+  const keys = lists.map(({id}) => id);
+  const colors = todoListColors(lists);
+  const counts = new Map();
+  for (const item of filterableTodos()) {
+    if (item.status !== "completed") counts.set(item.container_id, (counts.get(item.container_id) || 0) + 1);
+  }
+  const choices = lists.map(({id, name}) => sidebarChoice(id, name, colors.get(id), {
+    count: counts.get(id) || 0,
+    onChange(checked) {
+      const previous = todoFilterState.list;
+      const next = new Set(previous === "none" ? [] : previous.length ? previous : keys);
+      if (checked) next.add(id);
+      else next.delete(id);
+      selectTodoLists(next.size ? normalizeMultiFilter([...next], keys) : "none");
+    },
+    onOnly: () => selectTodoLists([id]),
+  }));
+  $("todo-choices").replaceChildren(...(choices.length ? choices : [
+    el("li", {class: "muted"}, "拉取 Outlook 后显示待办列表。"),
+  ]));
+  updateTodoListSelection();
+}
+
 function todoFilterView() {
   const lists = options("todo");
   const listColors = todoListColors(lists);
@@ -64,29 +109,17 @@ function todoFilterView() {
       writeStored("todo-filter-" + key, normalized);
     }
   }
-  const items = state.items.filter(item => item.kind === "todo" && item.sync_state !== "deleted" &&
-    !(item.sync_state === "conflict" && item.conflict?.previous === "deleted"));
+  const items = filterableTodos();
   return {...queryTodoFilters(items, todoFilterState, entries, $("filter-text").value), listColors, categoryColors};
 }
 
-function renderTodoFilters({facets}) {
+function renderTodoFilters({facets: {category, status}}) {
+  updateTodoListSelection();
   const container = $("todo-filters");
-  const previous = container.querySelector(".project-filter button[aria-expanded=true]")?.parentElement;
-  const focused = previous?.contains(document.activeElement) ? document.activeElement : null;
-  const scrollTop = previous?.lastElementChild.scrollTop;
-  container.replaceChildren(...Object.entries(facets).map(([key, entries]) =>
+  container.replaceChildren(...Object.entries({category, status}).map(([key, entries]) =>
     multiFilter(todoFilterState, key, todoFilterLabels[key], entries, () => {
       writeStored("todo-filter-" + key, todoFilterState[key]);
       todoPage = 1;
       render();
     })));
-  const current = container.querySelector(".project-filter button[aria-expanded=true]")?.parentElement;
-  if (current && previous) {
-    current.lastElementChild.scrollTop = scrollTop;
-    if (focused) {
-      const replacement = focused.dataset.filterOption === undefined ? current.firstElementChild :
-        current.querySelector('[data-filter-option="' + focused.dataset.filterOption + '"]');
-      replacement?.focus({preventScroll: true});
-    }
-  }
 }

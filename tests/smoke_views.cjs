@@ -650,8 +650,8 @@ async function checkNavOrder(browser, url, folder) {
     assert.equal(await page.locator(".nav.active").textContent(), "日历");
     await page.mouse.move(900, 600);
     if (folder) await page.screenshot({path: join(folder, "nav-order.png"), clip: {x: 0, y: 0, width: 1740, height: 120}});
-    await page.goto(url + "/#board");
-    await page.reload();  // a hash-only goto keeps the page; an explicit #view still wins over the order
+    await page.goto(url + "/?check=nav-order#board"); // Force a navigation with an explicit initial view.
+    await page.locator("#board-view").waitFor();
     assert.equal(await page.locator(".nav.active").textContent(), "项目看板");
     await tab("项目管理").click({button: "right"});
     await page.locator(".context-menu").getByText("设为默认（移到第一个）").click();
