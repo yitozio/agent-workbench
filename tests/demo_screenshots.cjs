@@ -45,7 +45,8 @@ async function taskAction(page, label) {
 }
 
 async function selectProject(page, name) {
-  await page.locator("#projects-view .mac-row", {hasText: name}).first().click();
+  // Click the name cell: the row's centre now falls on the status picker.
+  await page.locator("#projects-view .mac-row", {hasText: name}).first().locator(".mac-name").click();
   await page.waitForTimeout(500);
 }
 
@@ -78,6 +79,11 @@ async function selectProject(page, name) {
   await shot(page, "projects");
   await page.keyboard.press("Escape");
   await page.waitForTimeout(400);
+  await page.locator("#projects-view").getByRole("radio", {name: "甘特图", exact: true}).click();
+  await page.waitForTimeout(800);
+  await shot(page, "gantt");
+  await page.locator("#projects-view").getByRole("radio", {name: "列表", exact: true}).click();
+  await page.waitForTimeout(500);
   await selectProject(page, "示例项目 A");
 
   await page.getByRole("button", {name: "清理已合并分支…", exact: true}).first().click();

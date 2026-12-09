@@ -288,6 +288,11 @@ class CreationRecovery(BaseModel):
     confirmation: str = ""
 
 
+class ProjectSchedule(BaseModel, extra="forbid"):
+    start: str | None = None
+    end: str | None = None
+
+
 class ProjectChange(BaseModel, extra="forbid"):
     ids: list[str]
     status: str | None = None
@@ -1158,6 +1163,10 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
     def change_projects(body: ProjectChange):
         return {"projects": registry.update(body.ids, status=body.status, note=body.note)}
 
+    @app.put("/api/projects/{identifier}/schedule")
+    def put_project_schedule(identifier: str, body: ProjectSchedule):
+        return registry.set_schedule(identifier, body.start, body.end)
+
     @app.post("/api/projects/{identifier}/rename")
     def rename_project(identifier: str, body: ProjectRename):
         if body.dry_run:
@@ -1369,8 +1378,13 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
             return {"ok": True}
 
     @app.get("/api/tasks")
-    def get_tasks(project: str | None = None):
-        projects = [project_of(project)] if project else open_projects()
+    def get_tasks(project: str | None = None, include_archived_projects: bool = False):
+        if project:
+            projects = [project_of(project)]
+        elif include_archived_projects:
+            projects = [entry for entry in registry.projects() if not entry["missing"]]
+        else:
+            projects = open_projects()
         tasks = [task for entry in projects for task in list_tasks(entry)]
         return {"tasks": tasks, "statuses": TASK_STATUSES}
 

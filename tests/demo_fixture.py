@@ -31,6 +31,8 @@ PROJECTS = {
     "示例项目 C": ("handed-off", "写一篇关于时间管理的读书笔记", "第三章摘要", "补全第三章摘要"),
     "示例项目 D": ("done", "个人主页改版", "无", "无"),
 }
+# Planned dates (days from today) shown in the project list and the Gantt chart.
+SCHEDULES = {"示例项目 A": (-20, 25), "示例项目 B": (-40, -3), "示例项目 C": (-5, 40), "示例项目 D": (-90, -30)}
 
 # (project, id, title, status, days ago completed or updated)
 TASKS = [
@@ -166,6 +168,10 @@ with demo_directory() as directory:
     source = root / "Projects"
     folders = {name: write_project(source, name, *values) for name, values in PROJECTS.items()}
     delivery = setup_git(folders["示例项目 A"])
+    for name, (start, end) in SCHEDULES.items():
+        (folders[name] / ".workbench" / "project.json").write_text(json.dumps(
+            {"start": (NOW + timedelta(days=start)).date().isoformat(),
+             "end": (NOW + timedelta(days=end)).date().isoformat()}), encoding="utf-8")
     for project, identifier, title, status, days in TASKS:
         write_task(folders[project], identifier, title, status, days,
                    delivery if identifier == "T000001-03" else "")

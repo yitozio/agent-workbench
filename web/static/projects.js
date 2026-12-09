@@ -9,8 +9,11 @@ const projectColumns = [
   {key: "activity", label: "最后活动"},
   {key: "status", label: "状态"},
   {key: "todos", label: "未完成待办"},
+  {key: "start", label: "开始"},
+  {key: "end", label: "结束"},
 ];
 const projectList = {sort: "activity", dir: -1, anchor: null, marquee: null,
+  mode: readStored("wb-projects-view", "list"),
   group: readStored("wb-projects-group", "none"),
   collapsed: new Set(readStored("wb-projects-collapsed-states", []))};
 
@@ -20,6 +23,8 @@ function projectSortValue(project, key) {
     case "source": return project.source;
     case "activity": return project.last_activity || "";
     case "status": return project.missing ? Object.keys(projectStates).length : projectOrder(project.status);
+    case "start":
+    case "end": return project[key] || "";
     default: return project.open_todos || 0;
   }
 }
@@ -427,7 +432,87 @@ document.addEventListener("keydown", event => {
     renderProjects();
   }
 });
+const projectDateLabels = {start: "开始", end: "结束"};
+
+async function saveProjectSchedule(project, values) {
+  const schedule = await api("/projects/" + project.id + "/schedule", "PUT", {
+    start: project.start || null, end: project.end || null, ...values,
+  });
+  Object.assign(project, schedule);
+  const current = wb.projects?.find(entry => entry.id === project.id);
+  if (current) Object.assign(current, schedule);
+}
+
+function editProjectDates(projects, keys = ["start", "end"]) {
+  const project = projects.length === 1 ? projects[0] : null;
+  const controls = keys.map(key => dateControl(project?.[key], projectDateLabels[key] + "日期"));
+  const save = button("保存", event => action(event.currentTarget, async () => {
+    const values = Object.fromEntries(keys.map((key, i) => [key, controls[i].value || null]));
+    const errors = [];
+    for (const entry of projects) {
+      try {
+        await saveProjectSchedule(entry, values);
+      } catch (error) {
+        errors.push(entry.name + "：" + error.message);
+      }
+    }
+    if (view === "projects") renderProjects();
+    if (errors.length) throw new Error(errors.join("；"));
+    $("dialog").close();
+    toast("已保存项目日期", "success");
+  }, dialogError), "primary");
+  dialog(project ? project.name + " · 项目详情" : "设置 " + projects.length + " 个项目的日期",
+    project ? el("p", {class: "open-path"}, project.path) : null,
+    el("div", {class: "project-date-form"}, controls.map((control, i) =>
+      el("label", {}, projectDateLabels[keys[i]], control, button("清空", () => { control.value = ""; })))),
+    el("div", {class: "dialog-actions"}, save));
+  return controls;
+}
+
+function projectDateCell(project, key) {
+  const label = projectDateLabels[key] + "日期";
+  const control = dateControl(project[key], project.name + " " + label);
+  control.classList.add("project-date");
+  control.disabled = project.missing;
+  control.addEventListener("click", () => {
+    try { control.showPicker?.(); } catch { /* The native input remains editable. */ }
+  });
+  control.addEventListener("change", () => action(control, async () => {
+    try {
+      await saveProjectSchedule(project, {[key]: control.value || null});
+      toast("已保存" + label, "success");
+      if (projectList.sort === key && view === "projects") renderProjects();
+    } finally {
+      control.value = project[key] || "";
+    }
+  }));
+  return control;
+}
+
+function showProjectMenu(event, project, select) {
+  if (!wb.chosen.has(project.id)) select(project.id, {});
+  const ids = wb.chosen.size > 1 ? [...wb.chosen] : [project.id];
+  const selected = (wb.projects || []).filter(entry => wb.chosen.has(entry.id));
+  const missing = selected.filter(entry => entry.missing).map(entry => entry.id);
+  const dates = Object.entries(projectDateLabels).map(([key, label]) => ({
+    label: (ids.length > 1 ? "批量设置" : "设置") + label + "日期…",
+    disabled: selected.some(entry => entry.missing || entry.available === false),
+    run: () => editProjectDates(selected, [key]),
+  }));
+  showContextMenu(event, [
+    ...(ids.length > 1 ? dates : [...projectMenuItems(project), ...(project.missing ? [] : dates), "-"]),
+    ...(ids.length > 1 && missing.length ? [{label: "自动重新关联 " + missing.length + " 个目录不存在的项目…",
+      run: () => openAutoRelink(missing)}, "-"] : []),
+    ...Object.entries(projectStates).map(([key, label]) => ({
+      label: (ids.length > 1 ? ids.length + " 个项目" : "") + "设为" + label, dot: key,
+      run: () => setProjectStatus(ids, key, null),
+    })),
+  ]);
+}
+
 function renderProjects() {
+  const gantt = projectList.mode === "gantt";
+  const ganttScrollTop = $("project-gantt")?.querySelector(".gantt-scroll").scrollTop || 0;
   const all = wb.projects || [];
   const ids = new Set(all.map(project => project.id));
   for (const id of [...wb.chosen]) if (!ids.has(id)) wb.chosen.delete(id);
@@ -448,8 +533,14 @@ function renderProjects() {
     el("label", {class: "mac-search"}, el("span", {"aria-hidden": "true"}, "⌕"), search),
     multiFilter(wb, "sourceFilter", "来源", wb.sources.map(entry => [entry.label, entry.label]), drawRows, closeProjectsPanel),
     multiFilter(wb, "statusFilter", "状态", shownStates.map(key => [key, stateNames[key], key, counts[key]]), drawRows, closeProjectsPanel),
-    el("span", {class: "projects-group-label"}, "分组"),
-    segmentedFilter([["none", "不分组"], ["state", "按状态"]], projectList.group, "项目管理分组", value => {
+    segmentedFilter([["list", "列表"], ["gantt", "甘特图"]], projectList.mode, "项目视图", value => {
+      projectList.mode = value;
+      writeStored("wb-projects-view", value);
+      renderProjects();
+      if (value === "gantt") refreshProjectGanttTasks();
+    }),
+    gantt ? null : el("span", {class: "projects-group-label"}, "分组"),
+    gantt ? null : segmentedFilter([["none", "不分组"], ["state", "按状态"]], projectList.group, "项目管理分组", value => {
       projectList.group = value;
       writeStored("wb-projects-group", value);
       renderProjects();
@@ -484,13 +575,14 @@ function renderProjects() {
   $("projects-states").setAttribute("aria-expanded", String(Boolean(wb.statesOpen)));
   $("projects-view").replaceChildren(...[toolbar, wb.statesOpen ? statesPanel() : null, wb.sourcesOpen ? sourcesPanel() : null,
     wb.sourcesOpen ? null : noSourcesGuide(), missingBanner(all),
-    el("p", {class: "wb-hint"}, "点击选择，⌘/Ctrl 点击多选，⇧ 点击连续选择，在列表中拖动可框选；双击项目名重命名目录，右键更多操作。点右上角「来源目录」增删来源或改别名。备注和待办写在各项目的 .workbench 文件夹（note.md、todos.md，可直接编辑），重命名会改动磁盘目录名，其他内容只读。"),
-    list].filter(Boolean));
-  bindMarquee(list, body);
+    gantt ? null : el("p", {class: "wb-hint"}, "点击选择，⌘/Ctrl 点击多选，⇧ 点击连续选择，在列表中拖动可框选；双击项目名重命名目录，右键更多操作。点右上角「来源目录」增删来源或改别名。备注和待办写在各项目的 .workbench 文件夹（note.md、todos.md，可直接编辑），重命名会改动磁盘目录名，其他内容只读。"),
+    gantt ? el("div", {id: "project-gantt"}) : list].filter(Boolean));
+  if (!gantt) bindMarquee(list, body);
   drawRows();
+  if (gantt) $("project-gantt").querySelector(".gantt-scroll").scrollTop = ganttScrollTop;
 
   function select_(id, event) {
-    const rows = [...body.querySelectorAll(".mac-row[data-id]")].map(row => row.dataset.id);
+    const rows = selectionRows().map(row => row.dataset.id);
     if (event.shiftKey && projectList.anchor && rows.includes(projectList.anchor)) {
       const [from, to] = [rows.indexOf(projectList.anchor), rows.indexOf(id)].sort((a, b) => a - b);
       if (!(event.metaKey || event.ctrlKey)) wb.chosen.clear();
@@ -508,6 +600,14 @@ function renderProjects() {
 
   function drawRows() {
     const visible = visibleProjects();
+    if (gantt) {
+      renderProjectGantt($("project-gantt"), visible, {
+        select: select_,
+        menu: (event, project) => showProjectMenu(event, project, select_),
+      });
+      paintSelection();
+      return;
+    }
     const makeRow = project => {
       const check = el("button", {
         type: "button", class: "mac-check", "aria-label": "选择 " + project.name,
@@ -532,16 +632,7 @@ function renderProjects() {
           select_(project.id, event);
         },
         oncontextmenu: event => {
-          if (event.target.closest("input, select, .state-picker")) return;
-          if (!wb.chosen.has(project.id)) select_(project.id, {});
-          const ids = wb.chosen.size > 1 ? [...wb.chosen] : [project.id];
-          const missing = ids.filter(id => all.find(entry => entry.id === id)?.missing);
-          showContextMenu(event, [...(ids.length > 1 ? [] : [...projectMenuItems(project), "-"]),
-            ...(ids.length > 1 && missing.length ? [{label: "自动重新关联 " + missing.length + " 个目录不存在的项目…",
-              run: () => openAutoRelink(missing)}, "-"] : []),
-            ...Object.entries(projectStates).map(([key, label]) => ({
-              label: (ids.length > 1 ? ids.length + " 个项目" : "") + "设为" + label, dot: key,
-              run: () => setProjectStatus(ids, key, null)}))]);
+          if (!event.target.closest("input, select, .state-picker")) showProjectMenu(event, project, select_);
         },
       }, check,
       el("span", {class: "mac-name", title: project.path + "\n双击名称重命名 · 右键更多"},
@@ -557,6 +648,7 @@ function renderProjects() {
       el("span", {class: "mac-muted", title: project.last_activity || ""}, relativeDay(project.last_activity)),
       el("span", {}, status),
       el("span", {class: "mac-count" + (project.open_todos ? "" : " zero")}, String(project.open_todos || 0)),
+      projectDateCell(project, "start"), projectDateCell(project, "end"),
       el("span", {}, note));
     };
     const grouped = projectList.group === "state";
@@ -598,8 +690,13 @@ function renderProjects() {
     paintSelection();
   }
 
+  function selectionRows() {
+    return [...(gantt ? $("project-gantt").querySelectorAll(".gantt-row[data-id]") :
+      body.querySelectorAll(".mac-row[data-id]"))];
+  }
+
   function paintSelection() {
-    for (const row of body.querySelectorAll(".mac-row[data-id]")) {
+    for (const row of selectionRows()) {
       const on = wb.chosen.has(row.dataset.id);
       row.classList.toggle("selected", on);
       row.setAttribute("aria-selected", String(on));

@@ -611,6 +611,7 @@ function closeContextMenu() {
 }
 function showContextMenu(event, items) {
   event.preventDefault();
+  closeMultiFilter();
   closeContextMenu();
   const menu = el("div", {class: "context-menu", role: "menu"}, items.map(item => item === "-" ? el("hr") :
     el("button", {type: "button", role: "menuitem", class: item.danger ? "danger-item" : item.primary ? "primary-item" : "", disabled: item.disabled || null, title: item.title || null,
@@ -619,13 +620,16 @@ function showContextMenu(event, items) {
     item.icon ? el("span", {class: "task-action-icon", "aria-hidden": "true"}, item.icon) : null, item.label)));
   document.body.append(menu);
   const {width, height} = menu.getBoundingClientRect();
-  menu.style.left = Math.min(event.clientX, innerWidth - width - 8) + "px";
-  menu.style.top = Math.min(event.clientY, innerHeight - height - 8) + "px";
-  menu.querySelector("button:not([disabled])")?.focus();
+  menu.style.left = Math.max(8, Math.min(event.clientX, innerWidth - width - 8)) + "px";
+  menu.style.top = Math.max(8, Math.min(event.clientY, innerHeight - height - 8)) + "px";
+  menu.querySelector("button:not([disabled])")?.focus({preventScroll: true});
 }
 addEventListener("pointerdown", event => { if (!event.target.closest(".context-menu")) closeContextMenu(); }, true);
 addEventListener("keydown", event => { if (event.key === "Escape") closeContextMenu(); });
-addEventListener("scroll", closeContextMenu, true);
+addEventListener("scroll", event => {
+  if (!event.target.closest?.(".context-menu")) closeContextMenu();
+}, true);
+addEventListener("resize", closeContextMenu);
 addEventListener("blur", closeContextMenu);
 
 function selectedBoardTitles() {

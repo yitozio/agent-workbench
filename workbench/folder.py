@@ -1,14 +1,18 @@
 """Per-project files the workbench keeps inside each project folder (``.workbench/``).
 
 The folder is the source of truth: ``note.md`` holds the project note and ``todos.md`` the project
-todos as a Markdown checklist people can edit by hand. The database only mirrors them.
+todos as a Markdown checklist. The optional planning dates live in project.json.
+People can edit these files by hand; the database only mirrors them.
 """
 
+import json
 import os
 import re
+from datetime import date
 from pathlib import Path
 
 WORKBENCH_DIR = Path(".workbench")
+PROJECT_FILE = WORKBENCH_DIR / "project.json"
 NOTE_FILE = WORKBENCH_DIR / "note.md"
 TODO_FILE = WORKBENCH_DIR / "todos.md"
 TODO_LINE = re.compile(r"^[-*+] \[([ xX])\][ \t]*(.*?)[ \t]*(?:<!--(.*?)-->)?[ \t]*$")
@@ -116,3 +120,44 @@ def read_todos(path):
 
 def write_todos(path, items):
     write_file(path, TODO_FILE, format_todos(items) if items else "", "待办")
+
+
+def project_schedule(start=None, end=None):
+    values = {}
+    for key, value, label in (("start", start, "开始"), ("end", end, "结束")):
+        if value is None or value == "":
+            values[key] = None
+            continue
+        try:
+            if not isinstance(value, str) or date.fromisoformat(value).isoformat() != value:
+                raise ValueError()
+        except ValueError:
+            raise ValueError(f"{label}日期须为有效的 YYYY-MM-DD") from None
+        values[key] = value
+    if values["start"] and values["end"] and values["end"] < values["start"]:
+        raise ValueError("结束日期不能早于开始日期")
+    return values
+
+
+def read_project_file(path):
+    try:
+        text = (Path(path) / PROJECT_FILE).read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return {}
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError("project.json 须为 JSON 对象")
+    return data
+
+
+def read_schedule(path):
+    data = read_project_file(path)
+    return project_schedule(data.get("start"), data.get("end"))
+
+
+def write_schedule(path, start, end):
+    schedule = project_schedule(start, end)
+    data = read_project_file(path)
+    data.update(schedule)
+    write_file(path, PROJECT_FILE, json.dumps(data, ensure_ascii=False, indent=2) + "\n", "项目日期")
+    return schedule

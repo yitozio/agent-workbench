@@ -20,8 +20,10 @@ function positionMultiFilter(toggle, panel) {
   panel.style.maxHeight = "";
   if (!panel.matches(":popover-open")) panel.showPopover();
   const natural = panel.getBoundingClientRect();
-  const below = height - anchor.bottom - gap - margin;
-  const above = anchor.top - gap - margin;
+  const top = Math.max(margin, anchor.top);
+  const bottom = Math.min(height - margin, anchor.bottom);
+  const below = height - bottom - gap - margin;
+  const above = top - gap - margin;
   const upwards = below < natural.height && above > below;
   panel.style.maxHeight = Math.max(0, Math.min(height * 0.55, upwards ? above : below)) + "px";
   const menuWidth = panel.getBoundingClientRect().width;
@@ -29,7 +31,7 @@ function positionMultiFilter(toggle, panel) {
     anchor.left > width / 2 || anchor.left + menuWidth > width - margin;
   const left = alignEnd ? anchor.right - menuWidth : anchor.left;
   panel.style.left = Math.max(margin, Math.min(left, width - margin - menuWidth)) + "px";
-  panel.style.top = (upwards ? anchor.top - gap - panel.offsetHeight : anchor.bottom + gap) + "px";
+  panel.style.top = (upwards ? top - gap - panel.offsetHeight : bottom + gap) + "px";
 }
 
 function expandedMultiFilter() {
@@ -54,8 +56,20 @@ document.addEventListener("keydown", event => {
   event.stopImmediatePropagation();
 });
 window.addEventListener("resize", () => closeMultiFilter());
+let multiFilterFrame = 0;
 document.addEventListener("scroll", event => {
-  if (openMultiFilter && !event.target.closest?.(".project-filter-panel")) closeMultiFilter();
+  if (!openMultiFilter || multiFilterFrame || event.target.closest?.(".project-filter-panel")) return;
+  multiFilterFrame = requestAnimationFrame(() => {
+    multiFilterFrame = 0;
+    const toggle = expandedMultiFilter();
+    if (!toggle) return;
+    const rect = toggle.getBoundingClientRect();
+    if (!rect.width || rect.bottom <= 0 || rect.top >= document.documentElement.clientHeight) {
+      closeMultiFilter();
+      return;
+    }
+    positionMultiFilter(toggle, toggle.nextElementSibling);
+  });
 }, true);
 
 function filterDot(dot) {

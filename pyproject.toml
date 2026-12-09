@@ -1,6 +1,6 @@
 [project]
 name = "agent-workbench"
-version = "0.2.0"
+version = "0.3.0"
 license = "MIT"
 authors = [{ name = "yitozio" }]
 description = "AI Agent 工作台：项目看板、Agent 任务流程与 Outlook 日程待办"

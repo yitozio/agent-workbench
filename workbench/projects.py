@@ -18,7 +18,8 @@ from html import unescape
 from pathlib import Path
 
 from core.models import CHINA
-from .folder import format_todos, read_note, read_todos, write_note, write_todos
+from .folder import (format_todos, read_note, read_schedule, read_todos,
+                     write_note, write_schedule, write_todos)
 from .progress import headline, read_progress, read_text
 from .logs import logger
 from .tasks import list_tasks
@@ -132,6 +133,9 @@ class Registry:
             if "folder_synced" not in columns:
                 # 0 until the project's database-only note and todos were written into its folder.
                 db.execute("ALTER TABLE projects ADD COLUMN folder_synced INTEGER NOT NULL DEFAULT 0")
+            for column in ("start", "end"):
+                if column not in columns:
+                    db.execute(f"ALTER TABLE projects ADD COLUMN {column} TEXT")
             if "git_root" not in columns:
                 # First commit of the project's repository ("-" when not a repository), remembered so a
                 # folder renamed outside the workbench can still be recognised after the old path is gone.
@@ -391,6 +395,16 @@ class Registry:
                     # Mirror kept so the note still shows if the folder later goes missing.
                     db.execute("UPDATE projects SET note = ? WHERE id = ?", (note.strip(), identifier))
         return self.projects()
+
+    def set_schedule(self, identifier, start, end):
+        with self.files, self.transaction() as db:
+            project = self.project(db, identifier)
+            if project["missing"]:
+                raise ValueError("项目目录不存在，无法保存项目日期")
+            schedule = write_schedule(project["path"], start, end)
+            db.execute("UPDATE projects SET start = :start, end = :end WHERE id = :id",
+                       dict(schedule, id=identifier))
+        return schedule
 
     def rename_plan(self, identifier, name, *, protected=()):
         """Check a folder rename and describe it; raises ValueError for anything that would fail."""
@@ -865,6 +879,10 @@ class Registry:
             path = Path(project["path"])
             if project["missing"] or not path.is_dir():
                 return None
+            schedule = read_schedule(path)
+            if any(project[key] != value for key, value in schedule.items()):
+                db.execute("UPDATE projects SET start = :start, end = :end WHERE id = :id",
+                           dict(schedule, id=identifier))
             if not project["folder_synced"]:
                 old = [dict(row) for row in db.execute(
                     "SELECT * FROM project_todos WHERE project_id = ? ORDER BY id", (identifier,))]

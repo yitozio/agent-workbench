@@ -145,6 +145,7 @@ async function loadWorkbench({background = false} = {}) {
     }));
     if (!wb.layout) tasks.push(api("/board/layout").then(layout => { wb.layout = layout; }));
   } else {
+    if (projectList.mode === "gantt") tasks.push(refreshProjectGanttTasks(false));
     tasks.push(api("/projects").then(result => {
       wb.projects = result.projects;
       wb.sources = result.sources;
@@ -1119,6 +1120,7 @@ function projectMenuItems(project) {
   if (project.missing) return relinkMenuItems(project);
   const usable = project.available !== false;
   return [
+    {label: "项目详情与日期…", run: () => editProjectDates([project]), disabled: !usable},
     {label: "重命名", run: () => startRename(project), disabled: !usable},
     {label: "审核设置…", run: () => openReviewSettings(project), disabled: !usable},
     {label: "清理已合并分支…", run: () => openBranchCleanup(project), disabled: !usable},
