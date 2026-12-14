@@ -10,7 +10,8 @@ from tempfile import TemporaryDirectory
 import uvicorn
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from core.models import today
+from core.models import CHINA, today
+from datetime import datetime
 from core.store import Store, metadata, new_item
 from test_workflow import Mailbox
 from web.app import create_app
@@ -34,6 +35,7 @@ with TemporaryDirectory(prefix="workbench-views-") as directory:
     source = root / "projects"
     project = source / "smoke"
     project.mkdir(parents=True)
+    (project / "Fixture Manager.exe").touch()
     (project / "README.md").write_text("# Smoke project\n", encoding="utf-8")
     tasks = project / ".workbench" / "tasks"
     tasks.mkdir(parents=True)
@@ -63,6 +65,13 @@ with TemporaryDirectory(prefix="workbench-views-") as directory:
         "## 执行记录\n\n- 保留旧记录。\n",
         encoding="utf-8",
     )
+    if os.environ.get("WORKBENCH_AGENT_LOCK_SCREENSHOT"):
+        locked = source / "non-git-lock" / ".workbench"
+        locked.mkdir(parents=True)
+        (locked.parent / "README.md").write_text("# Non-Git lock fixture\n", encoding="utf-8")
+        (locked / "agent.lock").write_text(json.dumps({
+            "task_id": "T261207-31", "executor": "Smoke", "started_at": datetime.now(CHINA).isoformat(),
+        }), encoding="utf-8")
     if os.environ.get("WORKBENCH_REVIEW_LAUNCH_SCREENSHOTS"):
         (project / "review-fixture.ps1").write_text(
             "Start-Sleep -Seconds 5\nWrite-Output 'Synthetic restart failure'\nexit 17\n",

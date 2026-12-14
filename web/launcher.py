@@ -5,6 +5,7 @@ import socket
 import sys
 import webbrowser
 from pathlib import Path
+from datetime import datetime
 from threading import Event, Thread
 from time import monotonic, sleep
 
@@ -12,6 +13,7 @@ import httpx
 import uvicorn
 
 from workbench.home import home as data_home, port_config, prepare as prepare_home
+from workbench.tasks import write_atomic
 
 from .app import ROOT, create_app, lifecycle_log
 
@@ -58,6 +60,29 @@ def already_running(url, launcher_id):
     return False
 
 
+class Lifecycle:
+    def __init__(self, path):
+        self.path = path
+        self.started = datetime.now().astimezone().isoformat(timespec="seconds")
+        try:
+            self.previous_exit = json.loads(path.read_text(encoding="utf-8"))["reason"]
+        except (OSError, ValueError, KeyError, TypeError):
+            self.previous_exit = "无上一轮退出记录"
+        self.reason = None
+        self.write("上一轮进程终止前未记录退出原因")
+
+    def write(self, reason):
+        try:
+            write_atomic(self.path, json.dumps({"pid": os.getpid(), "reason": reason}, ensure_ascii=False))
+        except OSError as error:
+            lifecycle_log(f"写入退出记录失败：{error}")
+
+    def __call__(self, reason):
+        if self.reason is None:
+            self.reason = reason
+            self.write(reason)
+
+
 def launch(root=ROOT, port=None, *, open_page=webbrowser.open, home=None):
     root = Path(root).resolve()
     home = Path(home) if home is not None else data_home()
@@ -82,7 +107,8 @@ def launch(root=ROOT, port=None, *, open_page=webbrowser.open, home=None):
         prepare(root, home)
         bound_port = listener.getsockname()[1]
         url = f"http://{HOST}:{bound_port}/"
-        app = create_app(root, on_exit=request_exit, launcher_id=launcher_id, home=home)
+        lifecycle = Lifecycle(home / "data" / "lifecycle.json")
+        app = create_app(root, on_exit=request_exit, launcher_id=launcher_id, home=home, lifecycle=lifecycle)
         server = uvicorn.Server(uvicorn.Config(app, host=HOST, port=bound_port, access_log=False))
         finished = Event()
 
@@ -101,8 +127,9 @@ def launch(root=ROOT, port=None, *, open_page=webbrowser.open, home=None):
             finished.set()
             if server._captured_signals:
                 lifecycle_log("收到结束信号")
-            elif not server.should_exit:
-                lifecycle_log("服务结束")
+                lifecycle("收到结束信号：" + ", ".join(map(str, server._captured_signals)))
+            lifecycle(lifecycle.reason or "服务循环结束")
+            lifecycle_log(f"服务结束（PID {os.getpid()}，{lifecycle.reason}）")
 
 
 if __name__ == "__main__":

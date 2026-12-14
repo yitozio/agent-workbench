@@ -41,7 +41,8 @@ if ($runtime -and $runtime.launcher_id -ne $expected) {
     throw "Port $port is used by a workbench started from another folder. Close it first, or set a different `"port`" in $configPath."
 }
 if ($Restart -and $runtime) {
-    Invoke-RestMethod "$base/api/exit" -Method Post -TimeoutSec 5 | Out-Null
+    $restartCommand = [uri]::EscapeDataString(("$PSCommandPath -Restart"))
+    Invoke-RestMethod "$base/api/exit?restart_pid=$PID&restart_command=$restartCommand" -Method Post -TimeoutSec 5 | Out-Null
     $deadline = (Get-Date).AddSeconds(20)
     do {
         Start-Sleep -Milliseconds 250
