@@ -69,8 +69,16 @@ async function main() {
           }
         };
         await verify("projects", ["来源", "状态"]);
-        await verify("board", ["项目状态", "任务状态"]);
-        await verify("todo", ["分类", "状态"]);
+        await page.goto(url + "/?filter-check=board#board");
+        const sidebar = page.locator("#board-sidebar");
+        for (const name of ["项目状态", "任务状态"]) {
+          const group = sidebar.getByRole("group", {name, exact: true});
+          const last = group.getByRole("checkbox").last();
+          await last.scrollIntoViewIfNeeded();
+          const rect = await last.boundingBox();
+          assert.ok(rect.y >= 0 && rect.y + rect.height <= viewport.height, JSON.stringify(rect));
+        }
+        await verify("todo", ["状态"]);
         await verify("workload", ["类型", "项目", "日历 / 待办列表"]);
         assert.deepEqual(errors, []);
       } finally {

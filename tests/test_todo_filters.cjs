@@ -6,6 +6,7 @@ const path = require("node:path");
 const scope = vm.createContext({
   document: {addEventListener() {}},
   window: {addEventListener() {}},
+  localStorage: {getItem: () => null},
   setInterval() {},
   readStored: (_, fallback) => fallback,
   state: {today: "2026-12-03"},
@@ -17,7 +18,6 @@ for (const name of ["multi-filter", "views", "todo-filters"]) {
 
 const entries = {
   list: [["a", "甲"], ["b", "乙"]],
-  category: [[null, "无分类"], ["work", "工作"]],
   status: [["overdue", "已过期"], ["today", "今天到期"], ["completed", "已完成"]],
 };
 const items = [
@@ -28,17 +28,15 @@ const items = [
 ];
 function query(overrides = {}, phrase = "") {
   return JSON.parse(JSON.stringify(scope.queryTodoFilters(items, {
-    list: [], category: [], status: [], ...overrides,
+    list: [], status: [], ...overrides,
   }, entries, phrase)));
 }
 const titles = result => result.rows.map(row => row.title);
 assert.deepEqual(titles(query({status: ["overdue", "today"]})), ["Alpha past", "Alpha today", "Beta today"]);
-assert.deepEqual(titles(query({category: [null]})), ["Alpha past", "Alpha closed", "Beta today"]);
-assert.deepEqual(titles(query({list: ["a"], category: [null], status: ["overdue", "today"]}, " ALPHA ")), ["Alpha past"]);
+assert.deepEqual(titles(query({list: ["a"], status: ["overdue", "today"]}, " ALPHA ")), ["Alpha past"]);
 for (const key of Object.keys(entries)) assert.deepEqual(titles(query({[key]: "none"})), []);
-const counts = query({list: ["a"], category: [null], status: ["overdue", "today"]}, "alpha");
-assert.deepEqual(counts.facets.list.map(option => option[3]), [1, 0]);
-assert.deepEqual(counts.facets.category.map(option => option[3]), [1, 0]);
+const counts = query({list: ["a"], status: ["overdue", "today"]}, "alpha");
+assert.deepEqual(counts.facets.list.map(option => option[3]), [1, 1]);
 assert.deepEqual(counts.facets.status.map(option => option[3]), [1, 0, 1]);
 assert.equal(counts.total, 4);
 assert.equal(counts.active, true);

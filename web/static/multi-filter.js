@@ -12,6 +12,14 @@ function normalizeMultiFilter(selection, keys) {
   return active.length === keys.length ? [] : active;
 }
 
+function changeFilterSelection(previous, keys, value, checked) {
+  if (value === "") return checked ? [] : "none";
+  const next = new Set(previous === "none" ? [] : previous.length ? previous : keys);
+  if (checked) next.add(value);
+  else next.delete(value);
+  return !next.size ? "none" : next.size === keys.length ? [] : [...next];
+}
+
 function positionMultiFilter(toggle, panel) {
   const gap = 4;
   const margin = 8;
@@ -107,14 +115,7 @@ function multiFilter(filters, key, label, entries, redraw, onOpen) {
     const box = input("checkbox");
     box.dataset.filterOption = String(index);
     box.addEventListener("change", () => {
-      const previous = filters[key];
-      const next = new Set(previous === "none" ? [] : previous.length ? previous : keys);
-      if (value === "") filters[key] = box.checked ? [] : "none";
-      else {
-        if (box.checked) next.add(value);
-        else next.delete(value);
-        filters[key] = !next.size ? "none" : next.size === keys.length ? [] : [...next];
-      }
+      filters[key] = changeFilterSelection(filters[key], keys, value, box.checked);
       const focused = document.activeElement === box;
       const scrollTop = panel.scrollTop;
       update();

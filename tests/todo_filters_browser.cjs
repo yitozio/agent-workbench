@@ -3,6 +3,56 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const {chromium} = require(process.env.WORKBENCH_PLAYWRIGHT || process.env.TODO_FILTER_PLAYWRIGHT || "playwright");
 
+// Top bar: one Outlook split button (body syncs, ▾ menu has the rest), no 新建, 退出 is the danger style.
+async function checkTopbar(page, shots) {
+  const bar = page.locator(".top-actions");
+  const names = await bar.locator("button:visible").evaluateAll(nodes => nodes.map(node => node.id));
+  assert.deepEqual(names, ["open-sync", "outlook-menu", "exit-app"]);
+  assert.equal(await page.locator("[data-outlook-action], #new-item, #pull-now, #auto-pull-minutes").count(), 0);
+  assert.ok(await page.locator("#exit-app.danger").count());
+  const menu = page.locator(".context-menu");
+  await page.locator("#outlook-menu").focus();
+  await page.keyboard.press("Enter");
+  await menu.waitFor();
+  await page.keyboard.press("ArrowDown");
+  assert.equal(await menu.locator(":focus").textContent(), "仅拉取");
+  const labels = () => menu.locator("button").allTextContents();
+  const shown = await labels();
+  for (const label of ["同步（先拉取再推送）", "仅拉取", "仅推送…", "打开 Outlook 面板…"]) {
+    assert.ok(shown.includes(label), label);
+  }
+  assert.ok(shown.some(label => label.includes("每 30 分钟")));
+  for (const name of ["同步（先拉取再推送）", "仅拉取", "仅推送…"]) {
+    assert.equal(await menu.getByRole("menuitem", {name}).isDisabled(), false, name);
+  }
+  await page.waitForTimeout(300);
+  if (shots) await page.screenshot({path: path.join(shots, "topbar-menu.png"), clip: {x: 0, y: 0, width: 1440, height: 420}});
+  await menu.getByRole("menuitemradio", {name: /每 30 分钟/}).click();
+  assert.equal(await page.evaluate(() => localStorage.getItem("auto-pull-minutes")), "30");
+  await page.reload();
+  await page.locator("#outlook-menu").click();
+  assert.ok((await labels()).some(label => label.startsWith("✓ ") && label.includes("每 30 分钟")));
+  await page.keyboard.press("Escape");
+  assert.equal(await menu.count(), 0);
+  await page.locator("#outlook-split").click({button: "right"});
+  await menu.waitFor();
+  await page.mouse.click(5, 300);
+  assert.equal(await menu.count(), 0);
+  await page.evaluate(() => localStorage.removeItem("auto-pull-minutes"));
+  const sync = page.waitForResponse(response => response.url().endsWith("/api/outlook/job/pull?sync=true"));
+  await page.locator("#open-sync").click();
+  assert.equal((await sync).status(), 202);
+  await page.getByRole("dialog", {name: "推送差异预览"}).waitFor();
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => document.querySelector("#open-sync").title.includes("上次拉取"));
+  await page.locator('[data-view="calendar"]').first().click();
+  assert.equal(await page.getByRole("button", {name: "立即拉取"}).count(), 0);
+  await page.locator('[data-view="todo"]').first().click();
+  await page.locator("#new-todo").click();
+  await page.locator("#item-dialog[open]").getByRole("radio", {name: "待办", checked: true}).waitFor();
+  await page.keyboard.press("Escape");
+}
+
 async function main() {
   const browser = await chromium.launch({channel: process.env.WORKBENCH_BROWSER || "msedge"});
   try {
@@ -13,6 +63,7 @@ async function main() {
     const url = "http://127.0.0.1:18769";
     const pull = await page.request.post(url + "/api/outlook/pull");
     assert.ok(pull.ok(), await pull.text());
+    await page.addInitScript(() => localStorage.setItem("todo-filter-category", JSON.stringify(["旧分类"])));
     await page.goto(url + "/#todo");
     const toolbar = page.locator("#filters");
     const pill = (label, area = toolbar) => area.getByRole("button", {name: new RegExp("^" + label + "：")});
@@ -30,12 +81,11 @@ async function main() {
     const visibleControls = () => toolbar.locator("button:visible, input:visible, select:visible")
       .evaluateAll(nodes => nodes.map(node => node.id || node.textContent));
     assert.deepEqual(await visibleControls(), [
-      "filter-text", "分类：全部", "状态：全部", "todo-calendar-suggest", "open-categories",
-      "quick-open", "pull-now", "auto-pull-minutes",
+      "filter-text", "状态：全部", "new-todo", "todo-calendar-suggest", "quick-open",
     ]);
     const search = await toolbar.locator("#item-search").boundingBox();
     assert.ok(search.width >= 160 && search.width <= 200);
-    assert.ok(search.x < (await pill("分类").boundingBox()).x);
+    assert.ok(search.x < (await pill("状态").boundingBox()).x);
     const dotColor = dot => dot.evaluate(node => getComputedStyle(node).backgroundColor);
     const assertPanelDots = label => panel(label).locator("label").evaluateAll(options => {
       if (options.length < 2 || options[0].querySelector(".dot")) throw new Error("Invalid 全部 option");
@@ -52,15 +102,7 @@ async function main() {
     assert.equal(await dotColor(secondRow.locator(".dot")), await dotColor(
       page.locator("#todo-items .todo-list-name").filter({hasText: "第二清单"}).locator(".dot")));
     if (shots) await page.screenshot({path: path.join(shots, "todo-sidebar.png")});
-    await pill("分类").click();
-    await option("分类", "无分类 4$").waitFor();
-    await assertPanelDots("分类");
-    assert.equal(await dotColor(panel("分类").locator("label").filter({hasText: "工作"}).locator(".dot")),
-      "rgb(231, 72, 86)");
-    const tag = page.locator(".todo-category-tag").filter({hasText: "工作"});
-    assert.equal(await tag.evaluate(node => node.style.getPropertyValue("--category-color").trim()), "#e74856");
-    await page.locator("#filter-text").click();
-    await panel("分类").waitFor({state: "hidden"});
+    assert.equal(await page.locator("#todo-items .todo-category-tag").count(), 0);
 
     await pill("状态").click();
     await assertPanelDots("状态");
@@ -72,11 +114,7 @@ async function main() {
     assert.equal(await page.locator("#filter-text").evaluate(node => getComputedStyle(node).backgroundColor),
       "rgba(0, 0, 0, 0)");
     await page.emulateMedia({colorScheme: "dark"});
-    for (const label of ["状态", "分类"]) {
-      if (label !== "状态") await pill(label).click();
-      await assertPanelDots(label);
-    }
-    await pill("状态").click();
+    await assertPanelDots("状态");
     await page.emulateMedia({colorScheme: "light"});
     await page.keyboard.press("Escape");
     await panel("状态").waitFor({state: "hidden"});
@@ -123,22 +161,17 @@ async function main() {
 
     await page.locator('[data-view="board"]').first().click();
     async function verifyBoardFilter(label, key) {
-      const board = page.locator("#board-filters");
-      const button = pill(label, board);
-      await button.click();
-      const all = option(label, "全部$");
-      await all.waitFor();
-      const before = await all.isChecked();
-      await all.click();
-      assert.equal(await all.isChecked(), !before);
-      if (await all.isChecked()) await all.click();
-      const choice = panel(label).locator("label").nth(1);
-      await choice.click();
-      assert.equal(await button.locator(".dot").count(), 1);
-      assert.equal(await dotColor(button.locator(".dot")), await dotColor(choice.locator(".dot")));
-      assert.ok(await page.evaluate(storageKey => localStorage.getItem(storageKey), key));
-      await page.keyboard.press("Escape");
-      await panel(label).waitFor({state: "hidden"});
+      const group = page.locator("#board-sidebar").getByRole("group", {name: label});
+      const all = group.getByRole("checkbox", {name: "全选", exact: true});
+      await all.check();
+      await all.uncheck();
+      assert.equal(await page.evaluate(storageKey => localStorage.getItem(storageKey), key), '"none"');
+      const choice = group.getByRole("checkbox").nth(1);
+      await choice.check();
+      assert.equal(await choice.isChecked(), true);
+      assert.deepEqual(JSON.parse(await page.evaluate(storageKey => localStorage.getItem(storageKey), key)),
+        [await choice.inputValue()]);
+      assert.equal(await all.evaluate(box => box.indeterminate), true);
     }
     await verifyBoardFilter("项目状态", "wb-board-project-filter");
     await verifyBoardFilter("任务状态", "wb-board-task-filter");
@@ -185,14 +218,18 @@ async function main() {
     } finally {
       await compact.close();
     }
-    await page.locator("#filter-category").waitFor();
+    assert.equal(await page.locator("#filter-category").count(), 0);
     assert.equal(await toolbar.locator("#todo-filters").isVisible(), false);
     assert.equal(await toolbar.getByRole("button", {name: /^日历 ·/}).count(), 0);
-    await toolbar.locator("#open-categories").waitFor();
+    assert.equal(await toolbar.locator("#open-categories").count(), 0);
     await page.locator('[data-view="contacts"]').first().click();
     await page.locator("#filter-contact-query").waitFor();
     assert.deepEqual(await visibleControls(), ["filter-contact-folder", "filter-contact-query"]);
     assert.equal(await page.locator(".view-sidebar:visible").count(), 0);
+    await page.locator("#new-contact").click();
+    await page.locator("#drawer").getByRole("heading", {name: "新建联系人"}).waitFor();
+    await page.locator("#drawer").getByRole("button", {name: "关闭编辑"}).click();
+    await checkTopbar(page, shots);
     assert.deepEqual(errors, []);
     console.log("Edge calendar and todo sidebars, board filters and contacts regression passed");
   } finally {

@@ -5,7 +5,7 @@ from datetime import date, datetime, time
 
 import pandas as pd
 
-from .models import container_for, event_times, fingerprint, normalize
+from .models import CONTAINER_LABELS, container_for, event_times, fingerprint, normalize
 from .store import list_items, metadata, new_item, record_undo
 
 COLUMNS = {
@@ -68,7 +68,7 @@ def resolve_kind(value):
             raise ValueError("类型应为事件或待办")
 
 
-def prepare(db, rows):
+def prepare(db, rows, *, quick_allow=None):
     catalog = metadata(db)
     categories = {row["name"] for row in catalog["categories"]} | set(catalog["pending_categories"])
     seen = set()
@@ -103,14 +103,24 @@ def prepare(db, rows):
             name = cell(row.get("container"))
             options = catalog["calendars" if kind == "event" else "todo_lists"]
             matches = [option for option in options if option["name"] == name]
+            if quick_allow is not None:
+                by_id = [option for option in options if option["id"] == name]
+                if by_id:
+                    matches = by_id
             if name and len(matches) != 1:
                 raise ValueError(f"目标「{name}」重名，请在表格中选择" if matches else
                                  f"找不到「{name}」，请在 Outlook 新建后拉取")
+            target_id = matches[0]["id"] if matches else ""
+            if quick_allow is not None:
+                target = container_for(kind, target_id, catalog)
+                allowed = quick_allow[kind]
+                if target.get("writable") is False or (allowed and target["id"] not in allowed):
+                    raise ValueError(f"该{CONTAINER_LABELS[kind]}不可写入")
             tags = list(dict.fromkeys(tag.strip() for tag in
                                       re.split(r"[,，、;；]", cell(row.get("categories")))
                                       if tag.strip()))
             item = dict(
-                kind=kind, container_id=matches[0]["id"] if matches else "",
+                kind=kind, container_id=target_id,
                 title=result["title"], location=cell(row.get("location")),
                 notes=cell(row.get("notes")), categories=tags,
             )
