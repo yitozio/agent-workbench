@@ -127,7 +127,8 @@ async function selectProject(page, name) {
   await shot(page, "calendar");
 
   // Outlook 同步
-  await page.locator("#open-sync").click();
+  await page.locator("#outlook-menu").click();
+  await page.getByRole("menuitem", {name: "打开 Outlook 面板…"}).click();
   await page.waitForTimeout(1200);
   await shot(page, "outlook");
   await browser.close();

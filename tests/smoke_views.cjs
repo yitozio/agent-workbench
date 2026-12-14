@@ -1,6 +1,6 @@
 const {chromium}=require(process.env.WORKBENCH_PLAYWRIGHT || "playwright");
 const assert=require("node:assert/strict");
-const {join}=require("node:path");
+const {dirname, join}=require("node:path");
 
 async function assertStyledButtons(page) {
   const defaults = await page.locator("button:visible").evaluateAll(buttons =>
@@ -134,6 +134,7 @@ async function verifyDragScroll(browser, url) {
     const groups = page.locator(".board-group");
     await groups.nth(24).waitFor({state: "attached"});
     assert.ok(await page.evaluate(() => document.scrollingElement.scrollHeight > innerHeight * 2));
+    const projectCount = await groups.locator(".project-card").count();
     const order = () => groups.locator(".board-group-path").allTextContents();
     const before = await order();
     const handle = await groups.first().locator(".group-handle").boundingBox();
@@ -182,7 +183,7 @@ async function verifyDragScroll(browser, url) {
 
     await title.click({button: "right"});
     await page.getByText("展开全部分组", {exact: true}).click();
-    assert.equal(await groups.locator(".project-card").count(), 25);
+    assert.equal(await groups.locator(".project-card").count(), projectCount);
     await page.getByRole("button", {name: "折叠全部分组", exact: true}).click();
     assert.equal(await groups.locator(".project-card").count(), 0);
     const collapsedOrder = await order();
@@ -198,7 +199,7 @@ async function verifyDragScroll(browser, url) {
     assert.deepEqual(await order(), reorderedLayout.group_order);
     assert.equal(await groups.locator(".project-card").count(), 0);
     await page.getByRole("button", {name: "展开全部分组", exact: true}).click();
-    assert.equal(await groups.locator(".project-card").count(), 25);
+    assert.equal(await groups.locator(".project-card").count(), projectCount);
 
     await page.getByRole("radio", {name: "按任务状态", exact: true}).click();
     const statusGroups = page.locator(".board-cross-group");
@@ -422,9 +423,22 @@ async function verifyCalendarSuggestions(browser, url, folder) {
     for (const name of ["并入已有", "合成", "新建"]) {
       await dialog.getByRole("heading", {name, exact: true}).waitFor();
     }
-    await report("suggestions");
+    assert.equal(await dialog.getByRole("checkbox", {checked: true}).count(), 0);
+    assert.equal(await dialog.getByRole("button", {name: "写入日历（0）"}).isDisabled(), true);
+    const toolbar = dialog.locator(".calendar-suggest-options");
+    const firstGroup = dialog.getByRole("heading", {name: "并入已有", exact: true});
+    for (const width of [1280, 390]) {
+      await page.setViewportSize({width, height: 900});
+      const tools = await toolbar.boundingBox();
+      const group = await firstGroup.boundingBox();
+      assert.ok(tools.y + tools.height <= group.y);
+      if (width === 1280) assert.equal(await dialog.evaluate(node => node.offsetWidth), 1080);
+    }
+    await page.setViewportSize({width: 1280, height: 900});
+    assert.ok((await dialog.locator(".ios-row-main").first().boundingBox()).height < 48);
+    await report("suggestions-compact");
     await assertStyledButtons(page);
-    const row = dialog.locator(".calendar-suggest-row").filter({hasText: mergeTitle});
+    const row = dialog.locator(".calendar-suggest-row").filter({has: page.getByRole("button", {name: "调整 " + mergeTitle})});
     await row.getByRole("button", {name: "调整 " + mergeTitle}).click();
     await row.getByRole("button", {name: "每条新建一条日程"}).click();
     await row.getByRole("textbox", {name: "标题"}).waitFor();
@@ -432,16 +446,15 @@ async function verifyCalendarSuggestions(browser, url, folder) {
     await row.getByRole("button", {name: "并入已有日程"}).click();
     await row.getByRole("radio", {name: /校对实验方案会议/}).check();
     await row.getByRole("button", {name: "应用修改"}).click();
-    await dialog.getByRole("checkbox", {name: "选择 " + skippedTitle}).uncheck();
+    await dialog.getByRole("heading", {name: "合成", exact: true}).locator("..").getByRole("button", {name: "全选", exact: true}).click();
     await dialog.getByRole("status").getByText("已选 3 条", {exact: true}).waitFor();
     const write = dialog.getByRole("button", {name: "写入日历（3）"});
     await write.click();
-    await dialog.waitFor({state: "hidden"});
+    await dialog.getByRole("button", {name: "写入日历（0）"}).waitFor();
     await assertCount(1);
     const saved = Object.values((await (await page.request.get(url + "/api/state")).json()).calendar_records);
     assert.deepEqual(saved.map(row => row.method).sort(), ["combined", "combined", "merged"]);
 
-    await open();
     const skipped = dialog.locator(".calendar-suggest-row").filter({hasText: skippedTitle});
     await skipped.hover();
     const ignore = skipped.getByRole("button", {name: "忽略 " + skippedTitle});
@@ -454,7 +467,7 @@ async function verifyCalendarSuggestions(browser, url, folder) {
     await report("ignored");
     await dialog.getByRole("button", {name: "恢复 " + skippedTitle}).click();
     await dialog.getByRole("checkbox", {name: "选择 " + skippedTitle}).waitFor();
-    await dialog.getByRole("button", {name: "取消", exact: true}).click();
+    await dialog.getByRole("button", {name: "完成", exact: true}).click();
     await assertCount(1);
 
     await page.locator('.nav[data-view="board"]').click();
@@ -848,9 +861,90 @@ async function verifyScheduleTodo(browser, url) {
     const screenshot = process.env.WORKBENCH_TODO_SCHEDULE_SCREENSHOT;
     if (screenshot) await page.screenshot({path: screenshot});
     await row.click({button: "right"});
-    await page.getByRole("menuitem", {name: "打开日程"}).waitFor();
+    await page.getByRole("menuitem", {name: "打开日程"}).click();
+    const itemDialog = page.locator("#item-dialog");
+    await itemDialog.getByRole("button", {name: "来自待办：" + todo.title}).waitFor();
+    if (process.env.WORKBENCH_SCHEDULE_LINK_SCREENSHOT) await page.screenshot({path: process.env.WORKBENCH_SCHEDULE_LINK_SCREENSHOT});
+    await itemDialog.getByRole("button", {name: "来自待办：" + todo.title}).click();
+    await itemDialog.getByRole("textbox", {name: "标题"}).waitFor();
+    await page.keyboard.press("Escape");
+    await itemDialog.waitFor({state: "hidden"});
+    await row.click({button: "right"});
     await page.getByRole("menuitem", {name: "取消安排"}).click();
     await row.getByText(/已排入/).waitFor({state: "hidden"});
+  } finally {
+    await page.close();
+  }
+}
+
+async function verifyPushPreview(browser, url) {
+  const page = await browser.newPage({baseURL: url});
+  try {
+    const created = await page.request.post("/api/items", {data: {kind: "todo", title: "预览标题", notes: "新备注"}});
+    assert.ok(created.ok(), await created.text());
+    const item = await created.json();
+    await page.goto("/#todo");
+    await page.waitForFunction(() => Boolean(state?.items.length));
+    const payloads = [];
+    await page.route("**/api/outlook/job/push", async route => {
+      payloads.push(route.request().postDataJSON());
+      await route.fulfill({json: {id: "preview-fixture", kind: "push", status: "queued"}});
+    });
+    await page.evaluate(item => {
+      const after = {...item, sync_state: "modified"};
+      const before = {...after, title: "原始标题", notes: "旧备注"};
+      openPush({token: "fixture-34", deletes: 0, categories: [], rows: [{item: after, before, after, operation: "update"}]});
+    }, item);
+    const dialog = page.getByRole("dialog", {name: "推送差异预览"});
+    const group = dialog.locator(".ios-group").filter({has: page.getByRole("heading", {name: "修改", exact: true})});
+    await group.getByText("1 条", {exact: true}).waitFor();
+    assert.doesNotMatch(await dialog.innerText(), /\bnull\b/);
+    const row = group.locator(".pending-grouped-row");
+    await row.getByRole("button", {name: "修改", exact: true}).click();
+    await row.locator(".preview-old").getByText("旧备注", {exact: true}).waitFor();
+    await row.locator(".preview-new").getByText("新备注", {exact: true}).waitFor();
+    await row.hover();
+    assert.equal(await row.locator(".ios-row-actions").evaluate(node => getComputedStyle(node).opacity), "1");
+    const screenshot = process.env.WORKBENCH_PUSH_PREVIEW_SCREENSHOT;
+    if (screenshot) await page.screenshot({path: screenshot, animations: "disabled"});
+    await dialog.getByRole("button", {name: "推送 1 条"}).click();
+    await dialog.waitFor({state: "hidden"});
+    assert.deepEqual(payloads, [{token: "fixture-34", confirmation: ""}]);
+    console.log("Grouped push preview and token OK");
+  } finally {
+    await page.close();
+  }
+}
+
+async function verifySyncRisk(browser, url) {
+  const page = await browser.newPage({baseURL: url});
+  try {
+    await page.addInitScript(() => localStorage.setItem("auto-pull-minutes", "0"));
+    await page.goto("/#todo");
+    await page.waitForFunction(() => state?.configured);
+    const pull = await page.request.post("/api/outlook/pull");
+    assert.ok(pull.ok(), await pull.text());
+    const response = await page.request.post("/api/items", {
+      data: {kind: "todo", title: "同步风险验证"},
+    });
+    assert.ok(response.ok(), await response.text());
+    const item = await response.json();
+    const planned = await (await page.request.post("/api/outlook/preview")).json();
+    assert.equal(planned.safe, true, JSON.stringify(planned.risks));
+    await page.evaluate(() => outlookAction("sync"));
+    const dialog = page.getByRole("dialog", {name: "推送差异预览"});
+    await page.locator("#toast").getByText(/拉取 .*条 · 已推送/).waitFor();
+    assert.equal(await dialog.isVisible(), false);
+    await page.request.post("/api/bulk", {data: {ids: [item.local_id], action: "delete"}});
+    await page.evaluate(() => outlookAction("sync"));
+    await dialog.getByText("需要确认 · 含 1 条删除").waitFor();
+    if (process.env.WORKBENCH_SYNC_RISK_SCREENSHOT) {
+      await page.screenshot({path: process.env.WORKBENCH_SYNC_RISK_SCREENSHOT, animations: "disabled"});
+    }
+    await page.locator("#close-dialog").click();
+    await page.evaluate(() => outlookAction("push"));
+    await dialog.getByRole("button", {name: "推送 1 条"}).waitFor();
+    console.log("Safe and risky Outlook sync flows OK");
   } finally {
     await page.close();
   }
@@ -867,11 +961,21 @@ async function verifyCalendarCompletionShelf(browser, url) {
     const toggle = page.locator("#calendar-completions-toggle");
     const shelfItem = page.locator(".calendar-completion").filter({hasText: title});
     await page.waitForFunction(() => /已完成 · \d+/.test(document.querySelector("#calendar-completions-toggle").textContent));
-    assert.equal(await shelfItem.count(), 0);
+    const right = page.locator("#calendar-completions-panel");
+    const left = page.locator("#calendar-sidebar");
+    assert.equal(await shelfItem.isVisible(), false);
     await toggle.click();
     await shelfItem.waitFor();
+    const workspace = await page.locator(".workspace").boundingBox();
+    for (const rail of [left, right]) {
+      const bounds = await rail.boundingBox();
+      assert.ok(Math.abs(bounds.height - workspace.height) <= 1);
+      assert.notEqual(await rail.evaluate(node => getComputedStyle(node).position), "fixed");
+    }
+    await page.reload();
+    await shelfItem.waitFor();
     await page.locator("#calendar-grid").evaluate(async grid => {
-      grid.scrollTop = 8 * 56;
+      grid.scrollTop = grid.querySelector(".calendar-time-column").offsetHeight * 8 / 24;
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     });
     const column = page.locator(".day.today .calendar-time-column");
@@ -879,16 +983,22 @@ async function verifyCalendarCompletionShelf(browser, url) {
     const chip = await shelfItem.boundingBox();
     await page.mouse.move(chip.x + 8, chip.y + 8);
     await page.mouse.down();
-    await page.mouse.move(slot.x + 12, slot.y + 10.05 * 56, {steps: 10});
+    await page.mouse.move(slot.x + 12, slot.y + slot.height * 10.05 / 24, {steps: 10});
     await page.mouse.up();
     await shelfItem.waitFor({state: "hidden"});
     const {records} = await (await page.request.get("/api/calendar-records")).json();
     assert.match(records["todo:" + item.local_id].start_at, /T10:00:00$/);
+    await page.locator("#toast").getByText("已写入本地日历 1 条", {exact: true}).waitFor();
+    await page.waitForLoadState("networkidle");
     const ignore = page.locator(".calendar-completion").filter({hasText: "备份原始读数"});
+    await ignore.scrollIntoViewIfNeeded();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     await ignore.click({button: "right"});
-    await page.getByRole("menuitem", {name: "忽略", exact: true}).click();
+    await page.getByRole("menuitem", {name: "忽略", exact: true}).press("Enter");
     await ignore.waitFor({state: "hidden"});
+    await page.waitForLoadState("networkidle");
     await page.locator("#calendar-completions-ignored").click();
+    await page.getByRole("menuitem", {name: "已忽略…"}).press("Enter");
     await page.getByRole("button", {name: "恢复 备份原始读数"}).click();
     await page.getByText("没有已忽略的事项", {exact: true}).waitFor();
     await page.getByRole("button", {name: "关闭", exact: true}).click();
@@ -903,10 +1013,664 @@ async function verifyCalendarCompletionShelf(browser, url) {
   }
 }
 
+async function verifyTaskOrder(browser, url) {
+  const page = await browser.newPage({baseURL: url, permissions: ["clipboard-read", "clipboard-write"]});
+  try {
+    const {projects} = await (await page.request.get("/api/projects")).json();
+    const project = projects.find(entry => entry.name === "smoke");
+    const create = async (title, depends = "") => {
+      const response = await page.request.post("/api/projects/" + project.id + "/tasks", {data: {title, depends, goal: "验证"}});
+      assert.ok(response.ok(), await response.text());
+      return response.json();
+    };
+    const first = await create("任务排序前置");
+    const second = await create("任务排序后置", first.id);
+    const third = await create("任务排序独立");
+    const fourth = await create("任务排序跨状态");
+    assert.ok((await page.request.post("/api/tasks/action", {data: {project_id: project.id, task_id: fourth.id, action: "approve"}})).ok());
+    const row = title => page.locator(".task-row:visible").filter({hasText: title});
+    const drag = async (source, target, after = false, handleSelector = ".task-row-title", checkIndicators = false) => {
+      const targetRow = row(target.title);
+      const sourceRow = row(source.title);
+      await sourceRow.scrollIntoViewIfNeeded();
+      const rect = await targetRow.boundingBox();
+      assert.equal(await sourceRow.locator(".task-drag-handle").count(), 0);
+      assert.equal(await sourceRow.getAttribute("draggable"), null);
+      assert.equal(await sourceRow.locator(".task-row-title").getAttribute("draggable"), "true");
+      assert.equal(await sourceRow.locator(".task-row-status").getAttribute("draggable"), "true");
+      const handle = sourceRow.locator(handleSelector);
+      const handleBox = await handle.boundingBox();
+      assert.equal(await handle.evaluate(node => getComputedStyle(node).cursor), "grab");
+      await page.mouse.move(handleBox.x + handleBox.width / 2, handleBox.y + handleBox.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(rect.x + 145, rect.y + (after ? rect.height - 4 : 4), {steps: 10});
+      if (checkIndicators || (source.id === third.id && target.id === first.id)) {
+        await sourceRow.locator("xpath=self::*[contains(@class, 'dragging')]").waitFor();
+        await targetRow.locator(after ? "xpath=self::*[contains(@class, 'drop-after')]" : "xpath=self::*[contains(@class, 'drop-before')]").waitFor();
+        await page.locator(".task-drop-zone").first().waitFor();
+        assert.ok(parseFloat(await sourceRow.evaluate(node => getComputedStyle(node).opacity)) < 0.9);
+        assert.notEqual(await targetRow.evaluate(node => getComputedStyle(node).boxShadow), "none");
+        if (source.id === third.id && target.id === first.id && process.env.WORKBENCH_TASK_ORDER_SCREENSHOT) {
+          await page.screenshot({path:process.env.WORKBENCH_TASK_ORDER_SCREENSHOT});
+        }
+      } else {
+        await page.waitForTimeout(100);
+      }
+      await page.mouse.up();
+      assert.equal(await page.locator(".task-row.dragging, .task-row.drop-before, .task-row.drop-after, .task-drop-zone").count(), 0);
+      assert.equal(await sourceRow.getAttribute("draggable"), null);
+    };
+    const before = async (a, b) =>
+      assert.ok((await row(a.title).boundingBox()).y < (await row(b.title).boundingBox()).y);
+    const sort = page.getByRole("radiogroup", {name: "任务排序"});
+    const byStatus = sort.getByRole("radio", {name: "按状态"});
+    const manual = sort.getByRole("radio", {name: "手动"});
+    await page.goto("/#board");
+    await row(first.title).waitFor();
+    assert.equal(await byStatus.getAttribute("aria-checked"), "true");
+    await before(fourth, third);
+    await drag(third, first);
+    await page.locator("#toast").getByText("已保存任务顺序").waitFor();
+    await page.reload();
+    await row(first.title).waitFor();
+    assert.equal(await byStatus.getAttribute("aria-checked"), "true");
+    await before(third, first);
+    await drag(fourth, first, true);
+    await page.locator("#toast").getByText("已保存任务顺序").waitFor();
+    assert.equal(await manual.getAttribute("aria-checked"), "true");
+    await before(first, fourth);
+    await byStatus.click();
+    await before(fourth, first);
+    await manual.click();
+    await before(first, fourth);
+    await page.reload();
+    await row(first.title).waitFor();
+    assert.equal(await manual.getAttribute("aria-checked"), "true");
+    await before(first, fourth);
+    const grouping = page.getByRole("radiogroup", {name: "项目分组"});
+    await grouping.getByRole("radio", {name: "按任务状态"}).click();
+    assert.equal(await manual.isDisabled(), true);
+    await grouping.getByRole("radio", {name: "不分组"}).click();
+    assert.equal(await manual.isEnabled(), true);
+    if (process.env.WORKBENCH_TASK_ORDER_SCREENSHOT) {
+      await page.screenshot({path:join(dirname(process.env.WORKBENCH_TASK_ORDER_SCREENSHOT), "task-sort-mode.png")});
+    }
+    await drag(second, first, false, ".task-row-status");
+    await page.locator("#toast").getByText(second.id + " 依赖 " + first.id + "，必须排在它之后").waitFor();
+    // Marquee selection from the blank space to the right of the task title inside a task row.
+    const firstTitleBox = await row(first.title).locator(".task-row-title").boundingBox();
+    const firstDetailBox = await row(first.title).locator(".todo-detail").boundingBox();
+    const thirdRowBox = await row(third.title).boundingBox();
+    assert.ok(firstDetailBox.x + firstDetailBox.width - (firstTitleBox.x + firstTitleBox.width) > 40);
+    assert.notEqual(await row(first.title).evaluate(node => getComputedStyle(node).cursor), "grab");
+    await page.mouse.move(firstTitleBox.x + firstTitleBox.width + 24, firstTitleBox.y + firstTitleBox.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(firstTitleBox.x + firstTitleBox.width + 40, thirdRowBox.y + thirdRowBox.height - 4, {steps: 8});
+    await page.locator(".task-marquee").waitFor();
+    if (process.env.WORKBENCH_TASK_ORDER_SCREENSHOT) {
+      await page.screenshot({path:join(dirname(process.env.WORKBENCH_TASK_ORDER_SCREENSHOT), "direct-task-rows.png")});
+    }
+    await page.mouse.up();
+    assert.equal(await row(first.title).evaluate(node => node.classList.contains("picked")), true);
+    assert.equal(await row(third.title).evaluate(node => node.classList.contains("picked")), true);
+    await page.keyboard.press("Escape");
+    await page.locator("#toast").getByText(second.id + " 依赖 " + first.id + "，必须排在它之后").waitFor();
+    const number = row(first.title).locator(".task-number");
+    assert.equal(await number.evaluate(node => getComputedStyle(node).userSelect), "text");
+    await number.dblclick();
+    assert.equal(await page.evaluate(() => getSelection().toString()), first.id);
+    await number.click({button: "right"});
+    await page.getByRole("menuitem", {name: "复制编号"}).click();
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), first.id);
+    await page.evaluate(() => getSelection().removeAllRanges());
+    await row(first.title).getByText(first.title, {exact: true}).click();
+    await page.getByRole("button", {name: "复制任务编号 " + first.id}).waitFor();
+    await page.goto("/#home");
+    await page.reload();
+    await page.locator("#home-view .task-row").filter({hasText: third.title}).waitFor();
+    await drag(third, second, true, ".task-row-title", true);
+    await page.locator("#toast").getByText("已保存任务顺序").waitFor();
+    await before(second, third);
+    const other = projects.find(entry => entry.id !== project.id);
+    const activate = await page.request.post("/api/projects", {data: {ids: [other.id], status: "active"}});
+    assert.ok(activate.ok());
+    const created = await page.request.post("/api/projects/" + other.id + "/tasks", {data: {title: "跨项目排序用任务"}});
+    assert.ok(created.ok());
+    const cross = await created.json();
+    await page.reload();
+    await row(cross.title).waitFor();
+    await drag(cross, first);
+    await page.locator("#toast").getByText("已保存任务顺序").waitFor();
+    await page.reload();
+    await row(first.title).waitFor();
+    await before(cross, first);
+    console.log("Board and Today task order, dependency and task number OK");
+  } finally {
+    await page.close();
+  }
+}
+
+async function verifyDependencyMarkers(browser, url) {
+  const page = await browser.newPage();
+  try {
+    const {projects} = await (await page.request.get(url + "/api/projects")).json();
+    const project = projects.find(entry => entry.name === "smoke");
+    const activated = await page.request.post(url + "/api/projects", {data: {ids: [project.id], status: "active"}});
+    assert.ok(activated.ok(), await activated.text());
+    await page.goto(url + "/#board");
+    await page.locator("#board-view .board-rows").first().waitFor();
+    await page.evaluate(() => {
+      const id = "T261208-99";
+      const project_id = "marker-fixture";
+      const dependencies = [1, 2, 3, 4, 5].map(number => ({
+        id: "T261208-0" + number, title: "前置任务 " + number, status: "queued", label: "已派发",
+      }));
+      const group = el("ul", {class: "board-rows"});
+      function fixtureRow(key, title, markers) {
+        return el("li", {class: "todo-row wb-todo task-row", "data-key": key, tabindex: "0"},
+          el("div", {class: "todo-detail"}, title), el("span", {class: "todo-meta task-row-id"}, markers));
+      }
+      for (const dependency of dependencies) {
+        group.append(fixtureRow(boardItemKey("task", {...dependency, project_id}), dependency.title));
+      }
+      group.append(fixtureRow("two", "两个依赖", taskDependencyMarkers({id, project_id, dependencies: dependencies.slice(0, 2)})),
+        fixtureRow("five", "五个依赖", taskDependencyMarkers({id, project_id, dependencies})));
+      $("board-view").prepend(group);
+    });
+    const two = page.locator('[data-key="two"]');
+    const five = page.locator('[data-key="five"]');
+    assert.equal(await two.locator(".task-dependency-marker").count(), 2);
+    assert.equal(await five.locator(".task-dependency-marker").count(), 4);
+    assert.equal(await five.getByText("+2", {exact: true}).count(), 1);
+    assert.equal((await two.boundingBox()).height, (await five.boundingBox()).height);
+    await two.locator(".task-dependency-marker").nth(1).click();
+    await page.locator(".task-created-highlight").getByText("前置任务 2", {exact: true}).waitFor();
+    const screenshot = process.env.WORKBENCH_DEPENDENCY_SCREENSHOT;
+    if (screenshot) await page.screenshot({path: screenshot, animations: "disabled"});
+    console.log("Dependency markers OK");
+  } finally {
+    await page.close();
+  }
+}
+
+async function verifyProjectGitBadges(browser, url) {
+  const page = await browser.newPage({baseURL: url});
+  try {
+    const {projects} = await (await page.request.get("/api/projects")).json();
+    const project = projects.find(entry => entry.name === "smoke");
+    assert.ok(project);
+    const activate = await page.request.post("/api/projects", {data: {ids: [project.id], status: "active"}});
+    assert.ok(activate.ok(), await activate.text());
+    await page.goto("/#projects");
+    const row = page.locator(".mac-row").filter({hasText: "smoke"});
+    const badge = row.locator(".project-git-badge").first();
+    await badge.waitFor();
+    assert.equal(await page.locator("#projects-review-flow").count(), 0);
+    if (!project.git) {
+      assert.equal(await badge.textContent(), "非 git");
+      await row.getByRole("button", {name: "初始化 Git 仓库…"}).first().click();
+      await page.getByRole("dialog").getByText("从 main 创建 dev 并切换").waitFor();
+      await page.getByRole("dialog").getByRole("button", {name: "取消"}).click();
+    }
+    const screenshot = process.env.WORKBENCH_PROJECT_GIT_SCREENSHOT;
+    if (screenshot) await page.screenshot({path: screenshot, animations: "disabled"});
+    await page.locator('.nav[data-view="board"]').click();
+    await page.locator(".project-head .project-git-badge").first().waitFor();
+    console.log("Project Git status and setup preview OK");
+  } finally {
+    await page.close();
+  }
+}
+
+async function verifyProjectAgentLock(browser, url, screenshot) {
+  const page = await browser.newPage({baseURL: url});
+  try {
+    const {projects} = await (await page.request.get("/api/projects")).json();
+    const project = projects.find(entry => entry.name === "non-git-lock");
+    assert.equal(project.agent_lock.task_id, "T261207-31");
+    const activate = await page.request.post("/api/projects", {data: {ids: [project.id], status: "active"}});
+    assert.ok(activate.ok(), await activate.text());
+    await page.goto("/#board");
+    const label = page.locator(".project-head").getByText("T261207-31 执行中", {exact: true});
+    await label.waitFor();
+    await label.scrollIntoViewIfNeeded();
+    await page.screenshot({path: screenshot, animations: "disabled"});
+    const restore = await page.request.post("/api/projects", {data: {ids: [project.id], status: project.status}});
+    assert.ok(restore.ok(), await restore.text());
+    console.log("Non-Git project lock badge OK");
+  } finally {
+    await page.close();
+  }
+}
+
+async function verifyBoardTodoPlanner(browser, url, folder) {
+  const page = await browser.newPage({viewport:{width:1440,height:950}, permissions:["clipboard-read","clipboard-write"]});
+  try {
+    const request = async (method, path, data) => {
+      const response = await page.request[method](url+path,{data});
+      assert.ok(response.ok(),await response.text());
+      return response.json();
+    };
+    const {projects} = await request("get","/api/projects");
+    const project = projects.find(item=>item.name==="smoke");
+    await request("post","/api/projects",{ids:[project.id],status:"active"});
+    const existingTitle = "快捷规划已有任务";
+    const projectUrl = "/api/projects/" + project.id;
+    await request("post", projectUrl + "/tasks", {title: existingTitle, status: "todo"});
+    const titles = ["快捷规划单条", "快捷规划批量甲", "快捷规划批量乙"];
+    for (const title of titles) {
+      const todo = await request("post", projectUrl + "/todos", {title, notes:"保留待办说明"});
+      if (title === titles[0]) {
+        const image = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jH6kAAAAASUVORK5CYII=", "base64");
+        const upload = await page.request.post(url+"/api/project-todos/image", {multipart: {
+          project_id: project.id, todo_id: String(todo.id), image: {name:"sample.png", mimeType:"image/png", buffer:image},
+        }});
+        assert.ok(upload.ok(), await upload.text());
+        const {path} = await upload.json();
+        await request("patch", "/api/project-todos/"+todo.id, {notes:"保留待办说明\n\n![截图]("+path+")"});
+      }
+    }
+    const doneTitle = "快捷规划已完成待办";
+    const done = await request("post", projectUrl + "/todos", {title:doneTitle});
+    await request("patch", "/api/project-todos/" + done.id, {status:"done"});
+    await page.goto(url + "/#board");
+    const todo = title => page.locator(".board-todo").filter({hasText:title});
+    const option = (container, label) => container.getByText(label,{exact:true});
+    const menu = page.locator(".context-menu");
+    const bar = page.locator("#board-selection");
+    const label = n => "转为任务并复制规划提示词（"+n+"）";
+    const clickAndCheck = async (control, expected) => {
+      const planned = page.waitForResponse(r=>r.url().endsWith("/prompts/planner") && r.request().method()==="POST");
+      await control.click();
+      const response = await planned;
+      assert.ok(response.ok(),await response.text());
+      const {prompt} = await response.json();
+      const ids = response.request().postDataJSON().tasks.map(t=>t.task_id);
+      assert.equal(ids.length,expected);
+      ids.forEach(id=>assert.ok(prompt.includes(id)));
+      await page.waitForFunction(async text => await navigator.clipboard.readText() === text, prompt);
+      assert.match(prompt, /本条提示词是工作台当前最新要求/);
+      if (expected === 1) {
+        await page.getByRole("button", {name: "查看提示词"}).click();
+        const refreshed = page.waitForResponse(r => r.url().endsWith("/prompts/planner") && r.request().method() === "POST");
+        await page.getByRole("button", {name: "再次复制"}).click();
+        const latest = await refreshed;
+        assert.ok(latest.ok(), await latest.text());
+        assert.deepEqual(latest.request().postDataJSON(), response.request().postDataJSON());
+        const {prompt: latestPrompt} = await latest.json();
+        await page.waitForFunction(async text => await navigator.clipboard.readText() === text, latestPrompt);
+      }
+      const {tasks} = await request("get","/api/tasks");
+      for (const id of ids) {
+        const task = tasks.find(t=>t.id===id);
+        assert.equal(task.status,"planning");
+        assert.match(task.sections["说明"],/保留待办说明/);
+        if (task.title === titles[0]) {
+          const path = task.sections["说明"].match(/\]\((assets\/[^)]+)\)/)[1];
+          const image = await page.request.get(url+"/api/tasks/image", {params:{project_id:project.id,path}});
+          assert.ok(image.ok());
+        }
+        assert.equal(tasks.filter(t=>t.title===task.title && t.project_id===project.id).length,1);
+      }
+    };
+    const completed = page.locator(".project-card").filter({hasText:existingTitle}).locator(".board-done-toggle");
+    await completed.click();
+    await todo(doneTitle).locator(".todo-title").click({button:"right"});
+    await menu.waitFor();
+    assert.equal(await option(menu, "转为 Agent 任务（1）").count(), 0);
+    assert.equal(await option(menu, label(1)).count(), 0);
+    await todo(titles[0]).locator(".todo-title").click({button:"right"});
+    await option(menu,"转为 Agent 任务（1）").waitFor();
+    await option(menu,label(1)).waitFor();
+    if (folder) await page.screenshot({path:join(folder, "todo-planning-menu.png")});
+    await clickAndCheck(option(menu,label(1)),1);
+    await todo(titles[0]).waitFor({state:"hidden"});
+    const clear = bar.getByRole("button",{name:"取消选择",exact:true});
+    if (await clear.isVisible()) await clear.click();
+    const existing = page.locator(".task-row").filter({hasText:existingTitle});
+    await existing.locator(".board-choice").check();
+    await option(bar, "复制规划提示词（1）").waitFor();
+    await option(bar, "转回待办（1）").waitFor();
+    await todo(titles[1]).locator(".board-choice").check();
+    await option(bar, "转为 Agent 任务（1）").waitFor();
+    await option(bar, label(2)).waitFor();
+    await existing.locator(".board-choice").uncheck();
+    await todo(titles[2]).locator(".board-choice").check();
+    await option(bar,"转为 Agent 任务（2）").waitFor();
+    await option(bar,label(2)).waitFor();
+    await todo(titles[1]).locator(".todo-title").click({button:"right"});
+    await option(menu,label(2)).waitFor();
+    if (folder) await page.screenshot({path:join(folder, "todo-planning-batch.png")});
+    await page.evaluate(() => closeContextMenu());
+    await clickAndCheck(option(bar,label(2)),2);
+    const {todos} = await request("get","/api/project-todos?status=open");
+    assert.ok(!todos.some(item=>titles.includes(item.title)));
+    console.log("Board todo planner shortcuts OK");
+  } finally {
+    await page.close();
+  }
+}
+
+
+async function verifyExpiryPage(browser, url) {
+  const page = await browser.newPage({baseURL: url});
+  try {
+    await page.goto("/#calendar");
+    await page.locator("#calendar-expiries").click();
+    const expiry = page.locator("#calendar-expiry-view");
+    await expiry.waitFor();
+    assert.equal(await page.locator("#calendar-grid").isVisible(), false);
+    assert.equal(await page.locator("#calendar-today").isVisible(), false);
+    assert.equal(await page.locator("#dialog").isVisible(), false);
+    await expiry.getByRole("button", {name: "新增到期事项"}).click();
+    const editor = page.locator("#dialog");
+    const initialDue = await editor.getByLabel("截止日期").inputValue();
+    await editor.getByLabel("标题", {exact:true}).fill("到期子页续期验证");
+    await editor.getByLabel("重复周期").selectOption("monthly");
+    await editor.getByRole("button", {name: "保存", exact:true}).click();
+    const recurring = expiry.locator(".expiry-page-row").filter({hasText:"到期子页续期验证"});
+    await recurring.waitFor();
+    const created = await page.request.post("/api/expiries", {data: {title:"到期子页已处理验证", due_date:initialDue}});
+    assert.ok(created.ok(), await created.text());
+    await page.locator('[data-view="home"]').click();
+    const panel = page.locator(".wb-panel").filter({has:page.getByRole("heading", {name:"即将到期", exact:true})});
+    await panel.getByRole("button", {name:"全部", exact:true}).click();
+    await expiry.waitFor();
+    if (process.env.WORKBENCH_EXPIRY_SCREENSHOT) {
+      await page.screenshot({path:process.env.WORKBENCH_EXPIRY_SCREENSHOT});
+    }
+    await recurring.getByRole("button", {name:"续期", exact:true}).click();
+    await editor.getByRole("button", {name:"确认续期", exact:true}).click();
+    await editor.waitFor({state:"hidden"});
+    assert.match(await recurring.textContent(), /第 2 期/);
+    const once = expiry.locator(".expiry-page-row").filter({hasText:"到期子页已处理验证"});
+    await once.getByRole("button", {name:"已处理", exact:true}).click();
+    await once.waitFor({state:"hidden"});
+    await expiry.getByRole("combobox", {name:"筛选到期事项"}).selectOption("done");
+    await once.waitFor();
+    await once.getByRole("button", {name:"删除", exact:true}).click();
+    await page.locator("#confirm-dialog").getByRole("button", {name:"删除", exact:true}).click();
+    await once.waitFor({state:"hidden"});
+    await page.locator('[data-mode="week"]').click();
+    await page.locator("#calendar-grid").waitFor();
+    console.log("Calendar expiry management page OK");
+  } finally {
+    await page.close();
+  }
+}
+
+async function verifyProjectSidebarOrder(browser, url) {
+  const page = await browser.newPage({baseURL:url, viewport:{width:1440,height:960}});
+  try {
+    await page.goto("/#projects");
+    const rail = page.locator("#projects-sidebar");
+    const {sources, states} = await (await page.request.get("/api/projects")).json();
+    const handle = name => rail.getByRole("button", {name:"调整「" + name + "」的顺序", exact:true});
+    const moveBefore = async (moving, anchor, saved) => {
+      const target = handle(anchor).locator("xpath=..");
+      await handle(moving).dragTo(target, {targetPosition:{x:8,y:2}});
+      await page.locator("#toast").getByText(saved, {exact:true}).waitFor();
+      await page.waitForLoadState("networkidle");
+    };
+    const before = async (a, b) => {
+      await handle(a).waitFor();
+      await handle(b).waitFor();
+      return await handle(a).evaluate((node, other) =>
+        Array.from(node.closest("fieldset").querySelectorAll(".project-filter-handle")).findIndex(el => el === node) <
+        Array.from(node.closest("fieldset").querySelectorAll(".project-filter-handle")).findIndex(el => el.getAttribute("aria-label") === other),
+        "调整「" + b + "」的顺序");
+    };
+    await moveBefore(sources[1].label, sources[0].label, "已调整来源顺序");
+    await moveBefore(states[1].label, states[0].label, "已调整状态顺序");
+    await page.reload();
+    assert.ok(await before(sources[1].label, sources[0].label));
+    assert.ok(await before(states[1].label, states[0].label));
+    await rail.getByRole("button", {name:"保存为默认排序"}).click();
+    await page.locator("#toast").getByText("已保存为默认排序").waitFor();
+    await moveBefore(sources[0].label, sources[1].label, "已调整来源顺序");
+    await rail.getByRole("button", {name:"恢复默认排序"}).click();
+    await page.locator("#toast").getByText("已恢复默认排序").waitFor();
+    assert.ok(await before(sources[1].label, sources[0].label));
+    if (process.env.WORKBENCH_PROJECT_SIDEBAR_SCREENSHOT) {
+      await page.screenshot({path:process.env.WORKBENCH_PROJECT_SIDEBAR_SCREENSHOT});
+    }
+    console.log("Project sidebar filters and saved order OK");
+  } finally {
+    await page.close();
+  }
+}
+
+async function verifySidebarResize(browser, url) {
+  const page = await browser.newPage({baseURL:url, viewport:{width:1440,height:900}});
+  try {
+    for (const [view, id, right] of [["board","board-sidebar"], ["projects","projects-sidebar"],
+      ["todo","todo-sidebar"], ["calendar","calendar-sidebar"], ["calendar","calendar-completions-panel",true]]) {
+      await page.goto("/?resize=" + id + "#" + view);
+      const rail = page.locator("#" + id);
+      const toggle = rail.locator("button[aria-controls]").first();
+      await rail.waitFor();
+      if (await toggle.getAttribute("aria-expanded") === "false") await toggle.click();
+      const divider = rail.getByRole("separator");
+      const drag = async delta => {
+        const bounds = await divider.boundingBox();
+        const x = bounds.x + bounds.width / 2, y = bounds.y + 24;
+        await page.mouse.move(x, y);
+        await page.mouse.down();
+        await page.mouse.move(Math.max(2, Math.min(1438, x + delta)), y, {steps:8});
+        await page.mouse.up();
+      };
+      const width = async () => (await rail.boundingBox()).width;
+      const defaultWidth = await width();
+      await drag(right ? -55 : 55);
+      const expanded = await width();
+      assert.ok(expanded > defaultWidth, id + " width: " + defaultWidth + " → " + expanded + " " + await rail.getAttribute("style"));
+      await page.reload();
+      await divider.waitFor();
+      assert.equal(await width(), expanded);
+      await toggle.click();
+      await divider.waitFor({state:"hidden"});
+      await toggle.click();
+      await divider.waitFor();
+      assert.equal(await width(), expanded);
+      await drag(right ? 800 : -800);
+      assert.ok(await width() >= 164);
+      await drag(right ? -950 : 950);
+      const workspace = await page.locator(".workspace").boundingBox();
+      assert.ok(await width() <= workspace.width / 2);
+      await page.setViewportSize({width:1000,height:900});
+      await page.waitForFunction(id => {
+        const sidebar = document.getElementById(id);
+        return sidebar.offsetWidth <= sidebar.closest(".workspace").clientWidth / 2;
+      }, id);
+      await page.setViewportSize({width:1440,height:900});
+      if (id === "calendar-completions-panel" && process.env.WORKBENCH_SIDEBAR_RESIZE_SCREENSHOT) {
+        await page.screenshot({path:process.env.WORKBENCH_SIDEBAR_RESIZE_SCREENSHOT});
+      }
+      await divider.dblclick({position:{x:3,y:25}});
+      assert.equal(await width(), defaultWidth);
+      await page.setViewportSize({width:760,height:900});
+      await divider.waitFor({state:"hidden"});
+      await page.setViewportSize({width:1440,height:900});
+    }
+    console.log("Resizable left and right sidebars OK");
+  } finally {
+    await page.close();
+  }
+}
+
+async function verifyBoardSidebarStates(browser, url) {
+  const page = await browser.newPage({baseURL:url, viewport:{width:1440,height:960}});
+  try {
+    const {projects} = await (await page.request.get("/api/projects")).json();
+    const active = await page.request.post("/api/projects", {data:{ids:[projects.find(item => item.name === "smoke").id],status:"active"}});
+    assert.ok(active.ok());
+    await page.goto("/#board");
+    const rail = page.locator("#board-filters");
+    const project = rail.locator('[data-filter="boardProjectFilter"]');
+    const task = rail.locator('[data-filter="boardTaskFilter"]');
+    const modal = page.locator("#dialog");
+    await project.getByRole("button", {name:"管理项目状态"}).click();
+    const custom = "侧栏状态验证";
+    await modal.getByLabel("新状态名称", {exact:true}).fill(custom);
+    await modal.getByRole("button", {name:"添加",exact:true}).click();
+    let row = modal.locator(".state-row").filter({has:page.getByLabel(custom+" 的名称",{exact:true})});
+    await row.waitFor();
+    await row.getByLabel(custom+" 的颜色",{exact:true}).fill("#287744");
+    await page.waitForFunction(async name => (await (await fetch("/api/project-states")).json()).states
+      .some(entry => entry.label === name && entry.color === "#287744"),custom);
+    await modal.getByRole("button", {name:"完成",exact:true}).click();
+    const customBox = project.getByRole("checkbox", {name:new RegExp(custom)});
+    await customBox.waitFor();
+    const colorIs = async (value, color, matches = true) => page.waitForFunction(([value, color, matches]) =>
+      [...document.querySelectorAll("#board-filters input")].some(node => node.value === value &&
+        (getComputedStyle(node).borderColor === color) === matches), [value, color, matches]);
+    await colorIs(await customBox.inputValue(), "rgb(40, 119, 68)");
+    assert.equal(await rail.locator(".view-sidebar-choice .dot").count(),0);
+    await task.getByRole("button", {name:"任务状态配色"}).click();
+    await modal.getByLabel("待确认的颜色", {exact:true}).fill("#184773");
+    await modal.getByRole("button", {name:"完成", exact:true}).click();
+    await page.reload();
+    const taskColor = task.getByRole("checkbox", {name:"待确认",exact:true});
+    await taskColor.waitFor();
+    await colorIs("draft", "rgb(24, 71, 115)");
+    const badge = page.locator(".task-row .pill.task-draft").first();
+    await badge.waitFor();
+    assert.equal(await badge.evaluate(node=>getComputedStyle(node).color),"rgb(24, 71, 115)");
+    if (process.env.WORKBENCH_STATE_FILTER_SCREENSHOT) {
+      await page.screenshot({path:process.env.WORKBENCH_STATE_FILTER_SCREENSHOT});
+    }
+    await task.getByRole("button", {name:"任务状态配色"}).click();
+    await modal.getByRole("button", {name:"恢复默认配色"}).click();
+    await colorIs("draft", "rgb(24, 71, 115)", false);
+    await modal.getByRole("button", {name:"完成",exact:true}).click();
+    await project.getByRole("button", {name:"管理项目状态"}).click();
+    row = modal.locator(".state-row").filter({has:page.getByLabel(custom+" 的名称",{exact:true})});
+    await row.getByRole("button", {name:"删除",exact:true}).click();
+    await row.waitFor({state:"hidden"});
+    assert.equal(await customBox.count(),0);
+    console.log("Board state filter colors and project state management OK");
+  } finally {
+    await page.close();
+  }
+}
+
+async function verifyHomeUndatedTodos(browser, url) {
+  const page = await browser.newPage({baseURL:url, viewport:{width:1360,height:900}});
+  try {
+    const pull = await page.request.post("/api/outlook/pull");
+    assert.ok(pull.ok(), await pull.text());
+    const {today, catalog} = await (await page.request.get("/api/state")).json();
+    const [first, second] = catalog.todo_lists;
+    const day = offset => new Date(Date.parse(today) + offset * 86400000).toISOString().slice(0, 10);
+    for (const [suffix, list, due_date, importance, status] of [
+      ["近期", first, day(7)], ["过期", first, day(-1)],
+      ["高优先", second, null, "high"], ["普通", first, null, "normal"], ["低优先", first, null, "low"],
+      ["远期", second, day(8)], ["完成", second, null, "normal", "completed"],
+    ]) {
+      const created = await page.request.post("/api/items", {data: {kind:"todo", title:"期限验证" + suffix,
+        container_id:list.id, due_date, importance, status}});
+      assert.ok(created.ok(), await created.text());
+    }
+    await page.goto("/#home");
+    const panel = page.locator(".home-outlook-todos");
+    const toggle = panel.getByRole("checkbox", {name:"含无日期"});
+    const row = suffix => panel.locator(".outlook-list-row").filter({hasText:"期限验证" + suffix});
+    const listFilter = panel.getByRole("button", {name:/^列表：/});
+    const menu = page.getByRole("group", {name:"列表", exact:true});
+    const listBox = menu.getByRole("checkbox", {name:new RegExp(second.name)});
+    const count = () => listBox.evaluate(node => Number(node.closest("label").querySelector(".project-filter-count").textContent.trim()));
+    await row("普通").waitFor();
+    assert.equal(await toggle.isChecked(), true);
+    const titles = await panel.locator(".outlook-todo-title-text").allTextContents();
+    assert.deepEqual(titles.filter(title => title.startsWith("期限验证")),
+      ["过期","近期","高优先","普通","低优先"].map(suffix => "期限验证" + suffix));
+    assert.match(await row("高优先").innerText(), /无截止日期/);
+    await listFilter.click();
+    const withUndated = await count();
+    await listBox.uncheck();
+    await row("高优先").waitFor({state:"hidden"});
+    await row("普通").waitFor();
+    await listBox.check();
+    await row("高优先").waitFor();
+    await page.keyboard.press("Escape");
+    if (process.env.WORKBENCH_HOME_UNDATED_SCREENSHOT) {
+      await panel.screenshot({path:process.env.WORKBENCH_HOME_UNDATED_SCREENSHOT, animations:"disabled"});
+    }
+    await toggle.uncheck();
+    await row("普通").waitFor({state:"hidden"});
+    await row("近期").waitFor();
+    await listFilter.click();
+    assert.equal(await count(), withUndated - 1);
+    await page.reload();
+    await row("近期").waitFor();
+    assert.equal(await toggle.isChecked(), false);
+    assert.equal(await row("高优先").count(), 0);
+    await toggle.check();
+    await row("高优先").getByRole("checkbox", {name:"完成 期限验证高优先"}).check();
+    await row("高优先").waitFor({state:"hidden"});
+    console.log("Home Outlook undated tasks, priority, list counts and completion OK");
+  } finally {
+    await page.close();
+  }
+}
+
+async function verifyFileManagerSettings(browser, url) {
+  const page = await browser.newPage({viewport: {width: 1440, height: 900}});
+  try {
+    const endpoint = url + "/api/settings/file-manager";
+    const {projects} = await (await page.request.get(url + "/api/projects")).json();
+    const project = projects.find(entry => entry.name === "smoke");
+    const executable = join(project.path, "Fixture Manager.exe");
+    await page.goto(url + "/#projects");
+    const open = () => page.getByRole("button", {name: "文件管理器", exact: true}).click();
+    const dialog = page.getByRole("dialog", {name: "文件管理器"});
+    const path = dialog.getByLabel("可执行文件路径");
+    const args = dialog.getByLabel("启动参数模板（可选）");
+    await open();
+    assert.equal(await path.inputValue(), "");
+    await path.fill(executable);
+    const template = '--folder "{path}"';
+    await args.fill(template);
+    await dialog.getByRole("button", {name: "保存", exact: true}).click();
+    await page.getByText("文件管理器设置已保存", {exact: true}).waitFor();
+    await page.reload();
+    await open();
+    assert.equal(await path.inputValue(), executable);
+    assert.equal(await args.inputValue(), template);
+    if (process.env.WORKBENCH_FILE_MANAGER_SCREENSHOT) {
+      await page.screenshot({path: process.env.WORKBENCH_FILE_MANAGER_SCREENSHOT, animations: "disabled"});
+    }
+    await dialog.getByRole("button", {name: "恢复默认"}).click();
+    await page.getByText("已恢复 Windows 资源管理器", {exact: true}).waitFor();
+    const restored = await (await page.request.get(endpoint)).json();
+    assert.equal(restored.path, "");
+    assert.equal(restored.args, "");
+    console.log("File manager settings save, reload and restore OK");
+  } finally {
+    await page.close();
+  }
+}
+
 async function smoke(url) {
   const browser=await chromium.launch({channel:process.env.WORKBENCH_BROWSER || "msedge"});
   try {
+    if (process.env.WORKBENCH_FILE_MANAGER_ONLY) return await verifyFileManagerSettings(browser, url);
+    if (process.env.WORKBENCH_BOARD_TODO_PLANNER_ONLY) {
+      return await verifyBoardTodoPlanner(browser, url, process.env.WORKBENCH_BOARD_TODO_PLANNER_SCREENSHOTS);
+    }
+    if (process.env.WORKBENCH_PROJECT_SIDEBAR_ONLY) return await verifyProjectSidebarOrder(browser, url);
+    if (process.env.WORKBENCH_SIDEBAR_RESIZE_ONLY) return await verifySidebarResize(browser, url);
+    if (process.env.WORKBENCH_BOARD_STATES_ONLY) return await verifyBoardSidebarStates(browser, url);
+    if (process.env.WORKBENCH_HOME_UNDATED_ONLY) return await verifyHomeUndatedTodos(browser, url);
+    await verifyDependencyMarkers(browser, url);
+    if (process.env.WORKBENCH_TASK_ROW_DRAG_ONLY) return await verifyTaskOrder(browser, url);
+    if (!process.env.WORKBENCH_SMOKE_READONLY) await verifyFileManagerSettings(browser, url);
+    if (!process.env.WORKBENCH_SMOKE_READONLY) await verifyExpiryPage(browser, url);
+    if (process.env.WORKBENCH_AGENT_LOCK_SCREENSHOT) {
+      await verifyProjectAgentLock(browser, url, process.env.WORKBENCH_AGENT_LOCK_SCREENSHOT);
+    }
     if (!process.env.WORKBENCH_SMOKE_READONLY) {
+      await verifyProjectGitBadges(browser, url);
       await verifyBoardTodoSave(browser, url, process.env.WORKBENCH_BOARD_TODO_SCREENSHOT);
       await verifyHomeTodoLists(browser, url);
       await verifyHomeBatchToDos(browser, url);
@@ -915,7 +1679,10 @@ async function smoke(url) {
       await verifyCalendarRecords(browser, url, process.env.WORKBENCH_RECORD_SCREENSHOTS);
       if (process.env.WORKBENCH_RECORD_SMOKE_ONLY) return;
       await verifyCalendarSuggestions(browser, url, process.env.WORKBENCH_SUGGEST_SCREENSHOTS);
+      await verifyPushPreview(browser, url);
       await verifyCalendarCompletionShelf(browser, url);
+      await verifySyncRisk(browser, url);
+      await verifyTaskOrder(browser, url);
       if (process.env.WORKBENCH_SUGGEST_SMOKE_ONLY) return;
     }
     await checkNavOrder(browser, url, process.env.WORKBENCH_NAV_SCREENSHOTS);
@@ -964,7 +1731,7 @@ async function smoke(url) {
           await page.waitForFunction(([view,title])=>{
             const section=document.getElementById(view+"-view");
             return !section.hidden && section.childElementCount &&
-              document.getElementById("view-title").textContent === title;
+              document.title === title + " · AI Agent 工作台" && !document.querySelector(".page-heading h1");
           },[view,title],{timeout:5000});
           if (view === "todo" && !previous && !process.env.WORKBENCH_SMOKE_READONLY) {
             await checkTodoSelection(page, url, process.env.WORKBENCH_TODO_SCREENSHOTS);
@@ -1136,6 +1903,13 @@ async function smoke(url) {
         }
       }
       await context.close();
+    }
+    if (!process.env.WORKBENCH_SMOKE_READONLY) {
+      await verifyBoardTodoPlanner(browser, url, process.env.WORKBENCH_BOARD_TODO_PLANNER_SCREENSHOTS);
+      await verifyProjectSidebarOrder(browser, url);
+      await verifySidebarResize(browser, url);
+      await verifyBoardSidebarStates(browser, url);
+      await verifyHomeUndatedTodos(browser, url);
     }
   } finally {
     await browser.close();

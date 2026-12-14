@@ -3,7 +3,8 @@ import logging
 import re
 import traceback
 from datetime import datetime
-from workbench import calendar_records, calendar_suggest
+from os import getpid
+from workbench import calendar_records, calendar_suggest, expiries
 from workbench.workload import workload_entries, workload_range
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
@@ -37,7 +38,8 @@ from core.store import (
 from core.store import Store
 from core.syncing import bind_account, plan, pull, push, recover, resolve
 from workbench.projects import (
-    AGENT_ROLES, AGENT_TOOLS, Registry, board, details, open_folder, open_path, sources_from, with_activity,
+    AGENT_ROLES, AGENT_TOOLS, Registry, board, details, file_manager_arguments, file_manager_candidates,
+    file_manager_executable, git_info, git_infos, open_folder, open_path, sources_from, with_activity,
 )
 from threading import RLock
 
@@ -46,10 +48,10 @@ from workbench import logs
 from workbench.home import home as data_home
 from workbench.version import VersionCheck
 from workbench.review_launch import ReviewLaunch, ReviewSettings, read_settings as read_review_settings, save_settings as save_review_settings
-from workbench.tasks import STATUSES as TASK_STATUSES, TRANSITIONS
+from workbench.tasks import STATUSES as TASK_STATUSES, TRANSITIONS, clear_stale_agent_lock, project_agent_lock
 from workbench.folder import read_todos
 from workbench.tasks import (
-    change_status, create_task, edit_feedback, edit_task, editable_task_path, executor_prompt, list_tasks, move_task_to_todo,
+    change_status, create_task, edit_feedback, edit_task, editable_task_path, executor_prompt, list_tasks, merge_tasks, move_task_to_todo,
     planner_prompt, read_task, remove_task_dependencies, resolve_task_path, require_feedback_editable, task_dir, task_fields_from_todo, task_path, write_atomic,
 )
 
@@ -175,6 +177,10 @@ class ContactEmail(BaseModel, extra="forbid"):
     name: str = ""
 
 
+class GitSetupConfirmation(BaseModel):
+    token: str
+
+
 class ContactDetails(BaseModel, extra="forbid"):
     given_name: str | None = None
     surname: str | None = None
@@ -263,6 +269,7 @@ class ImportConfirmation(BaseModel):
 class PushConfirmation(BaseModel):
     token: str
     confirmation: str = ""
+    automatic: bool = False
 
 
 class CategoryChange(BaseModel, extra="forbid"):
@@ -374,10 +381,17 @@ class TaskCreate(BaseModel, extra="forbid"):
     from_todo: int | None = None
 
 
+class TaskMerge(BaseModel, extra="forbid"):
+    project_id: str
+    task_ids: list[str]
+    title: str
+    close_sources: bool = False
+
+
 class TaskAction(BaseModel, extra="forbid"):
     project_id: str
     task_id: str
-    action: Literal["start_review", "stop_review", "approve", "withdraw", "accept", "reject", "unreject", "close", "reopen", "archive", "unarchive", "dispatch", "undispatch", "redispatch", "halt", "unplan"]
+    action: Literal["start_review", "stop_review", "approve", "withdraw", "accept", "mark_review", "mark_done", "reject", "unreject", "close", "reopen", "archive", "unarchive", "dispatch", "undispatch", "redispatch", "halt", "unplan"]
     feedback: str = ""
 
 
@@ -391,10 +405,10 @@ class TaskEdit(BaseModel, extra="forbid"):
     depends: str = ""
 
 
-class ReviewFlowEnable(BaseModel, extra="forbid"):
-    base: str = Field("", max_length=200)
-    stage: str = Field("feat", max_length=200)
-    target: str = Field("dev", max_length=200)
+class TaskOrderMove(BaseModel, extra="forbid"):
+    ids: list[str]
+    target: str
+    after: bool = False
 
 
 class TaskRef(BaseModel, extra="forbid"):
@@ -436,6 +450,11 @@ class ProjectTodoCreate(BaseModel, extra="forbid"):
     notes: str = ""
 
 
+class FileManagerSettings(BaseModel, extra="forbid"):
+    path: str = ""
+    args: str = ""
+
+
 class ProjectTodoChange(BaseModel, extra="forbid"):
     title: str | None = None
     notes: str | None = None
@@ -464,7 +483,7 @@ INTERNAL_ERROR = "服务器内部错误（HTTP 500），详情见日志"
 class PageWatch:
     """Stop only after known pages send close notifications."""
 
-    def __init__(self, on_idle, *, grace=8.0, stale=180.0, interval=2.0, clock=monotonic):
+    def __init__(self, on_idle, *, grace=600.0, stale=180.0, interval=2.0, clock=monotonic):
         self.on_idle, self.grace, self.stale, self.clock = on_idle, grace, stale, clock
         self.pages = {}
         self.silent = set()
@@ -534,6 +553,7 @@ class CalendarRecordValues(BaseModel):
     end_at: str | None = None
     all_day: bool | None = None
     container_id: str | None = None
+    location: str | None = None
     notes: str | None = None
 
 
@@ -553,7 +573,35 @@ class CalendarRecordRemoval(BaseModel):
     source: str
 
 
-def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=None, home=None):
+class ExpiryValues(BaseModel):
+    title: str | None = None
+    start_date: str | None = None
+    due_date: str | None = None
+    duration_years: int | None = None
+    duration_months: int | None = None
+    duration_days: int | None = None
+    calc_mode: str | None = None
+    remind_days: int | None = None
+    repeat: str | None = None
+    notes: str | None = None
+
+
+class ExpiryRenewValues(BaseModel):
+    use_prev_due: bool = True
+    start_date: str | None = None
+    due_date: str | None = None
+    duration_years: int | None = None
+    duration_months: int | None = None
+    duration_days: int | None = None
+    renewed_at: str | None = None
+    notes: str | None = None
+
+
+class ExpiryPeriodValues(BaseModel):
+    notes: str = ""
+
+
+def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=None, home=None, lifecycle=None):
     """``root`` is the application folder (code); ``home`` holds config.json and data/ (default: data_home())."""
     root = Path(root)
     home = Path(home) if home is not None else data_home()
@@ -570,17 +618,24 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
     registry.scan()
     with store.transaction(workbench_path=registry.path) as db:
         db.execute(calendar_records.SCHEMA)
+        expiries.ensure_schema(db)
+        calendar_records.align_scheduled(db)
+
+    def record_exit(reason):
+        lifecycle_log(reason)
+        if lifecycle is not None:
+            lifecycle(reason)
+        on_exit()
 
     def idle_exit():
-        lifecycle_log("网页已全部关闭，自动退出服务")
-        on_exit()
+        record_exit("网页已全部关闭，自动退出服务")
 
     watch = PageWatch(idle_exit) if on_exit is not None and auto_exit else None
     if watch:
         watch.start()
     auth = {}
     review_instance = uuid4().hex
-    review_launch = ReviewLaunch(root, review_instance, home / "data")
+    review_launch = ReviewLaunch(root, review_instance, home / "data", file_manager=registry.file_manager)
 
     @contextmanager
     def connect(*, include_contacts=None):
@@ -672,21 +727,24 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
         return {"launcher_id": launcher_id, "instance": review_instance}
 
     @app.post("/api/exit")
-    def exit_app(background: BackgroundTasks):
+    def exit_app(background: BackgroundTasks, restart_pid: int | None = None,
+                 restart_command: Annotated[str, Query(max_length=1024)] = ""):
         if on_exit is None:
             raise HTTPException(status_code=409, detail="请通过 Windows 启动文件运行程序后使用网页退出。")
-        def user_exit():
-            lifecycle_log("用户点击退出")
-            on_exit()
-
-        background.add_task(user_exit)
+        reason = "用户点击退出"
+        if restart_pid is not None:
+            reason = f"启动脚本请求重启（PID {restart_pid}，{restart_command}）"
+        background.add_task(record_exit, reason)
         return {"ok": True}
 
     @app.post("/api/pages/{page}/beat")
     def page_beat(page: str):
         if watch:
             watch.beat(page[:64])
-        return {"auto_exit": watch is not None}
+        result = {"auto_exit": watch is not None}
+        if lifecycle is not None:
+            result.update(pid=getpid(), started=lifecycle.started, previous_exit=lifecycle.previous_exit)
+        return result
 
     @app.post("/api/pages/{page}/close")
     def page_close(page: str):
@@ -725,11 +783,14 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
 
     @app.patch("/api/items/{identifier}")
     def update(identifier: str, values: Values):
-        with lock, store.transaction() as db:
+        with lock, store.transaction(workbench_path=registry.path) as db:
+            catalog = metadata(db)
             before = get_item(db, identifier)
-            result = edit(db, before.copy(), values.model_dump(exclude_unset=True), metadata(db))
+            result = edit(db, before.copy(), values.model_dump(exclude_unset=True), catalog)
             if before != result:
-                record_undo(db, {identifier: before})
+                changes = {identifier: before}
+                calendar_records.sync_scheduled(db, result, before, changes, catalog)
+                record_undo(db, changes)
             return result
 
     @app.post("/api/bulk")
@@ -753,8 +814,9 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
             value = body.value
         else:
             value = None
-        with lock, store.transaction() as db:
-            return {"changed": bulk(db, body.ids, body.action, value, body.confirmation)}
+        with lock, store.transaction(workbench_path=registry.path) as db:
+            return {"changed": bulk(db, body.ids, body.action, value, body.confirmation,
+                                    after_edit=calendar_records.sync_scheduled)}
 
     @app.post("/api/table/changes")
     def save_table(body: TableChanges):
@@ -762,7 +824,7 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
         if len(set(existing)) != len(existing):
             raise ValueError("同一条目只能操作一次")
         confirm_deletion(sum(isinstance(row, TableDelete) for row in body.rows), body.confirmation)
-        with lock, store.transaction() as db:
+        with lock, store.transaction(workbench_path=registry.path) as db:
             catalog = metadata(db)
             changes = {}
             for index, row in enumerate(body.rows, 1):
@@ -783,7 +845,8 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
                     else:
                         edit(db, item, row.values.model_dump(exclude_unset=True), catalog)
                     if before != item:
-                        changes[row.id] = before
+                        changes.setdefault(row.id, before)
+                        calendar_records.sync_scheduled(db, item, before, changes, catalog)
                 except ValueError as error:
                     raise ValueError(f"第 {index} 条改动：{error}") from error
             record_undo(db, changes)
@@ -865,7 +928,7 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
     def quick_check(rows):
         """Run typed rows through the import checks: per row status new / duplicate / error and a message."""
         with store.read() as db:
-            checked = prepare(db, as_import_rows(rows))
+            checked = prepare(db, as_import_rows(rows), quick_allow=config(home)[1])
         return [{"status": result["status"], "message": result["message"]} for result in checked]
 
     @app.post("/api/quick/parse")
@@ -879,11 +942,12 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
     def quick_validate(body: QuickRows):
         return {"checks": quick_check([row.model_dump() for row in body.rows])}
 
-    @app.post("/api/quick/commit")
+    @app.post("/api/quick/add")
+    @app.post("/api/quick/commit", include_in_schema=False)
     def quick_commit(body: QuickRows):
         rows = [row.model_dump() for row in body.rows]
         with lock, store.transaction() as db:
-            checked = prepare(db, as_import_rows(rows))
+            checked = prepare(db, as_import_rows(rows), quick_allow=config(home)[1])
             created = commit_import(db, checked, False)
         return {"created": created, "checks": [{"status": result["status"], "message": result["message"]}
                                                for result in checked]}
@@ -932,13 +996,13 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
                 history = json.loads(setting(db, "outlook_job_history") or "[]")
             return {"job": current_job or (history[0] if history else None), "history": history}
 
-    def start_outlook_job(kind, operation):
+    def start_outlook_job(kind, operation, **metadata):
         nonlocal current_job
         with job_lock:
             if not sync_slot.acquire(blocking=False):
                 raise HTTPException(status_code=409, detail="正在同步，请稍候")
             job = {"id": str(uuid4()), "kind": kind, "status": "queued",
-                   "started": None, "ended": None}
+                   "started": None, "ended": None, **metadata}
             current_job = job
 
         def run():
@@ -977,7 +1041,7 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
 
     @app.post("/api/outlook/job/push", status_code=202)
     def start_push(body: PushConfirmation):
-        return start_outlook_job("push", lambda: run_outlook_push(body))
+        return start_outlook_job("push", lambda: run_outlook_push(body), automatic=body.automatic)
 
     @app.post("/api/outlook/pull")
     def outlook_pull():
@@ -994,8 +1058,18 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
             sync_slot.release()
 
     def run_outlook_pull():
+        def sync_pulled_todos(db, old):
+            previous = {item["local_id"]: item for item in old if item["kind"] == "todo"}
+            catalog = metadata(db)
+            changes = {}
+            for item in list_items(db):
+                before = previous.get(item["local_id"])
+                if before:
+                    calendar_records.sync_scheduled(db, item, before, changes, catalog)
+            record_undo(db, changes)
+
         with connect() as connector:
-            return pull(store, connector)
+            return pull(store, connector, workbench_path=registry.path, after_pull=sync_pulled_todos)
 
     @app.post("/api/outlook/preview")
     def outlook_preview():
@@ -1039,6 +1113,8 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
                 client_id, allow = config(home)
                 expected = previews.get(body.token, "push")
                 preview = plan(db, allow)
+                if body.automatic and (not preview["safe"] or dump([client_id, allow, preview]) != expected):
+                    raise ValueError("本次推送需要确认，请重新预览")
                 if dump([client_id, allow, preview]) != expected:
                     raise ValueError("本地数据或配置已变化，请重新预览")
                 if not any(not row["blocked"] for row in preview["rows"]):
@@ -1086,10 +1162,15 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
         return {"entries": rows, "years": sorted(years, reverse=True)}
 
     @app.get("/api/projects")
-    def list_projects(activity: bool = True):
-        registry.scan()
+    def list_projects(activity: bool = True, git: bool = True, scan: bool = True):
+        if scan:
+            registry.scan(force=False)
         projects = registry.projects()
-        return {"projects": with_activity(projects) if activity else projects, "sources": registry.sources,
+        infos = git_infos(project["path"] for project in projects if not project["missing"]) if git else {}
+        projects = with_activity(projects, infos) if activity else projects
+        projects = [{**project, "git": infos.get(str(project["path"])) if (git and not project["missing"]) else None,
+                     "agent_lock": project_agent_lock(project) if git else None} for project in projects]
+        return {"projects": projects, "sources": registry.sources,
                 "missing_sources": registry.missing_sources(),
                 "states": registry.states, "extra_paths": registry.extra_paths}
 
@@ -1139,7 +1220,7 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
 
     @app.get("/api/projects/discoveries")
     def project_discoveries():
-        registry.scan()
+        registry.scan(force=False)
         return {"projects": registry.new_project_notices()}
 
     @app.post("/api/projects/discoveries/activate")
@@ -1173,14 +1254,36 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
             return registry.rename_plan(identifier, body.name, protected=[ROOT])
         return registry.rename(identifier, body.name, protected=[ROOT])
 
+    @app.get("/api/settings/file-manager")
+    def get_file_manager():
+        return {**registry.file_manager(), "candidates": file_manager_candidates()}
+
+    @app.put("/api/settings/file-manager")
+    def put_file_manager(body: FileManagerSettings):
+        path = body.path.strip()
+        if len(path) >= 2 and path.startswith('"') and path.endswith('"'):
+            path = path[1:-1]
+        args = body.args.strip() if path else ""
+        if path:
+            path = str(file_manager_executable(path))
+            file_manager_arguments(args)
+        config = {"path": path, "args": args}
+        registry.write_config("file_manager", config)
+        return {**config, "candidates": file_manager_candidates()}
+
     @app.post("/api/logs/open")
     def open_log_folder():
-        open_folder(log_file.parent, "explorer")
+        open_folder(log_file.parent, "explorer", file_manager=registry.file_manager())
         return {"ok": True, "path": str(log_file)}
 
     @app.put("/api/project-sources")
     def put_project_sources(body: SourceList):
         return {"sources": registry.set_sources([entry.model_dump() for entry in body.sources])}
+
+    @app.post("/api/project-order/default")
+    def change_project_order_default(restore: bool = False):
+        registry.project_order_defaults(restore=restore)
+        return {"ok": True}
 
     @app.put("/api/project-extra-paths")
     def put_project_extra_paths(paths: list[str]):
@@ -1196,10 +1299,10 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
                                     group_order=body.group_order)
 
     @app.get("/api/board")
-    def get_board(status: str = "active"):
+    def get_board(status: str = "active", refresh: bool = False):
         if status not in registry.state_keys():
             raise ValueError("未知的项目状态")
-        return {"projects": board(registry, status)}
+        return {"projects": board(registry, status, task_reader=registry.ordered_tasks, refresh=refresh)}
 
     @app.get("/api/projects/{identifier}")
     def get_project(identifier: str):
@@ -1211,7 +1314,10 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
     def open_project(identifier: str, body: ProjectOpen):
         with registry.transaction() as db:
             project = registry.project(db, identifier)
-        open_folder(project["path"], body.app)
+        if body.app == "explorer":
+            open_folder(project["path"], body.app, file_manager=registry.file_manager())
+        else:
+            open_folder(project["path"], body.app)
         return {"ok": True}
 
     def project_of(identifier):
@@ -1224,25 +1330,34 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
 
         return default_settings(project_of(identifier))
 
-    @app.get("/api/review-flow")
-    def get_review_flow():
-        from workbench.review_flow import overview
+    @app.delete("/api/projects/{identifier}/agent-lock")
+    def clear_agent_lock(identifier: str, task_id: str, started_at: str):
+        with TASK_CHANGES:
+            clear_stale_agent_lock(project_of(identifier), task_id, started_at)
+        return {"ok": True}
+
+    @app.get("/api/projects/{identifier}/git-setup")
+    def get_git_setup(identifier: str, initialize: bool):
+        from workbench.review_flow import git_setup_plan
+
+        plan = git_setup_plan(project_of(identifier), initialize)
+        return {"plan": plan, "token": previews.put("git-setup", (identifier, plan))}
+
+    @app.post("/api/projects/{identifier}/git-setup")
+    def post_git_setup(identifier: str, body: GitSetupConfirmation):
+        from workbench.review_flow import setup_git
 
         with TASK_CHANGES:
-            return {"projects": overview(registry.projects())}
-
-    @app.get("/api/projects/{identifier}/review-flow/enable")
-    def get_review_flow_enable(identifier: str, base: str = "", stage: str = "feat", target: str = "dev"):
-        from workbench.review_flow import enable_plan
-
-        return enable_plan(project_of(identifier), base, stage, target)
-
-    @app.post("/api/projects/{identifier}/review-flow/enable")
-    def post_review_flow_enable(identifier: str, body: ReviewFlowEnable):
-        from workbench.review_flow import enable
-
-        with TASK_CHANGES:
-            return enable(project_of(identifier), body.base, body.stage, body.target)
+            project_id, plan = previews.get(body.token, "git-setup")
+            if project_id != identifier:
+                raise ValueError("预览属于其他项目")
+            project = project_of(identifier)
+            active_lock = project_agent_lock(project) if plan["initialize"] else None
+            if active_lock and (active_lock["active_task"] or not active_lock["stale"]):
+                raise ValueError("项目有正在执行的任务，暂不能初始化 Git")
+            result = setup_git(project, plan)
+            previews.discard(body.token)
+            return result
 
     @app.put("/api/projects/{identifier}/review-settings")
     def put_review_settings(identifier: str, body: ReviewSettings):
@@ -1377,6 +1492,47 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
             db.execute(f"DELETE FROM {calendar_records.TABLE} WHERE source = ?", (body.source,))
             return {"ok": True}
 
+    @app.get("/api/expiries")
+    def get_expiries(include_done: bool = False):
+        with store.read(workbench_path=registry.path) as db:
+            return {"expiries": expiries.listing(db, today(), include_done=include_done), "today": today().isoformat()}
+
+    @app.get("/api/expiries/{expiry_id}")
+    def get_expiry(expiry_id: int):
+        with store.read(workbench_path=registry.path) as db:
+            return expiries.get(db, expiry_id)
+
+    @app.post("/api/expiries")
+    def add_expiry(body: ExpiryValues):
+        with lock, store.transaction(workbench_path=registry.path) as db:
+            return expiries.create(db, body.model_dump(exclude_unset=True))
+
+    @app.put("/api/expiries/{expiry_id}")
+    def edit_expiry(expiry_id: int, body: ExpiryValues):
+        with lock, store.transaction(workbench_path=registry.path) as db:
+            return expiries.update(db, expiry_id, body.model_dump(exclude_unset=True))
+
+    @app.delete("/api/expiries/{expiry_id}")
+    def remove_expiry(expiry_id: int):
+        with lock, store.transaction(workbench_path=registry.path) as db:
+            expiries.delete(db, expiry_id)
+            return {"ok": True}
+
+    @app.post("/api/expiries/{expiry_id}/done")
+    def finish_expiry(expiry_id: int, close: bool = False):
+        with lock, store.transaction(workbench_path=registry.path) as db:
+            return expiries.done(db, expiry_id, close=close)
+
+    @app.post("/api/expiries/{expiry_id}/renew")
+    def renew_expiry(expiry_id: int, body: ExpiryRenewValues):
+        with lock, store.transaction(workbench_path=registry.path) as db:
+            return expiries.renew(db, expiry_id, body.model_dump(exclude_unset=True))
+
+    @app.put("/api/expiries/{expiry_id}/periods/{period_id}")
+    def edit_expiry_period(expiry_id: int, period_id: int, body: ExpiryPeriodValues):
+        with lock, store.transaction(workbench_path=registry.path) as db:
+            return expiries.update_period(db, expiry_id, period_id, body.model_dump())
+
     @app.get("/api/tasks")
     def get_tasks(project: str | None = None, include_archived_projects: bool = False):
         if project:
@@ -1385,8 +1541,23 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
             projects = [entry for entry in registry.projects() if not entry["missing"]]
         else:
             projects = open_projects()
-        tasks = [task for entry in projects for task in list_tasks(entry)]
+        tasks = [task for entry in projects for task in registry.ordered_tasks(entry)]
         return {"tasks": tasks, "statuses": TASK_STATUSES}
+
+    @app.put("/api/projects/{identifier}/task-order")
+    def move_task_order(identifier: str, body: TaskOrderMove):
+        with TASK_CHANGES:
+            project = project_of(identifier)
+            return {"tasks": registry.move_tasks(project, body.ids, body.target, body.after)}
+
+    @app.get("/api/task-display-order")
+    def get_task_display_order():
+        return {"order": registry.task_display_order()}
+
+    @app.put("/api/task-display-order")
+    def save_task_display_order(body: list[TaskRef]):
+        with TASK_CHANGES:
+            return {"order": registry.save_task_display_order([(ref.project_id, ref.task_id) for ref in body])}
 
     @app.post("/api/projects/{identifier}/tasks")
     def add_task(identifier: str, body: TaskCreate):
@@ -1447,6 +1618,11 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
                     path.unlink()
                 raise
 
+    @app.post("/api/tasks/merge")
+    def merge_selected_tasks(body: TaskMerge):
+        with TASK_CHANGES:
+            return merge_tasks(project_of(body.project_id), body.task_ids, body.title, close_sources=body.close_sources)
+
     @app.post("/api/tasks/action")
     def task_action(body: TaskAction, background: BackgroundTasks):
         project = project_of(body.project_id)
@@ -1479,7 +1655,7 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
         project = project_of(body.project_id)
         task = read_task(task_path(project, body.task_id))
         path = resolve_task_path(project, task, body.path, body.base)
-        return {"ok": True, "path": str(path), "opened": open_path(path)}
+        return {"ok": True, "path": str(path), "opened": open_path(path, file_manager=registry.file_manager())}
 
     @app.post("/api/tasks/dependencies/remove")
     def task_dependency_remove(body: TaskDependencyRemove):
@@ -1548,7 +1724,7 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
             if body.tasks is None:
                 tasks = tasks_in(open_projects(), "todo")
             else:
-                if not body.tasks:
+                if not body.tasks and not extra:
                     raise ValueError("请选择至少一个待规划任务")
                 tasks = []
                 seen = set()
@@ -1588,7 +1764,8 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
         with TASK_CHANGES:
             refs = body.tasks or [
                 TaskRef(project_id=task["project_id"], task_id=task["id"])
-                for task in tasks_in(open_projects(), "approved")
+                for project in open_projects() for task in registry.ordered_tasks(project)
+                if task["status"] == "approved"
             ]
             if not refs:
                 raise ValueError("没有待执行的任务")
@@ -1615,11 +1792,16 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
                     changed.append((path, original))
                     entry.update(result)
                 by_project = {}
+                positions = {}
                 for entry in tasks:
                     key = entry["project_id"]
                     if key not in by_project:
-                        by_project[key] = {task["id"]: task for task in list_tasks(project_of(key))}
+                        ordered = registry.ordered_tasks(project_of(key))
+                        by_project[key] = {task["id"]: task for task in ordered}
+                        positions[key] = {task["id"]: position for position, task in enumerate(ordered)}
                     entry.update(by_project[key][entry["id"]])
+                tasks.sort(key=lambda task: (list(by_project).index(task["project_id"]),
+                                             positions[task["project_id"]][task["id"]]))
                 prompt = executor_prompt(tasks, app_root=root)
             except Exception:
                 for path, original in reversed(changed):
