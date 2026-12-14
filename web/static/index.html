@@ -32,6 +32,9 @@
   <script defer src="/static/calendar-completions.js"></script>
   <script defer src="/static/grouped-list.js"></script>
   <script defer src="/static/calendar-suggest.js"></script>
+  <link rel="stylesheet" href="/static/expiries.css">
+  <script defer src="/static/expiries.js"></script>
+  <script defer src="/static/outlook-menu.js"></script>
   <script defer src="/static/app.js"></script>
 </head>
 <body>
@@ -54,13 +57,12 @@
         <button class="nav" data-view="workload">工作量</button>
       </nav>
       <div class="top-actions">
-        <button class="outline" data-outlook-action="pull">拉取</button>
-        <button class="outline" data-outlook-action="push">推送</button>
-        <button class="outline" data-outlook-action="sync">同步</button>
         <span id="outlook-job-status" role="status"></span>
-        <button id="open-sync" class="outline"><span class="sync-mark" aria-hidden="true">↻</span> Outlook <span id="pending-dot" hidden></span></button>
-        <button id="new-item" class="primary"><span aria-hidden="true">＋</span> 新建</button>
-        <button id="exit-app" class="outline" disabled>退出</button>
+        <div class="split-button" id="outlook-split">
+          <button id="open-sync" class="outline" title="同步 Outlook"><span class="sync-mark" aria-hidden="true">↻</span> Outlook <span id="pending-dot" hidden></span></button>
+          <button id="outlook-menu" class="outline" aria-haspopup="menu" aria-expanded="false" aria-label="Outlook 更多操作">▾</button>
+        </div>
+        <button id="exit-app" class="danger" disabled>退出</button>
       </div>
     </div>
   </header>
@@ -68,18 +70,24 @@
 
   <main>
     <section class="page-heading">
-      <div>
-        <h1 id="view-title">日历</h1>
-        <p id="view-summary"></p>
-      </div>
+      <p id="view-summary"></p>
+      <div id="home-controls" class="view-controls" hidden></div>
       <div id="calendar-controls" class="view-controls">
         <div class="segmented calendar-modes" role="group" aria-label="日历视图">
           <button data-mode="day" aria-pressed="false">日</button>
           <button data-mode="week" aria-pressed="true">周</button>
           <button data-mode="month" aria-pressed="false">月</button>
         </div>
+        <label id="calendar-slot-control">格子
+          <select id="calendar-slot-minutes">
+            <option value="30">0.5 小时</option>
+            <option value="60" selected>1 小时</option>
+            <option value="120">2 小时</option>
+          </select>
+        </label>
+        <button class="outline" id="calendar-expiries" data-mode="expiries" aria-pressed="false">到期事项</button>
         <button class="outline" id="calendar-today">今天</button>
-        <div class="segmented">
+        <div class="segmented" id="calendar-date-nav">
           <button id="calendar-prev" title="上一周" aria-label="上一周">‹</button>
           <button id="calendar-next" title="下一周" aria-label="下一周">›</button>
         </div>
@@ -89,7 +97,6 @@
         <button id="open-import" class="outline">批量导入</button>
       </div>
       <div id="board-controls" class="view-controls" hidden>
-        <div id="board-filters" class="board-filters" role="group" aria-label="看板筛选"></div>
         <button id="board-refresh" class="outline">刷新进度</button>
         <button id="board-plan" class="outline">复制规划提示词</button>
         <button id="board-execute" class="outline">复制执行提示词</button>
@@ -99,27 +106,29 @@
         <button id="projects-states" class="outline" aria-expanded="false">状态</button>
         <button id="projects-sources" class="outline" aria-expanded="false">来源目录</button>
         <button id="projects-rescan" class="outline">重新扫描目录</button>
-        <button id="projects-review-flow" class="outline">审核流程总览</button>
       </div>
       <div id="contact-controls" class="view-controls" hidden>
+        <button id="new-contact" class="primary">新建联系人</button>
         <button id="connect-contacts" class="outline">授权 Outlook 联系人</button>
         <button id="contact-trash" class="outline">回收站</button>
       </div>
     </section>
 
     <section class="workspace">
-      <aside id="calendar-sidebar" class="view-sidebar" aria-label="日历" hidden>
-        <div class="view-sidebar-heading">
-          <strong>日历</strong>
-          <button id="calendar-sidebar-toggle" class="outline" aria-label="收起日历侧栏"
-                  aria-controls="calendar-sidebar-body" aria-expanded="true" title="收起">‹</button>
-        </div>
-        <div id="calendar-sidebar-body" class="view-sidebar-body">
-          <div class="view-sidebar-actions">
-            <button id="calendar-select-all" class="outline">全选</button>
-            <button id="calendar-clear-selection" class="outline">清空</button>
+      <aside id="calendar-sidebar" class="view-sidebar rail-sidebar" aria-label="日历" hidden>
+        <div class="board-sidebar-inner">
+          <div class="view-sidebar-heading">
+            <strong>日历</strong>
+            <button id="calendar-sidebar-toggle" class="outline" aria-label="收起日历侧栏"
+                    aria-controls="calendar-sidebar-body" aria-expanded="true" title="收起">‹</button>
           </div>
-          <ul id="calendar-choices" class="view-sidebar-choices"></ul>
+          <div id="calendar-sidebar-body" class="view-sidebar-body">
+            <div class="view-sidebar-actions">
+              <button id="calendar-select-all" class="outline">全选</button>
+              <button id="calendar-clear-selection" class="outline">清空</button>
+            </div>
+            <ul id="calendar-choices" class="view-sidebar-choices"></ul>
+          </div>
         </div>
       </aside>
       <aside id="todo-sidebar" class="view-sidebar" aria-label="待办列表" hidden>
@@ -136,6 +145,27 @@
           <ul id="todo-choices" class="view-sidebar-choices"></ul>
         </div>
       </aside>
+      <aside id="projects-sidebar" class="view-sidebar rail-sidebar" aria-label="项目筛选" hidden>
+        <div class="board-sidebar-inner">
+          <div class="view-sidebar-heading">
+            <strong>项目筛选</strong>
+            <button id="projects-sidebar-toggle" class="outline" aria-controls="projects-sidebar-body" aria-expanded="true">‹</button>
+          </div>
+          <div id="projects-sidebar-body" class="view-sidebar-body"></div>
+        </div>
+      </aside>
+      <aside id="board-sidebar" class="view-sidebar" aria-label="看板筛选" hidden>
+        <div class="board-sidebar-inner">
+          <div class="view-sidebar-heading">
+            <strong>看板筛选</strong>
+            <button id="board-sidebar-toggle" class="outline" aria-controls="board-sidebar-body"
+                    aria-expanded="true">‹</button>
+          </div>
+          <div id="board-sidebar-body" class="view-sidebar-body">
+            <div id="board-filters"></div>
+          </div>
+        </div>
+      </aside>
       <div class="workspace-content">
         <div id="filters" class="filters">
           <div id="table-kind-controls" class="segmented table-kinds" role="group" aria-label="表格类型" hidden>
@@ -144,7 +174,6 @@
           </div>
           <div id="calendar-completions" class="calendar-completions" hidden>
             <button id="calendar-completions-toggle" class="outline" aria-pressed="false">已完成</button>
-            <button id="calendar-completions-ignored" class="link">已忽略…</button>
           </div>
           <label id="calendar-filter" hidden>日历 <select id="filter-calendar"></select></label>
           <label id="event-filter" hidden>发生状态
@@ -156,12 +185,10 @@
             </select>
           </label>
           <div id="todo-filters" hidden></div>
+          <button id="new-todo" class="primary" hidden>新建待办</button>
           <button id="todo-calendar-suggest" class="outline calendar-suggest-entry" hidden>整理到日历</button>
           <label id="list-filter" hidden>待办列表 <select id="filter-list"></select></label>
           <label id="contact-folder-filter" hidden>文件夹 <select id="filter-contact-folder"></select></label>
-          <label id="category-filter">分类 <select id="filter-category"></select></label>
-          <button id="open-categories" class="outline">分类管理</button>
-          <span id="quick-buttons" class="quick-buttons" hidden></span>
           <label id="status-filter" hidden>待办状态
             <select id="filter-status">
               <option value="all">全部状态</option>
@@ -184,6 +211,7 @@
         <section id="calendar-view" aria-label="日历" hidden>
           <p class="outlook-missing" hidden>未配置 Outlook，见 README『连接 Outlook』。本地日程和待办照常可用。</p>
           <div id="calendar-selection" class="calendar-selection" hidden></div>
+          <section id="calendar-expiry-view" aria-label="到期事项" hidden></section>
           <div class="calendar-scroll"><div id="calendar-grid" class="calendar-grid"></div></div>
         </section>
 
@@ -191,8 +219,9 @@
           <p class="outlook-missing" hidden>未配置 Outlook，见 README『连接 Outlook』。本地日程和待办照常可用。</p>
           <p class="todo-selection-hint">单击查看，Ctrl/⌘ 点选、Shift 连选，拖动可框选，Alt 拖动选择文字。</p>
           <div id="todo-selection" class="board-selection" hidden></div>
-          <ul id="todo-items" class="todo-items"></ul>
-          <div id="todo-pager" class="todo-pager" hidden></div>
+          <ul id="todo-items" class="todo-items">
+            <li id="todo-pager" class="todo-pager" hidden></li>
+          </ul>
         </section>
 
         <section id="contacts-view" aria-label="联系人清单" hidden></section>
@@ -215,6 +244,16 @@
           <div id="item-table" tabindex="0"></div>
         </section>
       </div>
+      <aside id="calendar-completions-panel" class="view-sidebar rail-sidebar rail-sidebar-right" aria-label="已完成事项" hidden>
+        <div class="board-sidebar-inner">
+          <div class="view-sidebar-heading">
+            <strong id="calendar-completions-count">已完成</strong>
+            <button id="calendar-completions-ignored" class="link completion-panel-menu" aria-label="已完成事项菜单">…</button>
+            <button id="calendar-completions-sidebar-toggle" class="outline" aria-controls="calendar-completions-sidebar-body" aria-expanded="false">‹</button>
+          </div>
+          <div id="calendar-completions-sidebar-body" class="view-sidebar-body" hidden></div>
+        </div>
+      </aside>
     </section>
 
     <footer class="app-footer">

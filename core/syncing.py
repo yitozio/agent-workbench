@@ -127,7 +127,7 @@ def bind_account(db, connector):
         set_setting(db, "outlook_account", principal)
 
 
-def pull(store, connector: Connector):
+def pull(store, connector: Connector, *, workbench_path=None, after_pull=None):
     window = window_for(today())
     principal = connector.principal()
     with store.read() as db:
@@ -181,7 +181,7 @@ def pull(store, connector: Connector):
                     "id": before["container_id"], "name": before["container_name"],
                 }, raw)
 
-    with store.transaction() as db:
+    with store.transaction(workbench_path=workbench_path) as db:
         current_account = setting(db, "outlook_account")
         current_cursors = {(row["kind"], row["container_id"], row["window"]): row["url"]
                            for row in db.execute("SELECT * FROM cursors")}
@@ -238,6 +238,8 @@ def pull(store, connector: Connector):
             elif version is None:
                 describe("deleted", before, None, item["local_id"])
         refresh_metadata(db, catalog)
+        if after_pull:
+            after_pull(db, old)
         set_setting(db, "event_details_refreshed", "1")
         summary = dict(received=len(incoming), removed=len(absent - incoming.keys()),
                        conflicts=sum(item["sync_state"] == "conflict" for item in list_items(db)))
@@ -273,7 +275,8 @@ def plan(db, allow):
     rows = []
     pending = set(catalog["pending_categories"])
     available = pending | {entry["name"] for entry in catalog["categories"]}
-    for item in list_items(db):
+    items = list_items(db)
+    for item in items:
         state = item["sync_state"]
         if state not in ("new", "modified", "deleted"):
             continue
@@ -297,7 +300,18 @@ def plan(db, allow):
                          item=item, blocked=reason))
     categories = sorted({name for row in rows if row["after"] and not row["blocked"]
                          for name in row["after"]["categories"] if name in pending})
-    return dict(rows=rows, categories=categories,
+    counts = [
+        (sum(bool(row["blocked"]) for row in rows), "条被拦截"),
+        (sum(item["sync_state"] == "conflict" for item in items), "条冲突"),
+        (sum(row["operation"] == "delete" for row in rows), "条删除"),
+        (sum(row["operation"] == "discard" for row in rows), "条本地删除清理"),
+        (sum(row["operation"] == "move" for row in rows), "条移动"),
+        (len(categories), "个新主分类"),
+    ]
+    risks = [f"含 {count} {label}" for count, label in counts if count]
+    if not any(not row["blocked"] for row in rows):
+        risks.append("没有可推送的条目")
+    return dict(rows=rows, categories=categories, safe=not risks, risks=risks,
                 deletes=sum(row["operation"] in ("delete", "move", "discard")
                             and not row["blocked"] for row in rows))
 
