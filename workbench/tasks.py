@@ -4,10 +4,12 @@ The planner (A) writes drafts, the person approves them in the workbench, the ex
 picks approved ones, works under the global agent rules and sets them to review.
 """
 
+import json
 import os
 import re
+import threading
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 
@@ -34,6 +36,8 @@ TRANSITIONS = {
     "start_review": ({"review"}, "reviewing"),
     "stop_review": ({"reviewing"}, "review"),
     "accept": ({"review", "reviewing"}, "done"),
+    "mark_review": ({"blocked"}, "review"),
+    "mark_done": ({"blocked"}, "done"),
     "reject": ({"review", "reviewing", "blocked", "draft"}, "todo"),
     "unreject": ({"todo"}, None),
     "close": ({"todo", "planning", "draft", "approved", "queued", "in-progress", "blocked"}, "closed"),
@@ -133,9 +137,9 @@ def parse_review_conflict(value):
 
 def merge_target(project):
     """The project's 「审核通过后合并到」 branch, or "" to use the delivery's base branch."""
-    from workbench.review_launch import read_settings  # review_launch imports projects, which imports us
+    from workbench.review_flow import default_settings  # Delayed because project loading imports tasks.
     try:
-        return read_settings(project).merge_branch
+        return default_settings(project).merge_branch
     except (ValueError, OSError):
         return ""
 
@@ -239,7 +243,32 @@ def feedback_body(text, newline="\n"):
     return (newline + "  ").join(text.strip().splitlines())
 
 
+_TASK_CACHE = {}
+_TASK_CACHE_LOCK = threading.Lock()
+_TASK_CACHE_LIMIT = 4096
+
+
+def _copy_task(task):
+    return {
+        **task,
+        "sections": dict(task["sections"]),
+        "feedback_entries": [dict(entry) for entry in task["feedback_entries"]],
+    }
+
+
 def read_task(path):
+    key = str(path)
+    try:
+        st = path.stat()
+    except OSError:
+        with _TASK_CACHE_LOCK:
+            _TASK_CACHE.pop(key, None)
+        return None
+    stamp_key = (st.st_mtime_ns, st.st_size)
+    with _TASK_CACHE_LOCK:
+        hit = _TASK_CACHE.get(key)
+        if hit and hit[0] == stamp_key:
+            return _copy_task(hit[1])
     try:
         text = path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError):
@@ -250,7 +279,7 @@ def read_task(path):
         return None
     status = meta.get("status", "draft")
     feedback = FEEDBACK_SECTION.search(text)
-    return {
+    parsed = {
         **{key: meta.get(key, "") for key in FIELDS}, "id": identifier,
         "status": status if status in STATUSES else "draft",
         "archived": meta.get("archived", "").lower() in ("yes", "true", "1"),
@@ -258,16 +287,21 @@ def read_task(path):
         "feedback_editable": status in FEEDBACK_EDITABLE and meta.get("archived", "").lower() not in ("yes", "true", "1"),
         "feedback_unparsed": FEEDBACK_ENTRY.sub("", feedback["body"]).strip() if feedback else "",
         "feedback_entries": [
-            {"id": key, "prefix": match["prefix"][2:], "text": re.sub(r"\n  ", "\n", match["body"])}
-            for key, match in feedback_entries(feedback["body"] if feedback else "")
+            {"id": entry_id, "prefix": match["prefix"][2:], "text": re.sub(r"\n  ", "\n", match["body"])}
+            for entry_id, match in feedback_entries(feedback["body"] if feedback else "")
         ],
         "review_delivery": parse_review_delivery(sections.get("执行记录", "")),
         "review_checkout": parse_review_checkout(sections.get("执行记录", "")),
         **parse_review_conflict(meta.get("review_conflict", "")),
-        "raw_status": status, "file": str(path), "sections": {**{key: value for key, value in sections.items() if key in SECTIONS},
-                     **dict.fromkeys((key for key in SECTIONS if key not in sections), "")},
-        "modified": datetime.fromtimestamp(path.stat().st_mtime, CHINA).isoformat(timespec="seconds"),
+        "raw_status": status, "file": key, "sections": {**{sec: value for sec, value in sections.items() if sec in SECTIONS},
+                     **dict.fromkeys((sec for sec in SECTIONS if sec not in sections), "")},
+        "modified": datetime.fromtimestamp(st.st_mtime, CHINA).isoformat(timespec="seconds"),
     }
+    with _TASK_CACHE_LOCK:
+        if len(_TASK_CACHE) >= _TASK_CACHE_LIMIT:
+            _TASK_CACHE.clear()
+        _TASK_CACHE[key] = (stamp_key, parsed)
+    return _copy_task(parsed)
 
 
 def list_tasks(project):
@@ -349,6 +383,45 @@ def task_path(project, identifier):
     return path
 
 
+def merge_tasks(project, identifiers, title, *, close_sources=False):
+    source_ids = set(identifiers)
+    if len(source_ids) < 2 or len(source_ids) != len(identifiers):
+        raise ValueError("请选择至少两条不同的任务")
+    tasks = {task["id"]: task for task in list_tasks(project)}
+    sources = [tasks.get(identifier) for identifier in identifiers]
+    if any(not task or task["archived"] or task["status"] not in {"todo", "draft"} for task in sources):
+        raise ValueError("只能合并同一项目中未归档的待规划或待确认任务")
+
+    dependencies = dict.fromkeys(dep for task in sources for dep in dependency_ids(task["depends"])
+                                 if dep not in source_ids)
+    goal = "合并以下任务，重新梳理要求后规划：\n\n" + "\n".join(
+        f"- {task['id']} · {task['title']}" for task in sources
+    )
+    notes = []
+    for task in sources:
+        fields = [f"### {task['id']} {task['title']}", f"来源：{task['id']}"]
+        for section in EDIT_SECTIONS.values():
+            content = task["sections"][section]
+            if content:
+                fields.append(f"#### {section}\n\n{content}")
+        notes.append("\n\n".join(fields))
+
+    originals = {Path(task["file"]): Path(task["file"]).read_bytes() for task in sources} if close_sources else {}
+    merged = create_task(project, title, goal=goal, notes="\n\n".join(notes),
+                         depends=", ".join(dependencies), status="todo")
+    closed = []
+    try:
+        for identifier, path in zip(identifiers, originals):
+            change_status(project, identifier, "close")
+            closed.append(path)
+    except Exception:
+        for path in closed:
+            path.write_bytes(originals[path])
+        Path(merged["file"]).unlink()
+        raise
+    return {**merged, "project_id": project["id"], "project_name": project["name"], "project_path": project["path"]}
+
+
 @contextmanager
 def move_task_to_todo(project, identifier):
     """Move a convertible task out of the task list and restore it if creating its todo fails."""
@@ -407,6 +480,45 @@ def set_archived(project, identifier, archived):
     return read_task(path)
 
 
+def project_agent_lock(project, tasks=None):
+    root = Path(project["path"])
+    if project.get("missing") or (root / ".git").exists() or not root.is_dir():
+        return None
+    if tasks is None:
+        tasks = list_tasks({"id": "", "name": root.name, **project})
+    active = next((task for task in tasks if task["status"] == "in-progress"), None)
+    path = root / ".workbench" / "agent.lock"
+    if path.exists() or path.is_symlink():
+        try:
+            if path.is_symlink():
+                raise ValueError("锁文件不能是符号链接")
+            data = json.loads(path.read_text(encoding="utf-8"))
+            owner = data["task_id"]
+            if not TASK_ID.fullmatch(owner):
+                raise ValueError("任务编号格式错误")
+            started = datetime.fromisoformat(data["started_at"])
+            if started.tzinfo is None:
+                started = started.replace(tzinfo=CHINA)
+            stale = (datetime.now(CHINA) - started > timedelta(hours=12) and
+                     not any(task["id"] == owner and task["status"] == "in-progress" for task in tasks))
+            return {"task_id": owner, "executor": str(data["executor"]), "started_at": started.isoformat(),
+                    "stale": stale, "active_task": active["id"] if active else "", "file": True}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return {"task_id": "", "executor": "", "started_at": "", "stale": False,
+                    "active_task": active["id"] if active else "", "file": True, "error": "无法读取锁文件"}
+    if active:
+        return {"task_id": active["id"], "executor": active["executor"], "started_at": active["updated"],
+                "stale": False, "active_task": active["id"], "file": False}
+    return None
+
+
+def clear_stale_agent_lock(project, task_id, started_at):
+    lock = project_agent_lock(project)
+    if not lock or not lock["stale"] or (lock["task_id"], lock["started_at"]) != (task_id, started_at):
+        raise ValueError("锁仍有效或状态已变化，请重新查看项目")
+    (Path(project["path"]) / ".workbench" / "agent.lock").unlink()
+
+
 def change_status(project, identifier, action, feedback="", *, schedule_review=None):
     if action in ("archive", "unarchive"):
         return set_archived(project, identifier, action == "archive")
@@ -417,6 +529,11 @@ def change_status(project, identifier, action, feedback="", *, schedule_review=N
     task = read_task(path)
     if task["status"] not in allowed:
         raise ValueError(f"任务当前为「{STATUSES[task['status']]}」，不能执行这个操作")
+    if action in {"dispatch", "redispatch"}:
+        lock = project_agent_lock(project)
+        if lock and ((lock["file"] and not lock["stale"]) or
+                     (lock["active_task"] and lock["active_task"] != identifier)):
+            raise ValueError("该项目不是 git 仓库，同一时间只能执行一个任务")
     if action == "unreject":
         target = task["returned_from"]
         if task["archived"] or target not in {"draft", "review"}:
@@ -454,7 +571,8 @@ def change_status(project, identifier, action, feedback="", *, schedule_review=N
     if task["status"] == "blocked" and target != "blocked":
         text, removed = re.subn(r"(?m)^## 阻塞[ \t]*\n(?:(?!^## ).*\n?)*", "", text, count=1)
         if removed and (block := task["sections"]["阻塞"]):
-            operation = {"approve": "重新批准", "reject": "退回", "close": "放弃"}[action]
+            operation = {"approve": "重新批准", "reject": "退回", "close": "放弃",
+                         "mark_review": "标为待审核", "mark_done": "标为已完成"}[action]
             original = "\n".join(f"  {line}" if line else "" for line in block.splitlines())
             text = append_section(text, "执行记录", f"- {now} 已解除阻塞（{operation}），原阻塞说明：\n{original}")
     feedback = feedback.strip()
@@ -610,18 +728,17 @@ def append_section(text, name, entry):
     merged = lines[:start + 1] + block + [entry] + ([""] if end < len(lines) else []) + lines[end:]
     return "\n".join(merged) + "\n"
 
-RULES = """工作规则：
-- 遵守你的全局 Agent 规则（例如 ~/.codex/AGENTS.md、~/.claude/CLAUDE.md）：一个任务一个 agent/<task-name> 分支，维护 PROGRESS.md，按规范提交 commit（footer 写 Agent 标识），不批量删除文件。
-- 提交信息不得包含 Co-Authored-By、Claude-Session、Generated with 等 AI 署名行（GitHub 会把 Co-Authored-By 算作贡献者），footer 只写 Agent: 标识。
-- 只在列出的项目目录内工作。
-- 尽量把任务拆成可以相互独立执行的任务。depends 只填写缺了它就无法开始的任务（需要它产出的接口、数据或文件，或必然修改同一段代码而冲突）；只是相关、或先做更好的，不写 depends，在说明里写一句即可。
-- 任务文件位于项目的 .workbench/tasks/ 目录，由 AI Agent 工作台管理。执行者只改 status、executor、updated 字段和「执行总结」「执行记录」「阻塞」段落，不改「审核意见」。不要把 .workbench/ 目录提交到 git。"""
+PROMPT_PRECEDENCE_RULE = (
+    "本条提示词是工作台当前最新要求；本对话中先前粘贴的旧版工作台提示词仅供历史参考，"
+    "如有冲突，以本条最新提示词为准。"
+)
 
-UNATTENDED_RULES = """无人值守执行：
-- 执行时默认用户不在旁边。不要中途提问或等待确认，按顺序尽量完成本轮列出的所有任务。
-- 遇到不明确的实现细节，按任务目标、项目现有做法和全局规则选择最合理的方案继续，在「执行记录」中用一行「假设：…」写明选择和理由，留待审核。
-- 一种方法失败时，先尝试其他可行方法，例如换命令、换工具、查文档或缩小排查范围。
-- 先完成可独立完成的部分，在「执行记录」中说明仍未完成的内容。只有核心目标无法完成且符合阻塞条件时，才标为阻塞。"""
+PLANNER_RULES = """仅在所列项目内读写 .workbench/tasks/ 任务卡（图片 ![](assets/…) 相对于任务目录），不修改项目代码、不维护进度、不提交 Git，不批量删除。"""
+
+EXECUTOR_RULES = """仅在所列项目内工作，遵守全局 Agent 规则并维护进度，不批量删除。
+执行者只改 status、executor、updated 和「执行总结」「执行记录」「阻塞」，保留「审核意见」。"""
+
+GIT_COMMIT_RULE = "- 提交信息不得包含 Co-Authored-By、Claude-Session、Generated with 等 AI 署名行，footer 只写 Agent: 标识。"
 
 FORMAT = """任务文件格式（文件名为 <编号>.md，编号形如 T{day}-01，同一天依次递增，先查看目录中已有编号）：
 ---
@@ -649,7 +766,14 @@ updated: {now}
 """
 
 
-def task_lines(tasks, *, show_dependencies=False):
+def _has_feedback_or_return(tasks):
+    return any(
+        task.get("returned_from") or (task.get("sections") or {}).get("审核意见", "").strip()
+        for task in tasks
+    )
+
+
+def task_lines(tasks, *, show_dependencies=False, show_feedback=False):
     """Group tasks by project folder for a prompt."""
     groups = []  # consecutive runs keep the order the person chose
     for task in tasks:
@@ -661,7 +785,10 @@ def task_lines(tasks, *, show_dependencies=False):
     for (name, path), items in groups:
         lines = [f"- {name}：{path}\\.workbench\\tasks"]
         for task in items:
-            lines.append(f"  - {task['id']} {task['title']}")
+            note = ""
+            if show_feedback and (task.get("returned_from") or (task.get("sections") or {}).get("审核意见", "").strip()):
+                note = "（含审核意见/退回）"
+            lines.append(f"  - {task['id']} {task['title']}{note}")
             if show_dependencies and task.get("dependencies"):
                 labels = [f"{dep['id']} {dep['label']}" + (f"（{dep['status']}）" if dep["status"] else "")
                           for dep in task["dependencies"]]
@@ -715,126 +842,214 @@ def planner_prompt(projects, tasks):
     day = datetime.now(CHINA).strftime("%y%m%d")
     pending = [task for task in tasks if task["status"] in {"todo", "planning"}]
     review = [task for task in tasks if task["status"] in {"draft", "blocked"}]
-    listed = task_lines(tasks) if tasks else "（目前没有待规划的任务）"
+    has_feedback = _has_feedback_or_return(tasks)
+    has_blocked = any(task["status"] == "blocked" for task in tasks)
+    sections = []
+    if pending:
+        sections.append("待规划（todo）或规划中（planning）：\n" + task_lines(pending, show_feedback=True))
     if review:
-        listed = ("待规划（todo）或规划中（planning）：补全并改为 draft\n" + task_lines(pending) + "\n\n" if pending else "") + (
-            "待确认（draft/blocked）：请复核并完善。可改写目标、完成标准、说明和 depends；"
-            "有审核意见时按意见改写；阻塞任务请先读「阻塞」段落和执行记录。完成后将状态设为 draft。\n"
-            + task_lines(review))
+        sections.append("复核并完善已选任务（draft/blocked）；阻塞任务请先读「阻塞」段落和执行记录。\n"
+                        + task_lines(review, show_feedback=True))
+    task_paths = {task["project_path"] for task in tasks}
     extra = "\n".join(f"- {project['name']}：{project['path']}" for project in projects
-                      if project["path"] not in {task["project_path"] for task in tasks})
-    directions = "只处理下面明确列出的、status 为 todo（待规划）或 planning（规划中）的任务文件。"
-    if review:
-        directions += " 另按复核组说明处理下方明确列出的待确认或阻塞任务。"
-    return f"""请帮我在 AI Agent 工作台中规划任务（你在这一轮扮演规划者）。
+                      if project["path"] not in task_paths)
+    if extra:
+        sections.append("其他可新建任务的项目：\n" + extra)
+    listed = "\n\n".join(sections) or "（目前没有待规划的任务）"
 
-{directions}
+    extra_blocks = []
+    if has_feedback:
+        extra_blocks.append("- 按审核意见修订；todo/planning 有退回意见时先读执行记录和退回意见，保留现有「执行总结」。")
+    if has_blocked and not review:
+        extra_blocks.append("- 阻塞任务请先读「阻塞」段落和执行记录，确认前置条件后再改回 draft。")
+    feedback_section = ("\n\n退回与阻塞处理：\n" + "\n".join(extra_blocks)) if extra_blocks else ""
+
+    if extra:
+        create_rule = "- 用户确认新想法后按下方模板新建 draft，执行总结留空。"
+        template_block = "\n\n" + FORMAT.format(day=day, author="你的名称", now=stamp())
+    else:
+        create_rule = f"- 如需拆分或新建任务，先查看目录中已有编号，再按现有任务卡格式与当日（T{day}-xx）递增编号新建 draft，执行总结留空。"
+        template_block = ""
+
+    return f"""你是 AI Agent 工作台的规划者。只处理下面明确列出的任务且状态仍符合分组。
+{PROMPT_PRECEDENCE_RULE}
+
 {listed}
-{("其他可以新建任务的项目：" + chr(10) + extra + chr(10)) if extra else ""}
-{("对每个列出的任务：" if review else "对每个待规划任务：")}
-1. 阅读对应项目的代码、README 和 PROGRESS.md，理解现状。默认无人值守：不清楚的地方不要停下来问，按项目现状和全局规则选最合理的做法，在「说明」中用一行「假设：…」写明。{planner_progress_note(projects, tasks)}
-2. 在同一个任务文件里补全「目标」「完成标准」「说明」，必要时改写 title、填写 depends（依赖的任务编号）。按无人值守执行来写，完成标准须能由执行者自行验证。会改变任务目标、必须由用户决定的问题，在「说明」中用一行「待确认：…」列出并给出建议，照常改为 draft，由用户在工作台确认时决定。一件事太大时，可以拆成多个任务文件。
-3. 写完把 status 改为 draft（待确认），author 写你自己的名称（例如 Claude、Codex、ChatGPT），更新 updated。
-status 为 todo 或 planning 且「审核意见」里有我的退回意见的任务，是被退回重新规划的：先读执行记录和退回意见，按意见改写，写完同样改为 draft。
-退回重规划时保留现有「执行总结」；新任务将该段留空。
-我也可能直接告诉你新的想法：和我确认后，在对应项目的 .workbench/tasks/ 新建任务文件，status 写 draft。
-你只写任务文件，不修改项目中的其他文件，也不执行任务。我会在工作台中确认后交给执行者。
-处理完后给我一份简短汇总：每个任务的编号、标题和需要我注意的地方。
 
-{UNATTENDED_RULES}
+规划步骤与字段边界：
+- 阅读项目代码、README 和 PROGRESS.md。无人值守，按项目现状处理不明确的细节，在「说明」写「假设：…」；会改变目标的问题写「待确认：…」并给出建议。{planner_progress_note(projects, tasks)}
+- 只补写任务卡的目标、完成标准、说明（保留用户已填写的原始描述及粘贴图片 ![](assets/…)），必要时改 title、depends。完成标准须能由执行者自行验证。尽量把任务拆成可以相互独立执行的任务；depends 只写缺少其产出或存在同一代码冲突时无法开始的任务。
+- 完成设 status: draft，author 写规划者名称，更新 updated。{feedback_section}
 
-{RULES}
-- 任务文件中的 ![](assets/…) 图片位于同目录的 assets/ 下，需要时可打开查看；规划者也可用同样格式引用图片。
-
-{FORMAT.format(day=day, author='你的名称', now=stamp())}"""
+约束与输出汇总：
+- {PLANNER_RULES}
+{create_rule}
+- 汇总各任务编号、标题和待确认事项。{template_block}"""
 
 
-EXECUTOR_WORKTREE_RULES = """- 不留失效分支：分支 rebase 并快进进集成分支后旧分支即失效，不另建备份分支；执行者快进后立即删除任务分支和工作树，所以任务一完成，代码已在集成分支、任务分支已删除。任务被放弃或被其他任务取代时，删除它的 agent/<编号> 分支和工作树（git worktree remove 不加 --force），删除前把分支名和完整 hash 写进执行记录，需要时用 git branch <名> <hash> 恢复。本条就是用户对删除这类失效分支和工作树的授权，不必再问。
-- 主目录始终停在 {branch}：不要在主目录 git switch/checkout 到任务分支。在项目目录的 .worktrees/<任务编号> 下，从 {branch} 创建 agent/<任务编号> 分支和工作树。依赖任务交付后，其代码应已进入 {branch}；从该集成分支开始。
-- 交付前 rebase 到最新的 {branch}，解决冲突并把本任务压缩成 1 个提交，然后重新验证。提交标题为 <emoji> <type>(<scope>): <编号> <标题>，正文写「做了什么」，footer 写 Agent: <执行者>。
-- 若 {branch} 检出在主目录，执行 git -C "<主目录>" merge --ff-only agent/<任务编号>；若未在任何工作树检出，在任务工作树运行 git fetch . agent/<任务编号>:{branch}。不切换主目录，不用 --force、reset 或 branch -f 移动集成分支。
-- 快进失败时，若 {branch} 又前进，重新 rebase、压缩、验证并重试；若主目录未提交的修改妨碍快进，保留修改，标记 blocked 并在「阻塞」列出文件。
-- 任务一完成就进 {branch}，不等审核：确认提交已进入 {branch} 后，写交付记录，再用 git worktree remove（不加 --force）删除任务工作树、git branch -d 删除 agent/<任务编号> 分支，然后标为待审核。审核状态不影响代码是否在 {branch}。
-- 工作台的「开始审核」「结束审核」「审核通过」只改任务状态，不切换主目录、不检出任务分支、不 rebase 或压缩；审核只用来标记用户还没看过的交付；用户直接在主目录的 {branch} 上验收，交付前必须已快进进 {branch}。
-- 交付：仓库 <项目主目录（Git 仓库根目录）>，分支 agent/<任务编号>，提交 <短 hash>，基于 {branch}@<父提交短 hash>。交付记录单独占一行，不在同一行追加完整 hash、清理记录等其他内容，另起一行写。
-- 退回后在已进入 {branch} 的提交之上继续：从最新的 {branch} 新建 agent/<任务编号> 分支和工作树，把修改作为新提交追加（不 revert、不改写已进入 {branch} 的提交），压缩成 1 个新提交并快进，删除分支和工作树，再追加一行交付记录。历史始终线性。"""
+GIT_DELIVERY_HEADING = "Git 交付与分支规范"
+FILE_DELIVERY_HEADING = "目录锁与备份规范"
+
+EXECUTOR_WORKTREE_RULES = """- 仓库尚无提交时按「阻塞」交接。{bootstrap}
+- 保留主目录当前检出；从 {branch} 创建 agent/<任务编号> 分支及 .worktrees/<任务编号> 工作树前，确认依赖已进入 {branch}。不要提交 .workbench/。
+- 在 .worktrees/<任务编号> 工作树开发时，读写任务卡（.workbench/tasks/<编号>.md）与保存截图（.workbench/tasks/assets/<编号>/）一律使用项目主目录路径，不得在工作树内新建 .workbench/。
+- 交付前 rebase 到最新的 {branch}，解决冲突、压缩成 1 个提交并重验。标题：<emoji> <type>(<scope>): <编号> <标题>；正文写改动。
+- {branch} 检出在主目录时，用 git -C "<主目录>" merge --ff-only agent/<任务编号>；若检出在其他工作树，在该工作树执行同样的快进合并；若未在任何工作树检出，在任务工作树用 git fetch . agent/<任务编号>:{branch}。不切换主目录，不用 --force、reset 或 branch -f 移动集成分支；交付只快进本地集成分支，除非任务卡明确要求，否则不要执行 git push。若 {branch} 前进则重做 rebase、压缩和验证；未提交改动挡住快进时保留并在「阻塞」列出文件。
+- 审核前确认已快进，单独写一行交付记录：
+  交付：仓库 <项目主目录（Git 仓库根目录）>，分支 agent/<任务编号>，提交 <短 hash>，基于 {branch}@<父提交短 hash>
+- 交付或任务被放弃、取代时，另行记录分支名和完整 hash（可用 git branch <名> <hash> 恢复），用 git worktree remove（不加 --force）及 git branch -d 清理，不另建备份。已交付但主目录当前检出的分支不包含任务提交时，用单次命令 git -c branch.agent/<任务编号>.remote=. -c branch.agent/<任务编号>.merge=refs/heads/{branch} branch -d agent/<任务编号>，以交付分支核对合并状态。
+- 完成交付与清理后写执行总结和交付记录，设 review 等待审核。
+- 审核只改任务状态，直接在主目录验收。退回后从最新 {branch} 重建同名分支和工作树，只追加一个新提交和交付记录，沿用快进及清理流程，不 revert 或改写集成历史。"""
+
+
+EXECUTOR_FILE_RULES = """- 认领前在项目目录以独占新建方式（例如 Python open(path, "x")）创建 .workbench/agent.lock，内容为 JSON，包含 task_id、executor、started_at（带时区的 ISO 时间）。锁已存在时跳过，保留 queued，在执行记录写明占用者。
+- 每个原文件第一次修改或删除前，按相同相对路径备份到 .workbench/backups/<任务编号>/。新文件只记录路径。写入前复读，检测到变化时先理解并合并对方内容。
+- 完成或阻塞后核对锁归自己，再删除该锁文件。执行记录列出新增、修改、删除及恢复方法；恢复原文件时从备份目录复制回相对路径。
+- 交付：目录 <项目路径>，修改 N 个文件，备份 .workbench/backups/<编号>/。审核只修改任务状态。"""
+
+
+def _classify_executor_projects(tasks):
+    targets = {}
+    plain = set()
+    for task in tasks:
+        key = task.get("project_name", ""), task.get("project_path", "")
+        if key[1] and not (Path(key[1]) / ".git").exists():
+            plain.add(key)
+        elif key not in targets:
+            targets[key] = (merge_target({"path": key[1]}) if key[1] else "") or "dev"
+    return targets, plain
+
+
+def _executor_git_delivery_block(targets):
+    names = set(targets.values()) or {"dev"}
+    branch = next(iter(names)) if len(names) == 1 else "集成分支"
+    bootstrap = ""
+    if "dev" in names:
+        prefix = "集成分支为 dev 的项目，" if len(names) > 1 else ""
+        bootstrap = (
+            f"{prefix}尚无本地 dev 时，先用 git branch dev <基线> 创建。"
+            "基线优先取本地 main、其次 master；两者均缺失时使用当前分支的有效 HEAD。"
+            "若主目录处于分离头指针（detached HEAD）且没有可用的主分支，按「阻塞」交接。"
+        )
+    if names - {"dev"}:
+        bootstrap += "显式配置的其他集成分支不存在时，按「阻塞」交接。"
+
+    sections = [GIT_DELIVERY_HEADING + "："]
+    if targets:
+        sections.append("Git 项目：" + "；".join(f"{name}（{path}）" for name, path in targets) + "。")
+    if len(names) > 1:
+        sections.append("- 各项目的集成分支：" + "；".join(
+            f"{name}（{path}）为 {target}" for (name, path), target in targets.items()
+        ) + "。")
+    sections.extend(("提交与分支规范：", GIT_COMMIT_RULE,
+                     EXECUTOR_WORKTREE_RULES.format(branch=branch, bootstrap=bootstrap)))
+    return "\n".join(sections).replace("从 集成分支 创建", "从集成分支创建")
+
+
+def _executor_delivery_rules(targets, plain, *, preview=False):
+    sections = []
+    if plain:
+        label = "非 git 项目：" if targets else "目录项目："
+        sections.append(FILE_DELIVERY_HEADING + "：\n" + label +
+                        "；".join(f"{name}（{path}）" for name, path in sorted(plain)) + "。\n" +
+                        EXECUTOR_FILE_RULES)
+    if targets or preview:
+        sections.append(_executor_git_delivery_block(targets))
+    return "\n".join(sections)
 
 
 def executor_worktree_rules(tasks):
-    """EXECUTOR_WORKTREE_RULES with the integration branch named when every listed project has
-    the same 「审核通过后合并到」; projects that differ get one line each."""
-    targets = {}
-    for task in tasks:
-        key = task.get("project_name", ""), task.get("project_path", "")
-        if key not in targets:
-            targets[key] = merge_target({"path": key[1]}) if key[1] else ""
-    names = set(targets.values())
-    if len(names) == 1 and "" not in names:
-        branch = names.pop()
-        return EXECUTOR_WORKTREE_RULES.format(branch=branch)
-    named = [f"{name} 为 {branch}" if branch else f"{name} 未设置，用主目录当前检出的分支"
-             for (name, _), branch in targets.items()]
-    generic = EXECUTOR_WORKTREE_RULES.format(branch="集成分支").replace("从 集成分支 创建", "从集成分支创建")
-    if not any(targets.values()):
-        return generic
-    return generic + "\n- 各项目的集成分支：" + "；".join(named) + "。"
+    """Return the delivery rules for the listed projects or the default preview."""
+    targets, plain = _classify_executor_projects(tasks)
+    return _executor_delivery_rules(targets, plain, preview=not tasks)
 
 
 def executor_prompt(tasks, app_root=None):
     root = Path(app_root or Path(__file__).resolve().parents[1]).resolve()
+    targets, plain = _classify_executor_projects(tasks)
+    has_git = bool(targets) or not tasks
+    has_deps = any(task.get("dependencies") or task.get("depends") for task in tasks)
+
+    if has_git and plain:
+        verify_template = "<命令 → 结果；Git 项目另写基于提交 <hash>>"
+        record_rule = "在「执行记录」追加验证命令与结果、产出位置和适用的分支、提交及交付记录，完成后设 review。"
+        incomplete_delivery = "按项目规则处理未完成工作（Git 项目提交已完成部分、非 git 项目保存已完成部分）"
+    elif has_git:
+        verify_template = "<命令 → 结果，基于提交 <hash>>"
+        record_rule = "在「执行记录」追加验证命令与结果、产出位置和适用的分支、提交及交付记录，完成后设 review。"
+        incomplete_delivery = "按项目规则提交已完成的部分"
+    else:
+        verify_template = "<命令 → 结果>"
+        record_rule = "在「执行记录」追加验证命令与结果、产出位置及交付记录，完成后设 review。"
+        incomplete_delivery = "按项目规则保存已完成的部分"
     restarts = ""
-    if any(task.get("project_path") and Path(task["project_path"]).resolve() == root for task in tasks):
+    if any(path and Path(path).resolve() == root for _, path in targets):
         restarts = (
-            "\n- 工作台自身项目快进到集成分支（本仓库为 dev）并删除任务分支和工作树后，"
+            "\n- 工作台自身项目快进到其集成分支并删除任务分支和工作树后，"
             "若改动涉及服务端（.py、pyproject.toml、uv.lock 或启动脚本），"
             "在主目录运行 .\\start-workbench.ps1 -Restart，并在执行记录写明结果。"
             "只修改 web/static/ 或文档时无需重启，在执行总结写「刷新浏览器即可看到」。"
             "审核前后如需重启，由用户自行操作。"
         )
-    return f"""请帮我执行 AI Agent 工作台中已派发的任务（你在这一轮扮演执行者）。
 
-{UNATTENDED_RULES}
+    dep_rule = (
+        "1. 读任务卡（.workbench/tasks/<编号>.md）：depends 须为 review、reviewing、done 或 closed，且交付记录证明产出可用；否则跳过并记录等哪个任务。"
+        if has_deps else
+        "1. 读任务卡（.workbench/tasks/<编号>.md），确认无阻塞依赖。"
+    )
+    claim_parts = []
+    if has_git:
+        claim_parts.append(f"按「{GIT_DELIVERY_HEADING}」创建工作树")
+    if plain:
+        claim_parts.append(f"按「{FILE_DELIVERY_HEADING}」创建 .workbench/agent.lock")
+    claim_hint = "；".join(claim_parts)
 
-请到下面每个目录查找 status 为 queued（已派发）的任务文件，按列出的顺序逐个执行：
+    progress_block = executor_progress_rules([
+        task for task in tasks if (task.get("project_name", ""), task.get("project_path", "")) in targets
+    ])
+    delivery_block = _executor_delivery_rules(targets, plain, preview=not tasks) + restarts
+
+    return f"""你是 AI Agent 工作台的执行者，只按顺序处理所列项目与编号且 status 为 queued（已派发）的任务。
+{PROMPT_PRECEDENCE_RULE}
+
 {task_lines(tasks, show_dependencies=True)}
 
-对每个任务：
-1. 读取任务文件。只有 status 为 queued 且编号与项目均在本提示词列表中的任务才执行。状态为 approved（待执行）的任务尚未派发给你，请跳过。depends 中的任务状态为 review、reviewing、done 或 closed 时可以开始；开始前确认依赖的交付提交已进入集成分支；否则跳过并在执行记录中写明在等哪个任务。
-2. 开始前把 status 改为 in-progress，executor 写你自己的名称（例如 Claude、Codex），更新 updated，保留 dispatched。
-3. 进入该项目目录，按目标和完成标准完成工作并验证。
-4. 每轮完成后先按以下格式重写整个「执行总结」，只保留本轮结果，再在「执行记录」追加本轮条目。旧任务缺少「执行总结」时，在「说明」后、「阻塞」或「执行记录」前添加这一段。
+无人值守执行：
+不要中途提问或等待确认。实现细节按现状决定，在「执行记录」写「假设：…」和理由；失败先试其他可行方法，先完成可独立完成的部分。
+{EXECUTOR_RULES}
+
+一、认领与隔离环境
+{dep_rule}
+2. 认领并设 status: in-progress，executor 写你的名称，更新 updated，保留 dispatched（{claim_hint}）。
+
+二、实现、验证与进度维护
+3. 按完成标准实现并验证。{progress_block}
+
+三、交付、清理与服务重启
+{delivery_block}
+
+四、总结、记录与阻塞处理
+4. 交付后重写整个「执行总结」，只留本轮（缺失时加在「说明」后、「阻塞」或「执行记录」前）：
 
    ## 执行总结
 
-   - 做了什么：<一到三句，说明改了什么、新增了什么>
-   - 效果：<可观察的结果，例如前后对比、数字、截图 ![](assets/<编号>/xxx.png)>
-   - 验证：<命令 → 结果，基于提交 <hash>>
-   - 未完成 / 风险：<没有就写「无」>
-   - 如何验收：<用户在项目主目录（已含本任务提交的集成分支）验收时，打开哪里、点什么、应该看到什么>
-     需要工作台额外打开网页、目录或常用文档时，在「如何验收」下另起一行「打开：<HTTP/HTTPS 网址或项目内相对路径>」；每行一项。
-     验收要看的文件或文件夹写绝对路径，或写相对项目根目录的路径，并用反引号包起来（例如 `docs/说明.md`），工作台会把它显示成可点击打开的链接。
+   - 做了什么：<改动简述>
+   - 效果：<可观察结果；界面改动附 ![](assets/<编号>/xxx.png) 相对于任务目录，保存到 .workbench/tasks/assets/<编号>/>
+   - 验证：{verify_template}
+   - 未完成 / 风险：<无或具体事项；阻塞时指向阻塞段落>
+   - 如何验收：<在项目主目录打开哪里、点什么、应看到什么>
+     需额外打开的网页、文件或目录各写一行「打开：<HTTP/HTTPS 网址或项目内相对路径>」。
+     验收文件或目录写绝对路径或项目相对路径，用反引号包起来。
 
-   界面类改动的「效果」至少附一张截图，存放在 .workbench/tasks/assets/<编号>/。
-   在「执行记录」写明分支、commit、验证命令和结果、产出位置，按下方规则写入交付记录，再把 status 改为 review。
-5. 核心目标无法完成时，只在以下情况把 status 改为 blocked：
-   - 需要用户本人操作，例如登录、授权、输入密码或验证码、插拔设备、现场查看实物或点击确认窗口。
-   - 缺少本机没有且需要用户提供的账号、密钥、文件或外部信息。
-   - 需要执行不可撤销或越权的操作，例如批量删除、修改生产环境、对外发送消息、修改用户全局配置，或遇到全局规则要求先问用户的情况。
-   - 存在至少两种合理选择，且选择会改变任务目标本身，而非实现细节。
-   除以上情况外不要标为 blocked。需要阻塞时，先按第 4 步格式重写「执行总结」至当前进度，在「未完成 / 风险」中指向阻塞段落。然后在「执行总结」后、「执行记录」前填写：
+   {record_rule}
+5. 核心目标无法完成，且需要用户本人操作、本机没有且需要用户提供的资料、需要不可撤销或越权操作（含全局规则要求确认），或选择会改变任务目标本身时设 blocked。除以上情况外不要标为 blocked。先更新总结，在「执行记录」前填写：
 
    ## 阻塞
 
    - 时间：<当前时间>（执行者：<姓名>）
-   - 原因：<一两句话说明阻塞原因>
-   - 需要你做：
-     1. <具体步骤，写明按钮、文件路径或命令>
-   - 完成后：<说明执行者如何继续，例如在工作台点「重新批准」>
+   - 原因：<阻塞原因>
+   - 需要你做：<具体操作>
+   - 完成后：<恢复步骤>
 
-   「执行记录」只追加一行「阻塞，见阻塞段落」，然后继续下一个。
-6. 会话结束前任务没有完成时，提交已完成的部分，把 status 改为 blocked，在「阻塞」中写「会话额度不足，需要重新批准并派发」，不要停在 in-progress。
-全部处理完后，给我一份简短汇总。
-
-{RULES}
-- 任务文件中的 ![](assets/…) 图片位于同目录的 assets/ 下，需要时可打开查看；规划者也可用同样格式引用图片。
-{executor_worktree_rules(tasks)}{executor_progress_rules(tasks)}{restarts}"""
+   「执行记录」只追加「阻塞，见阻塞段落」，继续下一项。会话额度将尽时，{incomplete_delivery}，把 status 改为 blocked，写「会话额度不足，需要重新批准并派发」。
+6. 全部处理后简要汇总。"""

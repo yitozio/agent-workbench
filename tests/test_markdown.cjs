@@ -7,6 +7,11 @@ const context = vm.createContext({});
 vm.runInContext(fs.readFileSync(path.join(__dirname, "../web/static/markdown.js"), "utf8"), context);
 const render = context.markdownHtml;
 
+assert.equal(
+  render("第一段\n段内换行\n\n\n第二段"),
+  "<p>第一段<br>段内换行</p><p>第二段</p>"
+);
+
 const html = render([
   "- 提交记录",
   "",

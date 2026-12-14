@@ -16,12 +16,18 @@ function applyStates(states) {
 }
 const taskStates = {"in-progress": "进行中", "handed-off": "已交接", blocked: "阻塞", done: "已完成"};
 const boardTaskOrder = ["reviewing", "review", "blocked", "in-progress", "queued", "approved", "todo", "planning", "draft", "done", "closed"];
+const boardTaskSortKey = "wb-board-task-sort";
+let boardTaskSort = readStored(boardTaskSortKey, "status") === "manual" ? "manual" : "status";
+function setBoardTaskSort(value) {
+  boardTaskSort = value;
+  writeStored(boardTaskSortKey, value);
+}
 const boardGroupsPreference = {
   grouping: readStored("wb-board-grouping", null),
   collapsed: readStored("wb-board-project-groups-collapsed", {}),
   statusOrder: readStored("wb-board-status-group-order", []),
 };
-const wb = {active: null, board: null, boardLoad: 0, boardProjectCounts: {},
+const wb = {active: null, board: null, boardLoad: 0, projectsLoad: 0, boardProjectCounts: {},
   boardProjectFilter: readStored("wb-board-project-filter", ["active"]),
   boardTaskFilter: readBoardTaskFilter(),
   hideEmptyBoardProjects: readStored("wb-board-hide-empty", false), projects: null, sources: [], todos: null,
@@ -113,14 +119,20 @@ function activity(card) {
   return [card.git?.last_commit_at, card.modified_at].filter(Boolean).sort().pop() || "";
 }
 
-async function loadWorkbench({background = false} = {}) {
+async function loadWorkbench({background = false, refresh = false} = {}) {
   if (view === "workload") return loadWorkload();
   if (!workbenchViews.has(view)) return;
   const current = view;
   const tasks = [];
-  const generation = current === "board" ? ++wb.boardLoad : null;
+  if (current === "home" || current === "board") {
+    tasks.push(api("/task-display-order").then(({order}) => {
+      taskDisplayOrder = new Map(order.map((key, index) => [JSON.stringify(key), index]));
+    }));
+  }
+  const generation = current === "board" ? ++wb.boardLoad : current === "projects" ? ++wb.projectsLoad : null;
   const statesReady = !wb.states && current !== "projects" ?
     api("/project-states").then(result => applyStates(result.states)) : Promise.resolve();
+  let forceRefreshPromise = null;
   if (current === "home") {
     tasks.push(api("/board?status=active").then(result => { wb.active = result.projects; }));
     tasks.push(api("/project-todos?status=open").then(result => { wb.todos = result.todos; }));
@@ -131,28 +143,46 @@ async function loadWorkbench({background = false} = {}) {
       }
     }));
   } else if (current === "board") {
-    tasks.push(api("/projects/discoveries").then(result => {
-      if (generation === wb.boardLoad) wb.discoveries = result.projects;
-    }));
+    api("/projects/discoveries").then(result => {
+      if (generation === wb.boardLoad && !discoveriesPending) {
+        wb.discoveries = result.projects;
+        if (view === "board" && !wb.loading) renderBoard();
+      }
+    }).catch(() => {});
     const records = loadTasks();
-    tasks.push(records, Promise.all([statesReady, records]).then(async () => {
+    const fetchBoard = (extraQuery = "") => statesReady.then(async () => {
       const keys = Object.keys(projectStates);
       if (Array.isArray(wb.boardProjectFilter)) wb.boardProjectFilter = wb.boardProjectFilter.filter(key => keys.includes(key));
       const chosen = keys.filter(key => filterIncludes(wb.boardProjectFilter, key));
-      const results = await Promise.all(chosen.filter(key => wb.boardProjectCounts[key] !== 0)
-        .map(key => api("/board?status=" + encodeURIComponent(key))));
+      const results = await Promise.all(chosen.filter(key => wb.boardProjectCounts?.[key] !== 0)
+        .map(key => api("/board?status=" + encodeURIComponent(key) + extraQuery)));
       if (generation === wb.boardLoad) wb.board = results.flatMap(result => result.projects);
-    }));
+    });
+    tasks.push(records, fetchBoard());
+    if (refresh) forceRefreshPromise = fetchBoard("&refresh=true");
     if (!wb.layout) tasks.push(api("/board/layout").then(layout => { wb.layout = layout; }));
   } else {
     if (projectList.mode === "gantt") tasks.push(refreshProjectGanttTasks(false));
-    tasks.push(api("/projects").then(result => {
-      wb.projects = result.projects;
+    const applyProjectMeta = (result, mergeCached = false) => {
+      const previous = mergeCached && Array.isArray(wb.projects) ?
+        new Map(wb.projects.map(item => [item.id, item])) : null;
+      wb.projects = previous ? result.projects.map(item => {
+        const old = previous.get(item.id);
+        return old ? {...item, git: item.git ?? old.git, last_activity: item.last_activity || old.last_activity} : item;
+      }) : result.projects;
       wb.sources = result.sources;
       wb.missingSources = result.missing_sources || [];
       wb.extraPaths = result.extra_paths || [];
       applyStates(result.states);
+    };
+    tasks.push(api("/projects?activity=false&git=false&scan=false").then(result => {
+      if (generation === wb.projectsLoad) applyProjectMeta(result, true);
     }));
+    api("/projects").then(result => {
+      if (generation !== wb.projectsLoad) return;
+      applyProjectMeta(result, false);
+      if (view === "projects" && !wb.renaming && !projectList.openFilter) renderProjects();
+    }).catch(() => {});
   }
   tasks.push(statesReady);
   wb.loading = true;
@@ -163,19 +193,26 @@ async function loadWorkbench({background = false} = {}) {
   try {
     await Promise.all(tasks);
   } finally {
-    if (generation === null || generation === wb.boardLoad) {
+    if (generation === null || (current === "board" ? generation === wb.boardLoad : current === "projects" ? generation === wb.projectsLoad : true)) {
       wb.loading = false;
       if (view === current && !(background && wb.editing)) renderWorkbench();
     }
+  }
+  if (forceRefreshPromise) {
+    await forceRefreshPromise;
+    if (generation === wb.boardLoad && view === "board" && !wb.editing) renderBoard();
   }
 }
 
 function renderWorkbench() {
   const titles = {home: "今天", board: "项目看板", projects: "项目管理", workload: "工作量"};
-  $("view-title").textContent = titles[view];
+  document.title = titles[view] + " · AI Agent 工作台";
   if (view === "home") renderHome();
   else if (view === "board") renderBoard();
-  else if (view === "workload") renderWorkload();
+  else if (view === "workload") {
+    $("view-summary").textContent = "";
+    renderWorkload();
+  }
   else renderProjects();
 }
 
@@ -374,7 +411,7 @@ function editOnDouble(panel, edit) {
 let boardRowClickTimer = null;
 function onRowClick(node, expand, edit, activeView = "board") {
   const rowGesture = event => !event.altKey && !getSelection()?.toString() && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
-    !event.target.closest("input, .todo-tools, .board-editor-row, .board-project-tag, .outlook-todo-detail");
+    !event.target.closest("input, .task-number, .todo-tools, .board-editor-row, .board-project-tag, .outlook-todo-detail");
   node.addEventListener("click", event => {
     if (!rowGesture(event)) return;
     if (activeView === "home" && !event.target.closest(".todo-title, .todo-detail")) return;
@@ -411,7 +448,7 @@ function dismissInlineDetailOutside(event) {
   if (event.button !== 0 || busy || tk.dragging || wb.dragging) return;
   if (event.target === document.documentElement && event.clientX >= event.target.clientWidth) return; // page scrollbar
   if (event.ctrlKey || event.metaKey || event.shiftKey ||
-      event.target.closest(".context-menu, dialog, #toast, #board-selection, .state-picker-menu, .todo-tools, .task-dependency-marker, .wb-add, [draggable=true]")) return;
+      event.target.closest(".context-menu, dialog, #toast, #board-selection, .state-picker-menu, .todo-tools, .task-dependency-marker, .task-number, .wb-add, [draggable=true]")) return;
   const activeOutlook = currentOutlookEditor();
   const outlook = activeOutlook?.view === view ? activeOutlook : null;
   const boardDetail = wb.editing ? currentBoardDetail() : null;
@@ -772,7 +809,7 @@ function boardTodoRow(todo) {
     pickContextRow(row);
     const selected = boardSelectedItems();
     if (selected.length > 1) return showBoardBatchMenu(event, selected);
-    const promoteActions = boardBatchActions(selected).filter(item => item.name === "promote");
+    const promoteActions = boardBatchActions(selected).filter(item => ["promote", "plan"].includes(item.name));
     showContextMenu(event, [
       ...boardActionMenu(promoteActions),
       ...(promoteActions.length ? ["-"] : []),
@@ -823,21 +860,161 @@ function boardTodoRow(todo) {
   }))];
 }
 
-function boardTaskRow(task, position = 0, {home = false} = {}) {
+let taskDrag;
+let taskDisplayOrder = new Map();
+
+function sortDisplayedTasks(entries, getTask = entry => entry) {
+  const key = task => JSON.stringify([task.project_id, task.id]);
+  const rank = entry => taskDisplayOrder.get(key(getTask(entry))) ?? Infinity;
+  const projects = new Map();
+  for (const entry of entries) {
+    const project = getTask(entry).project_id;
+    if (!projects.has(project)) projects.set(project, []);
+    projects.get(project).push(entry);
+  }
+  return [...entries].sort((a, b) => rank(a) - rank(b))
+    .map(entry => projects.get(getTask(entry).project_id).shift());
+}
+
+function clearTaskDrag() {
+  if (!taskDrag) return;
+  for (const node of taskDrag.rows) node.classList.remove("dragging", "drop-before", "drop-after");
+  for (const zone of taskDrag.zones) zone.classList.remove("task-drop-zone");
+  taskDrag = null;
+  tk.dragging = null;
+}
+
+function bindTaskDrag(row, task, shared) {
+  const bucket = JSON.stringify(shared ? ["", task.status, task.archived] : [task.project_id, task.archived]);
+  row.dataset.taskBucket = bucket;
+  for (const handle of row.querySelectorAll(".task-row-title, .task-row-status")) {
+    handle.addEventListener("pointerdown", event => {
+      if (!event.altKey) return;
+      handle.draggable = false;
+      const restore = () => {
+        handle.draggable = true;
+        window.removeEventListener("pointerup", restore, true);
+        window.removeEventListener("blur", restore, true);
+      };
+      window.addEventListener("pointerup", restore, true);
+      window.addEventListener("blur", restore, true);
+    });
+    handle.addEventListener("dragstart", event => {
+      if (event.target !== handle) return;
+      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || row.classList.contains("board-select-text")) {
+        event.preventDefault();
+        return;
+      }
+      const scope = shared ? row.parentElement : row.closest("#board-view");
+      const rows = [...scope.querySelectorAll(".task-row[data-task-bucket]")]
+        .filter(node => node.dataset.taskBucket === bucket);
+      const moving = tk.picked.has(row.dataset.key) ? rows.filter(node => tk.picked.has(node.dataset.key)) : [row];
+      const picked = moving.map(node => node.dataset.key);
+      const zones = new Set(rows.map(node => node.parentElement));
+      const drag = {bucket, picked, scope, rows, zones};
+      taskDrag = drag;
+      requestAnimationFrame(() => {
+        if (taskDrag !== drag) return;
+        for (const node of moving) node.classList.add("dragging");
+        for (const zone of zones) zone.classList.add("task-drop-zone");
+      });
+      tk.dragging = "task-order";
+      event.dataTransfer.effectAllowed = "move";
+      event.dataTransfer.setData("text/plain", task.id);
+      const rect = row.getBoundingClientRect();
+      const offsetX = event.clientX ? Math.max(0, event.clientX - rect.left) : 24;
+      const offsetY = event.clientY ? Math.max(0, event.clientY - rect.top) : Math.round(rect.height / 2);
+      event.dataTransfer.setDragImage?.(row, offsetX, offsetY);
+      startDragScroll(row, ".task-row:is(.drop-before, .drop-after)");
+    });
+    handle.addEventListener("dragend", () => {
+      clearTaskDrag();
+    });
+  }
+  function clearDrop(node = row) {
+    node.classList.remove("drop-before", "drop-after");
+  }
+  const accepts = () => taskDrag?.bucket === bucket && !taskDrag.picked.includes(row.dataset.key) &&
+    taskDrag.scope.contains(row);
+  const dropsAfter = event => {
+    const {top, height} = row.getBoundingClientRect();
+    return event.clientY > top + height / 2;
+  };
+  row.addEventListener("dragover", event => {
+    if (!accepts()) {
+      if (taskDrag) event.dataTransfer.dropEffect = "none";
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    event.dataTransfer.dropEffect = "move";
+    const after = dropsAfter(event);
+    row.classList.toggle("drop-before", !after);
+    row.classList.toggle("drop-after", after);
+  });
+  row.addEventListener("dragleave", event => {
+    if (!row.contains(event.relatedTarget)) clearDrop();
+  });
+  row.addEventListener("drop", async event => {
+    if (!accepts()) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const {scope, rows} = taskDrag;
+    const picked = new Set(taskDrag.picked);
+    const after = dropsAfter(event);
+    clearTaskDrag();
+    try {
+      if (shared) {
+        const rows = [...scope.querySelectorAll(".task-row[data-task-bucket]")]
+          .filter(node => node.dataset.taskBucket === bucket);
+        const remaining = rows.filter(node => !picked.has(node.dataset.key));
+        remaining.splice(remaining.indexOf(row) + Number(after), 0, ...rows.filter(node => picked.has(node.dataset.key)));
+        const {order} = await api("/task-display-order", "PUT", remaining.map(node => taskRef(node.boardItem.item)));
+        taskDisplayOrder = new Map(order.map((key, index) => [JSON.stringify(key), index]));
+        await loadWorkbench({background: true});
+        toast("已保存任务顺序");
+        return;
+      }
+      const payload = {ids: [...picked].map(key => JSON.parse(key)[2]), target: task.id, after};
+      const {tasks} = await api("/projects/" + task.project_id + "/task-order", "PUT", payload);
+      if (boardTaskSort === "status" && rows.some(node =>
+        picked.has(node.dataset.key) && node.boardItem.item.status !== task.status)) {
+        setBoardTaskSort("manual");
+      }
+      ++tk.version;
+      for (const card of [...(wb.board || []), ...(wb.active || [])]) {
+        if (card.id === task.project_id) card.tasks = tasks;
+      }
+      if (tk.tasks) {
+        const fresh = tasks[Symbol.iterator]();
+        tk.tasks = tk.tasks.map(entry => entry.project_id === task.project_id ? fresh.next().value : entry)
+          .filter(Boolean);
+        tk.tasks.push(...fresh);
+      }
+      if (view === "board" || view === "home") renderWorkbench();
+      toast("已保存任务顺序");
+    } catch (error) {
+      toast(error.message, "warning");
+    }
+  });
+}
+
+function boardTaskRow(task, position = 0, {home = false, shared = home} = {}) {
   const open = editorOpen("task", taskKey(task));
   const box = home ? null : boardChoice(task);
-  const title = open && wb.editing.mode === "edit" && task.editable && !task.archived ? inlineTitleInput("任务标题") : el("span", {}, task.title);
+  const title = open && wb.editing.mode === "edit" && task.editable && !task.archived ? inlineTitleInput("任务标题") : el("span", {class: "task-row-title", draggable: "true"}, task.title);
   const row = el("li", {class: "todo-row wb-todo task-row" + (open ? " editing" : ""), tabindex: "0",
     title: [task.title, home ? task.project_name : null, taskBlockInfo(task)?.reason, "单击展开 / 折叠 · 右键更多"].filter(Boolean).join("\n"), "aria-expanded": String(open),
     onkeydown: event => event.target === event.currentTarget && event.key === "Enter" && openTask(task),
     oncontextmenu: event => taskMenu(event, task)}, box,
-  el("span", {class: "task-row-status"}, taskPill(task.status),
+  el("span", {class: "task-row-status", draggable: "true"}, taskPill(task.status),
     task.archived ? el("span", {class: "task-archived-mark"}, "已存档") : null),
   el("div", {class: "todo-detail"}, title),
-  el("span", {class: "todo-meta task-row-id"}, taskDependencyMarkers(task), position ? position + " · " : null, task.id, taskDispatchMarker(task),
+  el("span", {class: "todo-meta task-row-id"}, taskDependencyMarkers(task), position ? position + " · " : null, taskNumber(task), taskDispatchMarker(task),
     task.status === "done" ? calendarRecordMark(calendarSourceKey(task, "task")) : null),
   home ? el("span", {class: "todo-meta home-task-project", title: task.project_name}, task.project_name) : null);
   selectableBoardRow(row, "task", task, box);
+  bindTaskDrag(row, task, shared);
   onRowClick(row, () => openTaskInline(task, "view", true), () => editTask(task), home ? "home" : "board");
   return open ? [row, el("li", {class: "board-editor-row"}, taskPanel(task, home ? renderHome : renderBoard))] : row;
 }
@@ -892,8 +1069,19 @@ function lunarNote(day) {
 
 const homeTodoListStorage = "wb-home-todo-lists";
 const homeTodoListFilter = {list: []};
+const homeTodoUndatedStorage = "wb-home-todo-include-undated";
+const homeTodoImportance = {high: 0, normal: 1, low: 2};
 
-function homeOutlookTodoPanel(items, listColors, categoryColors) {
+function compareHomeOutlookTodos(a, b) {
+  if (a.due_date && b.due_date) {
+    return a.due_date.localeCompare(b.due_date) || a.title.localeCompare(b.title, "zh-CN");
+  }
+  if (a.due_date || b.due_date) return a.due_date ? -1 : 1;
+  return (homeTodoImportance[a.importance] ?? 1) - (homeTodoImportance[b.importance] ?? 1) ||
+    a.title.localeCompare(b.title, "zh-CN");
+}
+
+function homeOutlookTodoPanel(items, listColors, categoryColors, includeUndated) {
   const lists = state.catalog.todo_lists;
   const hidden = new Set(readStored(homeTodoListStorage, []));
   const entries = lists.map(({id, name}) => [
@@ -910,9 +1098,9 @@ function homeOutlookTodoPanel(items, listColors, categoryColors) {
     if (!todoVisibleRows.has(todoAnchor)) todoAnchor = undefined;
     const list = el("ul", {class: "todo-items"}, [...todoVisibleRows.values()]);
     bindTodoSelection(list, {home: true});
-    body.replaceChildren(visible.length
-      ? list
-      : emptyLine(homeTodoListFilter.list.length ? "所选列表没有近期到期的待办" : "近期没有到期的待办"));
+    const scope = homeTodoListFilter.list.length ? "所选列表没有" : "没有";
+    body.replaceChildren(visible.length ? list : emptyLine(scope +
+      (includeUndated ? "近期到期或无截止日期的未完成待办" : "近期到期的待办")));
     setTodoSelection(pruneSelection(todoPicked, todoVisibleRows.keys()));
   };
   const filter = multiFilter(homeTodoListFilter, "list", "列表", entries, () => {
@@ -920,9 +1108,17 @@ function homeOutlookTodoPanel(items, listColors, categoryColors) {
     draw();
   });
   filter.dataset.align = "end";
+  const [undatedLabel, undated] = checks("含无日期", includeUndated, {id: "home-todo-include-undated"});
+  undated.addEventListener("change", () => {
+    writeStored(homeTodoUndatedStorage, undated.checked);
+    renderHome();
+    $("home-todo-include-undated").focus({preventScroll: true});
+  });
   draw();
   const section = panel("Outlook 待办", el("div", {class: "home-todo-filter"},
-    el("span", {class: "todo-meta"}, "已过期和 7 天内到期"), filter), body);
+    el("span", {class: "todo-meta"}, includeUndated ?
+      "已过期、7 天内到期和无截止日期" : "已过期和 7 天内到期"),
+    undatedLabel, filter), body);
   section.classList.add("home-outlook-todos");
   return section;
 }
@@ -931,7 +1127,7 @@ function homeSelectionPanel(kind, title, extra, body) {
   const section = panel(title, extra, body);
   section.dataset.homeSelect = kind;
   section.addEventListener("pointerdown", event => {
-    if (event.target.closest(".todo-items")) boardMarquee(event, ".board-selectable", false, section);
+    if (!event.target.closest(".wb-panel-head")) boardMarquee(event, ".board-selectable", false, section);
   });
   return section;
 }
@@ -948,9 +1144,10 @@ function renderHome() {
       weekdays[(new Date(day + "T00:00:00Z").getUTCDay() + 6) % 7], lunarNote(day)), el("ul", {class: "todo-items"}, events.map(item => agendaRow(item)))));
   }
   const horizon = step(today, 7);
+  const includeUndated = readStored(homeTodoUndatedStorage, true);
   const outlookTodos = state.items.filter(item => item.kind === "todo" && item.sync_state !== "deleted" &&
-      item.status !== "completed" && item.due_date && item.due_date <= horizon)
-    .sort((a, b) => a.due_date.localeCompare(b.due_date) || a.title.localeCompare(b.title, "zh-CN"));
+      item.status !== "completed" && (item.due_date ? item.due_date <= horizon : includeUndated))
+    .sort(compareHomeOutlookTodos);
   const listColors = todoListColors(state.catalog.todo_lists);
   const categoryColors = todoCategoryColors();
   const projectTodos = (wb.todos || []).filter(todo => todo.project_status === "active");
@@ -958,10 +1155,11 @@ function renderHome() {
   $("home-view").replaceChildren(
     el("div", {class: "home-grid"},
       el("div", {class: "home-column"},
+        expiryPanel(),
         panel(["今天的日程", lunarNote(today)], button("打开日历", () => switchView("calendar"), "link"),
           todayEvents.length ? el("ul", {class: "todo-items"}, todayEvents.map(item => agendaRow(item, true))) : emptyLine("今天没有日程")),
         panel("未来 7 天", null, upcoming.length ? el("ul", {class: "agenda-days"}, upcoming) : emptyLine("未来 7 天没有日程")),
-        homeOutlookTodoPanel(outlookTodos, listColors, categoryColors),
+        homeOutlookTodoPanel(outlookTodos, listColors, categoryColors, includeUndated),
         homeSelectionPanel("todo", "项目待办", button("打开看板", () => switchView("board"), "link"),
           projectTodos.length ? el("ul", {class: "todo-items"}, projectTodos.map(todo => projectTodoRow(todo, {showProject: true}))) :
             emptyLine("活动项目没有未完成的待办"))),
@@ -977,7 +1175,7 @@ function renderHome() {
 function homeAgentTasks() {
   const tasks = (wb.active || []).flatMap(project => project.tasks || []).filter(task => !task.archived);
   const groups = ["blocked", "review", "reviewing", "in-progress", "queued", "approved", "todo", "planning", "draft"]
-    .map(status => [status, orderTaskDependencies(tasks.filter(task => task.status === status))])
+    .map(status => [status, tasks.filter(task => task.status === status)])
     .filter(([, items]) => items.length);
   if (!groups.length) return emptyLine("活动项目没有进行中的 Agent 任务");
   return el("div", {class: "home-task-groups"}, groups.map(([status, items]) =>
@@ -986,7 +1184,7 @@ function homeAgentTasks() {
         el("span", {class: "board-item-group-toggle"},
           el("i", {class: "dot task-filter-dot task-" + status, "aria-hidden": "true"}),
           taskLabels[status], el("span", {class: "todo-meta"}, "· " + items.length))),
-      items.map(task => boardTaskRow(task, 0, {home: true})))));
+      sortDisplayedTasks(items).map(task => boardTaskRow(task, 0, {home: true})))));
 }
 
 function openProjectDialog(card) {
@@ -1122,6 +1320,8 @@ function projectMenuItems(project) {
   return [
     {label: "项目详情与日期…", run: () => editProjectDates([project]), disabled: !usable},
     {label: "重命名", run: () => startRename(project), disabled: !usable},
+    ...(usable && projectGitAction(project) ? [{label: projectGitAction(project), run: () => openGitSetup(project)}] : []),
+    ...(project.agent_lock?.stale ? [{label: "解除锁定…", run: () => unlockProjectAgent(project)}] : []),
     {label: "审核设置…", run: () => openReviewSettings(project), disabled: !usable},
     {label: "清理已合并分支…", run: () => openBranchCleanup(project), disabled: !usable},
     "-",
@@ -1147,40 +1347,22 @@ function clickOrDouble(node, single, double) {
   return node;
 }
 
-function orderTaskDependencies(tasks) {
-  const keyFor = task => task.project_id + "/" + task.status + "/" + task.id;
-  const byKey = new Map(tasks.map(task => [keyFor(task), task]));
-  const visited = new Set();
-  const sorted = [];
-  const visit = task => {
-    const key = keyFor(task);
-    if (visited.has(key)) return;
-    visited.add(key);
-    if (task.status !== "approved") {
-      for (const dep of task.dependencies || []) {
-        const prerequisite = byKey.get(keyFor({...task, id: dep.id}));
-        if (prerequisite) visit(prerequisite);
-      }
-    }
-    sorted.push(task);
-  };
-  tasks.forEach(visit);
-  return sorted;
-}
 function visibleBoardItems(card) {
   const enabled = key => filterIncludes(wb.boardTaskFilter, key);
   const todos = enabled("project-todo") ? card.todos : [];
   const open = todos.filter(todo => todo.status === "open");
   const finished = todos.filter(todo => todo.status === "done");
-  const agentTasks = (card.tasks || []).filter(task => enabled(task.status)).sort((a, b) =>
-    boardTaskOrder.indexOf(a.status) - boardTaskOrder.indexOf(b.status) ||
-    Number(Boolean(a.archived)) - Number(Boolean(b.archived)) ||
-    (b.updated || "").localeCompare(a.updated || ""));
+  const statusRank = status => {
+    const index = boardTaskOrder.indexOf(status);
+    return index < 0 ? boardTaskOrder.length : index;
+  };
+  const agentTasks = (card.tasks || []).filter(task => enabled(task.status)).sort((a, b) => {
+    const archivedOrder = Number(Boolean(a.archived)) - Number(Boolean(b.archived));
+    if (archivedOrder || a.archived || boardTaskSort === "manual") return archivedOrder;
+    return statusRank(a.status) - statusRank(b.status);
+  });
   const pending = open.length + agentTasks.filter(task => !task.archived && !["done", "closed"].includes(task.status)).length;
-  const rank = new Map(tk.order.map((key, index) => [key, index]));
-  agentTasks.sort((a, b) => a.status === "approved" && b.status === "approved" ?
-    (rank.get(taskKey(a)) ?? Infinity) - (rank.get(taskKey(b)) ?? Infinity) : 0);
-  return {open, finished, agentTasks: orderTaskDependencies(agentTasks), pending, matched: Boolean(open.length || finished.length || agentTasks.length)};
+  return {open, finished, agentTasks, pending, matched: Boolean(open.length || finished.length || agentTasks.length)};
 }
 function renderBoardItemGroup(status, label, entries, makeRow, groupKeys) {
   const collapsed = projectGroupIsCollapsed("status", status);
@@ -1222,7 +1404,7 @@ function boardCardItems(card, {open, finished, agentTasks}) {
   return [agentTasks.map(task => boardTaskRow(task)), open.map(boardTodoRow), doneSection(card, finished)];
 }
 function taggedBoardRow({card, kind, item}, position = 0) {
-  const result = kind === "task" ? boardTaskRow(item, position) : boardTodoRow(item);
+  const result = kind === "task" ? boardTaskRow(item, position, {shared: true}) : boardTodoRow(item);
   const row = Array.isArray(result) ? result[0] : result;
   const detail = row.querySelector(".todo-detail");
   detail.classList.add("with-project-tag");
@@ -1238,11 +1420,9 @@ function crossProjectGroups(cards, items) {
     for (const item of agentTasks) groups[item.status]?.push({card, kind: "task", item});
     for (const item of [...open, ...finished]) groups["project-todo"].push({card, kind: "todo", item});
   }
-  const rank = new Map(tk.order.map((key, index) => [key, index]));
-  groups.approved.sort((a, b) => (rank.get(taskKey(a.item)) ?? Infinity) - (rank.get(taskKey(b.item)) ?? Infinity));
   const order = boardGroupsPreference.statusOrder;
   return [...new Set([...order, ...Object.keys(groups)])].filter(key => groups[key]?.length)
-    .map(key => ({key, label: taskLabels[key] || "项目待办", entries: groups[key]}));
+    .map(key => ({key, label: taskLabels[key] || "项目待办", entries: key === "project-todo" ? groups[key] : sortDisplayedTasks(groups[key], entry => entry.item)}));
 }
 function projectCard(card, items) {
   const changeStatus = async (value, control) => {
@@ -1272,6 +1452,7 @@ function projectCard(card, items) {
       wb.renaming?.id === card.id ? el("span", {class: "project-name renaming"}, renameField(card)) :
         clickOrDouble(button(card.name, null, "project-name", {title: "单击打开项目目录 · 双击重命名 · 右键更多"}),
           () => openProjectDialog(card), () => startRename(card)),
+      projectGitBadge(card), projectAgentLockBadge(card),
       el("span", {class: "project-path", title: card.path}, card.path),
       card.description ? el("span", {class: "wb-goal", title: card.description_full}, card.description) : null,
       count,
@@ -1284,7 +1465,7 @@ function projectCard(card, items) {
 }
 
 const manualTaskActions = [
-  ["approve", "批准"], ["unplan", "撤回规划"], ["undispatch", "撤回派发"], ["withdraw", "撤回批准"], ["accept", "审核通过"], ["start_review", "开始审核"], ["stop_review", "结束审核"],
+  ["approve", "批准"], ["unplan", "撤回规划"], ["undispatch", "撤回派发"], ["withdraw", "撤回批准"], ["accept", "审核通过"], ["mark_review", "标为待审核"], ["mark_done", "标为已完成"], ["start_review", "开始审核"], ["stop_review", "结束审核"],
   ["reject", "退回重新规划"], ["unreject", "撤销退回"], ["close", "放弃"], ["reopen", "重新打开"],
   ["archive", "存档"], ["unarchive", "取消存档"],
 ];
@@ -1309,7 +1490,6 @@ function selectConvertedBoardItems(kind, items) {
   const filter = kind === "task" ? "todo" : "project-todo";
   if (Array.isArray(wb.boardTaskFilter) && wb.boardTaskFilter.length && !wb.boardTaskFilter.includes(filter)) {
     wb.boardTaskFilter = [...wb.boardTaskFilter, filter];
-    $("board-filters").removeAttribute("data-states");
   }
   boardGroupsPreference.collapsed[filter] = false;
   tk.picked = new Set(items.map(item => boardItemKey(kind, item)));
@@ -1367,18 +1547,15 @@ async function executeBoardItems(selected, control, name = boardExecutionChoice(
     const choice = boardExecutionChoices(selected).find(item => item.name === name);
     const finished = [], errors = [];
     if (choice.approving) {
-      const order = orderedApproved(tk.tasks || []).map(taskKey);
       for (const task of choice.tasks) {
         try {
-          await api("/tasks/action", "POST", {...taskRef(task), action: "approve"});
+          await changeTask(task, "approve", () => api("/tasks/action", "POST", {...taskRef(task), action: "approve"}));
           finished.push(task);
-          order.push(taskKey(task));
         } catch (error) {
           errors.push(task.id + "：" + error.message);
         }
       }
-      saveOrder(order);
-      await refreshTasks();
+      redrawTasks();
     } else finished.push(...choice.tasks);
     const summary = selectionSkipSummary(selected.length - choice.tasks.length, [choice.reason]) +
       (errors.length ? "，批准失败 " + errors.join("；") : "");
@@ -1386,7 +1563,7 @@ async function executeBoardItems(selected, control, name = boardExecutionChoice(
     await showTaskPrompt("executor", finished, [], summary);
   });
 }
-async function applyBoardBatch(selected, eligible, control, operation, {result, reason, select, reveal, undoReturns = false} = {}) {
+async function applyBoardBatch(selected, eligible, control, operation, {result, reason, select, reveal, undoReturns = false, quiet = false} = {}) {
   await action(control, async () => {
     const results = [], errors = [];
     for (const {item} of eligible) {
@@ -1397,7 +1574,8 @@ async function applyBoardBatch(selected, eligible, control, operation, {result, 
       }
     }
     if (select && results.length) selectConvertedBoardItems(select, results);
-    await refreshTasks();
+    // Status changes were already drawn locally by changeTask; only conversions need the full reload.
+    if (!quiet) await refreshTasks();
     let hidden = "";
     if (reveal && results.length && !await revealCreatedTasks(results)) {
       hidden = results.length === 1 ? "，已写入 " + results[0].id + "，当前筛选下不显示" : "，当前筛选下不显示";
@@ -1413,18 +1591,14 @@ async function changeSelectedTasks(selected, name, label, control = null) {
   const reasons = [...new Set(selected.filter(entry => !eligible.includes(entry)).map(({kind, item}) =>
     kind === "task" ? (taskLabels[columnOf(item)] || item.status) + "不能直接" + label : "项目待办不适用"))];
   const apply = (feedbackFor = () => "") => {
-    const order = ["approve", "undispatch"].includes(name) ? orderedApproved(tk.tasks || []).map(taskKey) : null;
     return applyBoardBatch(selected, eligible, control, async task => {
-      const saved = await api("/tasks/action", "POST", {...taskRef(task), action: name, feedback: feedbackFor(task)});
+      const saved = await changeTask(task, name,
+        () => api("/tasks/action", "POST", {...taskRef(task), action: name, feedback: feedbackFor(task)}));
       if (name === "accept" && saved.status !== "done") {
         throw new Error(saved.review_warning || "审核通过失败");
       }
-      if (order) {
-        order.push(taskKey(task));
-        saveOrder(order);
-      }
       return {...task, ...saved};
-    }, {result: count => "已" + label + " " + count + " 项", reason: reasons.join("、"), undoReturns: name === "reject"});
+    }, {result: count => "已" + label + " " + count + " 项", reason: reasons.join("、"), undoReturns: name === "reject", quiet: true});
   };
   if (!["reject", "reopen"].includes(name)) return apply();
   const moves = eligible.map(({item: task}) => ({task, name}));
@@ -1469,15 +1643,8 @@ function boardProjectMenu(event, card) {
 function planBoardProjects(cards, control, skipped = 0) {
   return action(control, async () => {
     const tasks = cards.flatMap(card => card.tasks || []).filter(task => columnOf(task) === "todo");
-    const locations = cards.map(card => "- " + card.name + "：" + card.path).join("\n");
-    const instructions = "\n\n以下已选项目都可以新建任务：\n" + locations;
-    const planned = tasks.length ? await api("/prompts/planner", "POST", {tasks: tasks.map(taskRef)}) : null;
-    const base = planned?.prompt ||
-      "请帮我在 AI Agent 工作台中规划新任务。先了解下列项目的代码、README 和 PROGRESS.md，与我确认后，" +
-      "在对应项目的 .workbench/tasks/ 新建任务文件，填写目标、完成标准和说明，并把 status 写为 draft。";
-    await promptResult("规划提示词", base + instructions, "要做规划的 AI（如 Claude、ChatGPT）",
-      selectionSkipSummary(skipped, ["项目目录不可用"], "个"), 0, planned?.tasks || []);
-    if (planned) await refreshTasks();
+    await showTaskPrompt("planner", tasks, cards.map(card => card.id),
+      selectionSkipSummary(skipped, ["项目目录不可用"], "个"));
   });
 }
 function boardActionLabel({label, count}) {
@@ -1492,11 +1659,13 @@ function boardActionMenu(actions) {
 function showBoardBatchMenu(event, selected) {
   const finished = selected.filter(({kind, item}) => kind === "task" && item.status === "done");
   const actions = boardBatchActions(selected, {includeStatus: true});
+  const convert = actions.filter(item => item.name === "promote" ||
+    (item.name === "plan" && selected.some(canPromoteTodo)));
   showContextMenu(event, [
     ...(finished.length ? [{label: "加入日历…", run: () =>
       openCalendarRecords(finished.map(({item}) => calendarSourceKey(item, "task")), selected.length - finished.length)}] : []),
-    ...boardActionMenu(actions.filter(item => item.name === "promote")),
-    ...boardActionMenu(actions.filter(item => item.name !== "close" && item.name !== "promote")),
+    ...boardActionMenu(convert),
+    ...boardActionMenu(actions.filter(item => item.name !== "close" && !convert.includes(item))),
     ...(actions.length ? ["-"] : []), ...boardTitleMenu(selected),
     {label: "取消选择", run: clearPicked},
     ...boardActionMenu(actions.filter(item => item.name === "close")),
@@ -1515,6 +1684,32 @@ function boardStatusActions(selected) {
     run: control => changeSelectedTasks(selected, name, label, control),
   })).filter(item => item.count);
 }
+function openTaskMerge(tasks) {
+  const project = tasks[0].project_id;
+  const ids = new Set(tasks.map(task => task.id));
+  return action(null, async () => {
+    const {tasks: projectTasks} = await api("/tasks?project=" + encodeURIComponent(project));
+    const dependents = projectTasks.filter(task => task.dependencies.some(dep => ids.has(dep.id)));
+    const taskList = items => el("ul", {}, items.map(task => el("li", {}, task.id + " · " + task.title)));
+    const title = input("text", "合并：" + tasks[0].title);
+    const keep = el("input", {type: "radio", name: "merge-sources", checked: true});
+    const close = el("input", {type: "radio", name: "merge-sources"});
+    const save = button("合并为待规划任务", event => action(event.currentTarget, async () => {
+      const merged = await api("/tasks/merge", "POST", {project_id: project, task_ids: [...ids],
+        title: title.value, close_sources: close.checked});
+      $("dialog").close();
+      selectConvertedBoardItems("task", [merged]);
+      await refreshTasks();
+      const visible = await revealCreatedTasks([merged]);
+      toast("已新建待规划任务 " + merged.id + (visible ? "" : "，当前筛选下不显示"));
+    }, dialogError), "primary", {"data-save": ""});
+    dialog("合并为新任务", field("新任务标题", title), taskList(tasks),
+      el("fieldset", {}, el("legend", {}, "原任务"), el("label", {}, keep, "保留"), el("label", {}, close, "放弃")),
+      dependents.length ? notice("以下任务依赖被合并的任务，请检查", "alert") : null,
+      dependents.length ? taskList(dependents) : null,
+      el("div", {class: "form-actions"}, button("取消", () => $("dialog").close()), save));
+  });
+}
 function boardBatchActions(selected, {includeStatus = false} = {}) {
   const status = boardStatusActions(selected);
   const todo = (name, label, status) => {
@@ -1527,14 +1722,22 @@ function boardBatchActions(selected, {includeStatus = false} = {}) {
         {result: count => "已" + label + " " + count + " 项", reason});
     }};
   };
+  const promoteCount = selected.filter(canPromoteTodo).length;
+  const plan = {name: "plan", label: promoteCount ? "转为任务并复制规划提示词" : taskActionLabels.plan,
+    count: selected.filter(canPlanBoardItem).length, run: control => planBoardItems(selected, control)};
+  const promote = {name: "promote", label: "转为 Agent 任务", count: promoteCount,
+    run: control => convertBoardItems(selected, "task", control)};
   const actions = [
-    ...status.filter(item => includeStatus || ["start_review", "stop_review", "accept", "approve", "reject", "unreject", "archive", "reopen"].includes(item.name)),
+    ...status.filter(item => includeStatus || ["start_review", "stop_review", "accept", "mark_review", "mark_done", "approve", "reject", "unreject", "archive", "reopen"].includes(item.name)),
     ...boardExecutionChoices(selected).map(choice => ({...choice, count: choice.tasks.length,
       run: control => executeBoardItems(selected, control, choice.name)})),
-    {name: "plan", label: taskActionLabels.plan, count: selected.filter(canPlanBoardItem).length,
-      run: control => planBoardItems(selected, control)},
-    {name: "promote", label: "转为 Agent 任务", count: selected.filter(canPromoteTodo).length,
-      run: control => convertBoardItems(selected, "task", control)},
+    ...(promoteCount ? [promote, plan] : [plan]),
+    ...(view === "board" && selected.length >= 2 && selected.every(({kind, item}) =>
+      kind === "task" && item.project_id === selected[0].item.project_id &&
+      !item.archived && ["todo", "draft"].includes(item.status)) ? [{
+      name: "merge", label: "合并为新任务…", count: selected.length,
+      run: () => openTaskMerge(selected.map(({item}) => item)),
+    }] : []),
     {name: "toTodo", label: taskActionLabels.toTodo,
       count: selected.filter(({kind, item}) => kind === "task" && canRestoreTodo(item)).length,
       run: control => convertBoardItems(selected, "todo", control)},
@@ -1553,7 +1756,8 @@ function boardBatchActions(selected, {includeStatus = false} = {}) {
   if (!preferred) return actions;
   preferred.primary = true;
   preferred.icon = taskActionIcons[preferred.name];
-  return [preferred, ...actions.filter(item => item !== preferred)];
+  const first = preferred === plan && promoteCount ? [promote, plan] : [preferred];
+  return [...first, ...actions.filter(item => !first.includes(item))];
 }
 function paintProjectSelection() {
   if (view === "home") {
@@ -1619,31 +1823,62 @@ function finishProjectSelectionRender(focusedKey) {
   rows.find(row => row.dataset.key === focusedKey)?.querySelector(".board-choice")?.focus({preventScroll: true});
 }
 
+function boardFilterGroup(key, label, entries, storageKey, redraw) {
+  const keys = entries.map(([value]) => value);
+  wb[key] = normalizeMultiFilter(wb[key], keys);
+  const project = key === "boardProjectFilter";
+  const manage = project ?
+    button("管理", () => action(null, openBoardProjectStates), "link", {"aria-label": "管理项目状态"}) :
+    button("配色", openTaskStatusColors, "link", {"aria-label": "任务状态配色"});
+  const group = el("fieldset", {class: "board-filter-group", "data-filter": key}, el("legend", {}, label, manage));
+  for (const [value, name, dot] of [["", "全选"], ...entries]) {
+    const classes = value ? "state-choice " + (project ? "state-" + dot + " project-color" : dot + " task-color") : "";
+    const checkbox = input("checkbox", value, {class: classes});
+    checkbox.addEventListener("change", () => {
+      wb[key] = changeFilterSelection(wb[key], keys, value, checkbox.checked);
+      writeStored(storageKey, wb[key]);
+      renderBoardFilters();
+      redraw();
+    });
+    group.append(el("label", {class: "view-sidebar-choice"},
+      checkbox, el("span", {class: "view-sidebar-name"}, name),
+      key === "boardProjectFilter" && value ? el("span", {class: "view-sidebar-count", "data-count": value}) : null));
+  }
+  return group;
+}
+
 function renderBoardFilters() {
   if (!wb.states) return;
   const host = $("board-filters");
-  const states = Object.entries(projectStates).map(([key, label]) => [key, label, key, wb.boardProjectCounts[key] || 0]);
+  const states = Object.entries(projectStates).map(([key, label]) => [key, label, key]);
   const signature = JSON.stringify(states);
-  if (host.dataset.states === signature) return;
-  host.dataset.states = signature;
-  const taskOptions = Object.entries(taskLabels).filter(([key]) => key !== "archived")
-    .map(([key, label]) => [key, label, "task-" + key])
-    .concat([["project-todo", "项目待办", "task-filter-neutral"]]);
-  const [hide, box] = checks("隐藏无匹配项目", wb.hideEmptyBoardProjects, {id: "board-hide-empty"});
-  box.addEventListener("change", () => {
-    wb.hideEmptyBoardProjects = box.checked;
-    writeStored("wb-board-hide-empty", box.checked);
-    renderBoard();
-  });
-  host.replaceChildren(
-    multiFilter(wb, "boardProjectFilter", "项目状态", states, () => {
-      writeStored("wb-board-project-filter", wb.boardProjectFilter);
-      loadWorkbench().catch(error => toast(error.message, "error"));
-    }),
-    multiFilter(wb, "boardTaskFilter", "任务状态", taskOptions, () => {
-      writeStored("wb-board-task-filter", wb.boardTaskFilter);
+  if (host.dataset.states !== signature) {
+    host.dataset.states = signature;
+    const taskOptions = Object.entries(taskLabels).filter(([key]) => key !== "archived")
+      .map(([key, label]) => [key, label, "task-" + key])
+      .concat([["project-todo", "项目待办", "task-filter-neutral"]]);
+    const [hide, box] = checks("隐藏无匹配项目", wb.hideEmptyBoardProjects, {id: "board-hide-empty"});
+    box.addEventListener("change", () => {
+      wb.hideEmptyBoardProjects = box.checked;
+      writeStored("wb-board-hide-empty", box.checked);
       renderBoard();
-    }), hide);
+    });
+    host.replaceChildren(
+      boardFilterGroup("boardProjectFilter", "项目状态", states, "wb-board-project-filter",
+        () => loadWorkbench().catch(error => toast(error.message, "error"))),
+      boardFilterGroup("boardTaskFilter", "任务状态", taskOptions, "wb-board-task-filter", renderBoard),
+      hide);
+  }
+  for (const group of host.querySelectorAll("[data-filter]")) {
+    const selection = wb[group.dataset.filter];
+    for (const box of group.querySelectorAll("input")) {
+      box.checked = filterIncludes(selection, box.value);
+      box.indeterminate = !box.value && Array.isArray(selection) && selection.length > 0;
+    }
+  }
+  for (const count of host.querySelectorAll("[data-count]")) {
+    count.textContent = wb.boardProjectCounts[count.dataset.count] || 0;
+  }
 }
 function renderBoardControls() {
   renderBoardFilters();
@@ -1666,27 +1901,93 @@ function renderBoardControls() {
 }
 
 let discoveriesExpanded = false;
+const selectedDiscoveries = new Set();
+let discoveriesPending = false;
 
 async function updateDiscoveries(operation, rows) {
+  if (discoveriesPending || !rows.length) return;
+  const ids = new Set(rows.map(project => project.id));
+  const previous = wb.discoveries;
+  discoveriesPending = true;
+  wb.discoveries = previous.filter(project => !ids.has(project.id));
+  if (view === "board") renderBoard();
   try {
-    await api("/projects/discoveries/" + operation, "POST", rows.map(project => project.id));
-    await loadWorkbench();
+    await api("/projects/discoveries/" + operation, "POST", [...ids]);
+    ids.forEach(id => selectedDiscoveries.delete(id));
   } catch (error) {
+    wb.discoveries = previous;
+    discoveriesPending = false;
+    if (view === "board") renderBoard();
     toast(error.message, "error");
+    return;
+  }
+  discoveriesPending = false;
+  if (!wb.discoveries.length) discoveriesExpanded = false;
+  if (view === "board" || view === "projects") {
+    await loadWorkbench({background: true}).catch(error => toast(error.message, "error"));
   }
 }
 
 function discoveryBanner() {
   const rows = wb.discoveries || [];
   if (!rows.length) return null;
+
+  const all = el("input", {type: "checkbox", "aria-label": "全选新发现项目"});
+  const bulkActivate = button("", () => updateDiscoveries("activate", targets()), "outline");
+  const bulkDismiss = button("", () => updateDiscoveries("dismiss", targets()), "outline");
+  const selected = () => rows.filter(project => selectedDiscoveries.has(project.id));
+  const targets = () => selected().length ? selected() : rows;
+  const checks = rows.map(project => {
+    const box = el("input", {type: "checkbox", "aria-label": "选择 " + project.name});
+    box.addEventListener("change", () => {
+      if (box.checked) selectedDiscoveries.add(project.id);
+      else selectedDiscoveries.delete(project.id);
+      syncSelection();
+    });
+    return box;
+  });
+  function syncSelection() {
+    const count = selected().length;
+    all.checked = count === rows.length;
+    all.indeterminate = count > 0 && count < rows.length;
+    all.disabled = discoveriesPending;
+    checks.forEach((box, index) => {
+      box.checked = selectedDiscoveries.has(rows[index].id);
+      box.disabled = discoveriesPending;
+    });
+    bulkActivate.textContent = count ? "所选设为活动（" + count + "）" : "全部设为活动";
+    bulkDismiss.textContent = count ? "所选不再提示（" + count + "）" : "全部不再提示";
+    bulkActivate.disabled = bulkDismiss.disabled = discoveriesPending;
+  }
+  all.addEventListener("change", () => {
+    for (const {id} of rows) {
+      if (all.checked) selectedDiscoveries.add(id);
+      else selectedDiscoveries.delete(id);
+    }
+    syncSelection();
+  });
+  syncSelection();
+  function action(label, operation, projects, style) {
+    const control = button(label, () => updateDiscoveries(operation, projects), style);
+    control.disabled = discoveriesPending;
+    return control;
+  }
   return el("aside", {class: "project-discoveries"},
-    button("有 " + rows.length + " 个新发现的项目处于休眠", () => {
-      discoveriesExpanded = !discoveriesExpanded;
-      renderBoard();
-    }, "plain", {"aria-expanded": String(discoveriesExpanded)}),
-    button("关闭", () => updateDiscoveries("dismiss", rows), "plain"),
-    discoveriesExpanded ? el("ul", {}, rows.map(project => el("li", {}, project.name,
-      button("设为活动", () => updateDiscoveries("activate", [project]), "outline")))) : null);
+    el("div", {class: "discovery-actions"},
+      button("有 " + rows.length + " 个新发现的项目处于休眠", () => {
+        discoveriesExpanded = !discoveriesExpanded;
+        renderBoard();
+        document.querySelector(".project-discoveries [aria-expanded]")?.focus();
+      }, "plain", {"aria-expanded": String(discoveriesExpanded)}),
+      action("全部不再提示", "dismiss", rows, "plain")),
+    discoveriesExpanded ? el("div", {},
+      el("div", {class: "discovery-actions"},
+        el("label", {}, all, "全选"), bulkActivate, bulkDismiss),
+      el("ul", {}, rows.map((project, index) => el("li", {},
+        el("label", {}, checks[index], project.name),
+        el("div", {class: "discovery-actions"},
+          action("设为活动", "activate", [project], "outline"),
+          action("不再提示", "dismiss", [project], "outline")))))) : null);
 }
 
 async function rescanProjects() {
@@ -1725,9 +2026,20 @@ function renderBoard() {
   const collapseKeys = byStatus ? groups.map(group => group.key) :
     grouping === "source" ? groups.map(sourceCollapseKey) : [];
   const collapseAll = collapseKeys.some(key => !projectGroupIsCollapsed(grouping, key));
+  const taskSort = segmentedFilter([["status", "按状态"], ["manual", "手动"]], boardTaskSort,
+    "任务排序", async value => {
+      if (value === boardTaskSort || !await leaveEditor()) return;
+      setBoardTaskSort(value);
+      renderBoard();
+    });
+  if (byStatus) {
+    for (const option of taskSort.querySelectorAll("button")) option.disabled = true;
+  }
   const bar = el("div", {class: "board-layout-bar"},
-    el("span", {class: "layout-label"}, "排序"),
+    el("span", {class: "layout-label"}, "项目排序"),
     segmentedFilter([["auto", "自动"], ["manual", "手动"]], layout.sort, "项目排序", value => saveLayout({sort: value})),
+    el("span", {class: "layout-label"}, "任务排序"),
+    taskSort,
     el("span", {class: "layout-label"}, "分组"),
     segmentedFilter([["none", "不分组"], ["source", "按来源目录"], ["status", "按任务状态"]], grouping, "项目分组", async value => {
       if (!await leaveEditor()) return;
@@ -1746,7 +2058,7 @@ function renderBoard() {
   const top = banner ? [banner, bar] : [bar];
   const emptyTaskFilter = wb.boardTaskFilter === "none" ? emptyLine("未选择任何任务状态，勾选要显示的项") : null;
   const guide = noSourcesGuide();
-  if (guide && !cards.length) {
+  if (guide && !cards.length && wb.boardProjectFilter !== "none" && !emptyTaskFilter) {
     $("board-view").replaceChildren(guide);
     finishProjectSelectionRender(focusedKey);
     return;
@@ -1992,10 +2304,13 @@ function bindWorkbench() {
     if (view !== "board" || event.target.closest("dialog, #board-selection, #toast, .context-menu, .state-picker-menu, .project-filter-panel, .masthead")) return;
     const bounds = $("board-view").getBoundingClientRect();
     if (event.clientY < bounds.top - 12 || event.clientY > bounds.bottom + 12) return;
-    if (event.target.closest(".board-rows")) boardMarquee(event, ".board-selectable");
-    else boardMarquee(event, ".project-head[data-key]", true);
+    if (event.target.closest(".board-rows") || (event.target.closest(".project-card") && !event.target.closest(".project-head"))) {
+      boardMarquee(event, ".board-selectable");
+    } else {
+      boardMarquee(event, ".project-head[data-key]", true);
+    }
   });
-  $("board-refresh").addEventListener("click", event => action(event.currentTarget, () => loadWorkbench()));
+  $("board-refresh").addEventListener("click", event => action(event.currentTarget, () => loadWorkbench({refresh: true})));
   document.addEventListener("keydown", closeInlineDetailOnEscape);
   $("board-plan").addEventListener("click", event => {
     const items = boardSelectedItems();
@@ -2007,5 +2322,4 @@ function bindWorkbench() {
   $("projects-states").addEventListener("click", () => toggleProjectsPanel("statesOpen"));
   $("projects-sources").addEventListener("click", () => toggleProjectsPanel("sourcesOpen"));
   $("projects-rescan").addEventListener("click", event => action(event.currentTarget, rescanProjects));
-  $("projects-review-flow").addEventListener("click", event => openReviewFlow(event.currentTarget));
 }

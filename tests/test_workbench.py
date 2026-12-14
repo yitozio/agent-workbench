@@ -143,6 +143,7 @@ def test_registry_board_and_todos_are_read_only(tmp_path):
     assert client.delete(f"/api/project-todos/{todo['id']}").status_code == 404
 
     (work / "240101_论文").rename(work / "240101_论文_改名")
+    client.post("/api/projects/rescan")
     names = {p["name"]: p for p in client.get("/api/projects").json()["projects"]}
     assert names["240101_论文"]["missing"] == 1 and names["240101_论文_改名"]["missing"] == 0
     (work / "240101_论文_改名").rename(work / "240101_论文")
@@ -205,7 +206,7 @@ def test_page_watch_exits_after_last_page_closes():
 
     now = [0.0]
     exits = []
-    watch = PageWatch(lambda: exits.append(now[0]), grace=8, stale=180, clock=lambda: now[0])
+    watch = PageWatch(lambda: exits.append(now[0]), clock=lambda: now[0])
     assert not watch.check()  # nothing opened yet: never exit on its own
     watch.beat("a")
     watch.beat("b")
@@ -215,16 +216,17 @@ def test_page_watch_exits_after_last_page_closes():
     watch.close("b")  # e.g. a refresh: close then a new page beats within the grace period
     now[0] = 31
     assert not watch.check()
-    now[0] = 35
+    now[0] = 50
+    assert not watch.check()
     watch.beat("c")
     now[0] = 50
     assert not watch.check() and not exits
     watch.close("c")
-    now[0] = 51
-    watch.check()
-    now[0] = 60
-    assert watch.check() and exits == [60]
-    assert not watch.check() and exits == [60]
+    now[0] = 649
+    assert not watch.check()
+    now[0] = 650
+    assert watch.check() and exits == [650]
+    assert not watch.check() and exits == [650]
 
 
 def test_page_watch_reports_silent_pages_without_exiting(caplog):
@@ -350,7 +352,7 @@ def test_open_task_path_resolution(tmp_path, monkeypatch):
     (root / "docs" / "merged.md").write_text("x", encoding="utf-8")
     (root / "run.ps1").write_text("x", encoding="utf-8")
     opened = []
-    monkeypatch.setattr("web.app.open_path", lambda path: opened.append(Path(path)) or "file")
+    monkeypatch.setattr("web.app.open_path", lambda path, **_: opened.append(Path(path)) or "file")
 
     def post(path, base=""):
         return client.post("/api/tasks/open-path", json={"project_id": alpha, "task_id": task["id"],
@@ -399,6 +401,70 @@ def test_open_path_selects_runnable_files(tmp_path):
         open_path(tmp_path / "missing.txt", run=run, start=starts.append)
 
 
+def test_file_manager_settings_update_open_routes_without_restart(tmp_path, monkeypatch):
+    from functools import partial
+    from workbench.projects import open_folder, open_path
+
+    app_root, repos, _ = make_sources(tmp_path)
+    client = TestClient(create_app(home=app_root))
+    project = next(item for item in client.get("/api/projects").json()["projects"] if item["name"] == "alpha")
+    project_url = f"/api/projects/{project['id']}"
+    created = client.post(project_url + "/tasks", json={"title": "打开目录测试"}).json()
+    destination = repos / "alpha" / "A & B"
+    destination.mkdir()
+    script = destination / "launch.ps1"
+    script.touch()
+    executable = tmp_path / "File Manager.exe"
+    executable.touch()
+
+    calls = []
+    def run(command, **options):
+        assert not options.get("shell")
+        calls.append(command)
+
+    monkeypatch.setattr("web.app.open_folder", partial(open_folder, run=run))
+    monkeypatch.setattr("web.app.open_path", partial(open_path, run=run, start=lambda _: pytest.fail("Script started")))
+    monkeypatch.setattr("web.app.file_manager_candidates", lambda: [{"name": "OneCommander", "path": str(executable)}])
+    settings = "/api/settings/file-manager"
+    assert client.get(settings).json() == {"path": "", "args": "", "candidates": [
+        {"name": "OneCommander", "path": str(executable)}]}
+    assert client.post(project_url + "/open", json={"app": "explorer"}).is_success
+    assert calls.pop() == ["explorer.exe", str(repos / "alpha")]
+
+    for invalid in ("manager.exe", str(tmp_path / "missing.exe"), str(tmp_path), str(script)):
+        response = client.put(settings, json={"path": invalid})
+        assert response.status_code == 400 and "文件管理器" in response.json()["detail"]
+    assert client.put(settings, json={"path": str(executable), "args": '"oops'}).status_code == 400
+    assert client.put(settings, json={"path": str(executable)}, headers={"Origin": "https://example.test"}).status_code == 403
+
+    template = r'--profile "C:\My Profiles\one" --folder="{path}"'
+    assert client.put(settings, json={"path": f'"{executable}"', "args": template}).is_success
+    assert client.get(settings).json()["args"] == template
+    config = json.loads((app_root / "config.json").read_text(encoding="utf-8"))
+    assert config["file_manager"] == {"path": str(executable), "args": template}
+    assert config["project_sources"]
+
+    assert client.post(project_url + "/open", json={"app": "explorer"}).is_success
+    assert client.post("/api/logs/open").is_success
+    response = client.post("/api/tasks/open-path", json={
+        "project_id": project["id"], "task_id": created["id"], "path": str(script),
+    })
+    assert response.is_success and response.json()["opened"] == "folder"
+    assert all(command[:3] == [str(executable), "--profile", r"C:\My Profiles\one"] for command in calls)
+    assert calls[0][3] == f"--folder={repos / 'alpha'}"
+    assert calls[-1][3] == f"--folder={destination}"
+
+    assert client.put(settings, json={"path": str(executable)}).is_success
+    assert client.post(project_url + "/open", json={"app": "explorer"}).is_success
+    assert calls[-1] == [str(executable), str(repos / "alpha")]
+    executable.unlink()
+    response = client.post("/api/logs/open")
+    assert response.status_code == 400 and "重新配置" in response.json()["detail"]
+    assert client.put(settings, json={"path": "", "args": template}).json()["args"] == ""
+    assert client.post(project_url + "/open", json={"app": "explorer"}).is_success
+    assert calls[-1] == ["explorer.exe", str(repos / "alpha")]
+
+
 def test_agent_task_handoff_through_files(tmp_path):
     app_root, repos, _ = make_sources(tmp_path)
     client = TestClient(create_app(home=app_root))
@@ -413,7 +479,7 @@ def test_agent_task_handoff_through_files(tmp_path):
 
     # Prompts are role-free: whichever AI the person pastes them into plays the part.
     prompt = client.post("/api/prompts/planner", json={"project_ids": [alpha]}).json()["prompt"]
-    assert str(repos / "alpha") in prompt and "改为 draft" in prompt and "你自己的名称" in prompt
+    assert str(repos / "alpha") in prompt and "设 status: draft" in prompt and "author 写规划者名称" in prompt
     assert "规划 A" not in prompt
     assert "![](assets/…)" in prompt
 
@@ -435,7 +501,7 @@ def test_agent_task_handoff_through_files(tmp_path):
     dispatch = client.post("/api/prompts/executor", json={"agent_id": executor["id"], "tasks": [ref]}).json()
     prompt = dispatch["prompt"]
     assert dispatch["dispatched_count"] == 1 and "status 为 queued" in prompt
-    assert "![](assets/…)" in prompt
+    assert "![](assets/" in prompt
     assert dispatch["tasks"][0]["status"] == "queued" and dispatch["tasks"][0]["dispatched"].endswith("+08:00")
     repeated = client.post("/api/prompts/executor", json={"tasks": [ref]}).json()
     assert repeated["dispatched_count"] == 0 and repeated["tasks"][0]["dispatched"] == dispatch["tasks"][0]["dispatched"]
@@ -487,6 +553,12 @@ def test_planner_prompt_can_be_limited_to_selected_tasks(tmp_path):
     create("alpha", "未选中任务")
     draft = create("beta", "未批准的草稿", "draft")
 
+    project_only = client.post("/api/prompts/planner", json={"tasks": [], "project_ids": [projects["alpha"]]})
+    assert project_only.status_code == 200
+    assert project_only.json()["tasks"] == []
+    assert "alpha" in project_only.json()["prompt"]
+    assert "选中甲" not in project_only.json()["prompt"]
+
     result = client.post("/api/prompts/planner", json={"tasks": [second, first, first]})
     assert result.status_code == 200
     body = result.json()
@@ -533,6 +605,59 @@ def test_planning_restores_task_file_when_prompt_generation_fails(tmp_path, monk
         "tasks": [{"project_id": project["id"], "task_id": task["id"]} for task in tasks]})
     assert response.status_code == 400 and response.json()["detail"] == "生成失败"
     assert all(path.read_bytes() == original for path, original in originals.items())
+
+
+@pytest.mark.parametrize("close_sources", [False, True])
+def test_merge_tasks_keeps_source_requirements(tmp_path, close_sources):
+    app_root, _, _ = make_sources(tmp_path)
+    client = TestClient(create_app(home=app_root))
+    project = {p["name"]: p["id"] for p in client.get("/api/projects").json()["projects"]}["alpha"]
+    url = f"/api/projects/{project}/tasks"
+    first = client.post(url, json={"title": "第一项", "goal": "原目标一", "depends": "T000000-01",
+                                  "status": "todo"}).json()
+    second = client.post(url, json={"title": "第二项", "criteria": "原标准二",
+                                   "depends": first["id"] + ", T000000-01 T000000-02"}).json()
+    third = client.post(url, json={"title": "第三项", "notes": "原说明三",
+                                  "depends": second["id"] + "、T000000-02"}).json()
+    outside = client.post(url, json={"title": "其它任务", "depends": first["id"]}).json()
+    sources = [first, second, third]
+    record = Path(first["file"])
+    record.write_text(record.read_text(encoding="utf-8").replace("## 执行记录", "## 执行记录\n\n保密旧记录"),
+                      encoding="utf-8")
+    response = client.post("/api/tasks/merge", json={"project_id": project, "title": "重新规划",
+                           "task_ids": [source["id"] for source in sources], "close_sources": close_sources})
+    assert response.status_code == 200, response.text
+    merged = response.json()
+    assert merged["title"] == "重新规划" and merged["status"] == "todo"
+    assert merged["depends"] == "T000000-01, T000000-02"
+    for source, content in zip(sources, ("原目标一", "原标准二", "原说明三"), strict=True):
+        assert f"- {source['id']} · {source['title']}" in merged["sections"]["目标"]
+        assert f"### {source['id']} {source['title']}" in merged["sections"]["说明"]
+        assert content in merged["sections"]["说明"]
+    assert "保密旧记录" not in str(merged["sections"])
+    tasks = {task["id"]: task for task in client.get("/api/tasks", params={"project": project}).json()["tasks"]}
+    assert len(tasks) == 5
+    assert tasks[outside["id"]]["depends"] == first["id"]
+    for source in sources:
+        assert tasks[source["id"]]["status"] == ("closed" if close_sources else source["status"])
+
+
+def test_merge_tasks_rejects_invalid_sources(tmp_path):
+    app_root, _, _ = make_sources(tmp_path)
+    client = TestClient(create_app(home=app_root))
+    projects = {p["name"]: p["id"] for p in client.get("/api/projects").json()["projects"]}
+    alpha = projects["alpha"]
+    url = f"/api/projects/{alpha}/tasks"
+    first = client.post(url, json={"title": "第一项"}).json()["id"]
+    second = client.post(url, json={"title": "第二项"}).json()["id"]
+    other_url = f"/api/projects/{projects['beta']}/tasks"
+    for _ in range(3):
+        other = client.post(other_url, json={"title": "另一项目"}).json()["id"]
+    client.post("/api/tasks/action", json={"project_id": alpha, "task_id": second, "action": "approve"})
+    for ids in ([first], [first, first], [first, second], [first, other]):
+        response = client.post("/api/tasks/merge", json={"project_id": alpha, "task_ids": ids, "title": "重新规划"})
+        assert response.status_code == 400, response.text
+    assert len(client.get("/api/tasks", params={"project": alpha}).json()["tasks"]) == 2
 
 
 def test_draft_tasks_can_be_edited_and_closed(tmp_path):
@@ -582,7 +707,7 @@ def test_todo_to_planner_to_executor_summaries(tmp_path):
     assert [task["id"] for task in result["tasks"]] == [task["id"] for task in converted]
     for name in ("alpha", "beta"):
         assert str(repos / name / ".workbench" / "tasks") in prompt
-    assert "加导出" in prompt and "修首页" in prompt and "status 为 todo" in prompt
+    assert "加导出" in prompt and "修首页" in prompt and "待规划（todo）或规划中（planning）" in prompt
     assert ".worktrees" not in prompt and "git worktree remove" not in prompt
 
     # The planner fills in the first task in its own app.
@@ -597,7 +722,7 @@ def test_todo_to_planner_to_executor_summaries(tmp_path):
     assert edited["status"] == "todo" and edited["title"] == "修首页标题"
 
     result = client.post("/api/prompts/executor", json={}).json()
-    assert "执行 B" not in result["prompt"] and "你自己的名称" in result["prompt"]
+    assert "执行 B" not in result["prompt"] and "executor 写你的名称" in result["prompt"]
     assert ".worktrees" in result["prompt"] and "交付：仓库" in result["prompt"]
     assert [task["id"] for task in result["tasks"]] == [converted[0]["id"]]
     assert str(repos / "alpha" / ".workbench" / "tasks") in result["prompt"]
@@ -827,6 +952,15 @@ def test_board_layout_saved_as_file_and_follows_rename(tmp_path):
     assert client.get("/api/board/layout").json()["order"] == [str(repos / "beta"), str(repos / "alpha2")]
 
 
+def test_project_sources_order_survives_restart(tmp_path):
+    app_root, repos, work = make_sources(tmp_path)
+    sources = [{"path": str(work), "label": "论文"}, {"path": str(repos), "label": "代码仓库"}]
+    client = TestClient(create_app(home=app_root))
+    assert client.put("/api/project-sources", json={"sources": sources}).json()["sources"] == sources
+    restarted = TestClient(create_app(home=app_root))
+    assert restarted.get("/api/projects").json()["sources"] == sources
+
+
 def test_project_sources_can_be_added_renamed_and_removed(tmp_path):
     app_root, repos, work = make_sources(tmp_path)
     extra = tmp_path / "extra"
@@ -889,6 +1023,52 @@ def test_project_states_are_configurable(tmp_path):
     assert alpha["status"] == "archived"
     assert client.post("/api/projects", json={"ids": [ids["alpha"]], "status": "s1"}).status_code == 400
 
+
+
+def test_project_task_order_persists_and_respects_dependencies(tmp_path):
+    app_root, _, _ = make_sources(tmp_path)
+    client = TestClient(create_app(home=app_root))
+    project = next(p for p in client.get("/api/projects").json()["projects"] if p["name"] == "alpha")
+    root = f"/api/projects/{project['id']}"
+    tasks_url = "/api/tasks?project=" + project["id"]
+
+    def create(title, depends=""):
+        response = client.post(root + "/tasks", json={"title": title, "depends": depends, "goal": "测试"})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def move(task, target, after=False):
+        return client.put(root + "/task-order", json={"ids": [task], "target": target, "after": after})
+
+    def ordered():
+        return [task["id"] for task in client.get(tasks_url).json()["tasks"]]
+
+    first = create("前置")
+    second = create("后置", first["id"])
+    third = create("独立")
+    assert move(third["id"], first["id"]).status_code == 200
+    assert ordered() == [third["id"], first["id"], second["id"]]
+    assert move(second["id"], first["id"]).status_code == 400
+    assert move(first["id"], second["id"], True).status_code == 400
+    fourth = create("新增")
+    assert ordered() == [third["id"], first["id"], second["id"], fourth["id"]]
+    # Cross-status sorting within the same project (unarchived) is allowed and persists.
+    assert client.post("/api/tasks/action", json={"project_id": project["id"], "task_id": fourth["id"], "action": "approve"}).status_code == 200
+    assert move(fourth["id"], first["id"]).status_code == 200
+    assert ordered() == [third["id"], fourth["id"], first["id"], second["id"]]
+    # Cross-status dependency validation still rejects moving dependent before dependency.
+    assert move(second["id"], fourth["id"]).status_code == 400
+    # Archived tasks cannot be mixed with unarchived tasks.
+    fifth = create("归档")
+    assert client.post("/api/tasks/action", json={"project_id": project["id"], "task_id": fifth["id"], "action": "close"}).status_code == 200
+    assert client.post("/api/tasks/action", json={"project_id": project["id"], "task_id": fifth["id"], "action": "archive"}).status_code == 200
+    assert move(fifth["id"], first["id"]).status_code == 400
+    third_file = Path(third["file"])
+    original = third_file.read_text(encoding="utf-8")
+    third_file.write_text(original.replace("depends:", "depends: " + second["id"]), encoding="utf-8")
+    assert ordered() == [fourth["id"], first["id"], second["id"], third["id"], fifth["id"]]
+    third_file.unlink()
+    assert ordered() == [fourth["id"], first["id"], second["id"], fifth["id"]]
 
 
 def test_task_dependencies_and_prompt(tmp_path):
@@ -1169,7 +1349,7 @@ def test_project_discovery_notice_and_activation(tmp_path):
         assert new["name"] == "fresh" and new["status"] == "dormant"
         assert client.post(path + "/rescan").json()["discovered"] == []
         rows = client.get(path + "?activity=false").json()["projects"]
-        assert all(row["is_new"] for row in rows)
+        assert {row["name"]: row["is_new"] for row in rows} == {"startup": False, "fresh": True}
         assert client.post(path + "/discoveries/activate", json=[new["id"]]).json() == {
             "activated": [new["id"]]}
         assert client.get(path + "/discoveries").json()["projects"] == []
@@ -1623,99 +1803,46 @@ def write_flow_task(root, identifier, status):
         f"---\nid: {identifier}\ntitle: x\nstatus: {status}\n---\n\n## 执行记录\n", encoding="utf-8")
 
 
-def test_review_flow_overview_rows(tmp_path):
-    from workbench.review_flow import NOT_GIT, overview
-
-    git = review_flow_repo(tmp_path / "gitproj", branches=["feat", "dev", "codex/old"])
-    root = tmp_path / "gitproj"
-    (root / ".workbench").mkdir()
-    (root / ".workbench" / "review.json").write_text(
-        json.dumps({"merge_branch": "feat", "release_branch": "dev"}), encoding="utf-8")
-    git("switch", "-q", "feat")
-    (root / "file.txt").write_text("feat\n", encoding="utf-8")
-    git("commit", "-q", "-am", "on feat")
-    git("switch", "-q", "main")
-    write_flow_task(root, "T261201-01", "done")
-    git("branch", "agent/T261201-01", "feat")
-    git("worktree", "add", "-q", "--detach", str(root / ".worktrees" / "T261201-02"), "main")
-    write_flow_task(root, "T261201-02", "closed")
-    (root / "file.txt").write_text("changed\n", encoding="utf-8")  # tracked change in the main checkout
-    plain = tmp_path / "plain"
-    plain.mkdir()
-    broken = tmp_path / "broken"
-    review_flow_repo(broken)
-    (broken / ".workbench").mkdir()
-    (broken / ".workbench" / "review.json").write_text("{not json", encoding="utf-8")
-    projects = [dict(id=name, name=name, path=str(tmp_path / name), status="active")
-                for name in ("gitproj", "plain", "broken")]
-
-    rows = {row["id"]: row for row in overview(projects)}
-    row = rows["gitproj"]
-    assert row["git"] and row["branch"] == "main" and row["dirty"] is True
-    assert (row["merge_branch"], row["merge_exists"], row["release_branch"], row["release_exists"]) == \
-        ("feat", True, "dev", True)
-    assert "pending" not in row and row["enabled"] is True
-    assert row["branches"] == 5 and row["worktrees"] == 1
-    assert row["cleanable"] == 2  # merged agent branch + finished task's detached worktree
-    assert row["finished_leftovers"] == ["T261201-01", "T261201-02"]
-    from workbench.branch_cleanup import plan
-    keep = {item["branch"]: item["reason"] for item in plan(projects[0])["repositories"][0]["keep"]}
-    assert keep["dev"] == "发布分支（审核设置「发布到」）"
-    assert keep["codex/old"] == "不是 agent/* 任务分支，不自动清理"
-    assert rows["plain"]["git"] is False and rows["plain"]["note"] == NOT_GIT and not rows["plain"]["error"]
-    assert rows["broken"]["error"] and not rows["broken"]["git"]
-
-
-def test_review_flow_overview_endpoint_lists_every_project(tmp_path):
-    app_root, repos, work = make_sources(tmp_path)
-    client = TestClient(create_app(home=app_root))
-    rows = client.get("/api/review-flow").json()["projects"]
-    names = {row["name"]: row for row in rows}
-    assert names["alpha"]["git"] and names["alpha"]["branch"] == "main"
-    assert names["alpha"]["dirty"] is False  # draft.txt is untracked
-    assert names["beta"]["git"] is False and names["beta"]["note"] == "非 Git，审核时原地查看"
-    assert "240101_论文" in names
-
-
-def test_review_flow_enable_creates_only_missing_branches(tmp_path):
-    from workbench.review_flow import default_settings, enable, enable_plan
+def test_project_git_setup_initializes_and_ignores_large_files(tmp_path, monkeypatch):
+    from workbench.review_flow import git_setup_plan, setup_git
     from workbench.review_launch import read_settings
+    from workbench.review import git
 
-    root = tmp_path / "proj"
-    git = review_flow_repo(root, branches=["dev", "topic"])
-    git("switch", "-q", "topic")
-    (root / "file.txt").write_text("topic\n", encoding="utf-8")
-    git("commit", "-q", "-am", "topic work")
-    dev_before = git("rev-parse", "dev")
-    project = dict(id="proj", name="proj", path=str(root))
-    assert default_settings(project).merge_branch == ""  # only dev exists: nothing pre-filled
-
-    preview = enable_plan(project)
-    assert preview["base"] == "topic" and preview["current"] == "topic"
-    assert [(step["branch"], step["exists"]) for step in preview["steps"]] == [("feat", False), ("dev", True)]
-    preview = enable_plan(project, base="main")
-    assert preview["steps"][0]["from"] == "main"
-    with pytest.raises(ValueError, match="不存在"):
-        enable_plan(project, base="nope")
-    with pytest.raises(ValueError, match="同一个分支"):
-        enable_plan(project, stage="dev", target="dev")
-
-    result = enable(project, base="main")
-    assert git("rev-parse", "feat") == git("rev-parse", "main")
-    assert git("rev-parse", "dev") == dev_before  # existing branch untouched
-    assert git("branch", "--show-current") == "topic"  # main checkout not switched
-    assert git("status", "--porcelain", "-uno") == ""  # no tracked file changed (review.json is untracked)
-    assert result["created"] and result["message"].startswith("已建 feat（")
+    root = tmp_path / "project"
+    root.mkdir()
+    project = {"path": str(root)}
+    monkeypatch.setenv("GIT_AUTHOR_NAME", "Git Setup Test")
+    monkeypatch.setenv("GIT_AUTHOR_EMAIL", "git-setup@example.test")
+    monkeypatch.setenv("GIT_COMMITTER_NAME", "Git Setup Test")
+    monkeypatch.setenv("GIT_COMMITTER_EMAIL", "git-setup@example.test")
+    (root / "note.txt").write_text("notes", encoding="utf-8")
+    with (root / "large.bin").open("wb") as stream:
+        stream.truncate(50_000_001)
+    plan = git_setup_plan(project, True)
+    assert plan["large"] == ["large.bin"]
+    assert setup_git(project, plan)["switched"]
+    assert git(root, "branch", "--show-current").stdout.strip() == "dev"
+    assert git(root, "rev-list", "--count", "main").stdout.strip() == "1"
+    assert "large.bin" not in git(root, "ls-files").stdout
     settings = read_settings(project)
-    assert (settings.merge_branch, settings.release_branch) == ("feat", "dev")
-    again = enable(project)
-    assert again["created"] == [] and "没有新建" in again["message"]
+    assert (settings.merge_branch, settings.release_branch) == ("dev", "main")
+    with pytest.raises(ValueError, match="已有"):
+        git_setup_plan(project, True)
 
-    # A repository that already has feat and dev gets them pre-filled while review.json is missing.
-    (root / ".workbench" / "review.json").unlink()
-    filled = default_settings(project)
-    assert (filled.merge_branch, filled.release_branch) == ("feat", "dev")
-    assert not (root / ".workbench" / "review.json").exists()
+
+def test_project_git_setup_fills_branches_without_switching_dirty_checkout(tmp_path):
+    from workbench.review_flow import git_setup_plan, setup_git
+
+    root = tmp_path / "project"
+    git = review_flow_repo(root)
+    git("branch", "-m", "master")
+    (root / "file.txt").write_text("unsaved", encoding="utf-8")
+    project = {"path": str(root)}
+    preview = git_setup_plan(project, False)
+    assert preview["base"] == "master"
+    assert not setup_git(project, preview)["switched"]
+    assert git("branch", "--show-current") == "master"
+    assert git("rev-parse", "main") == git("rev-parse", "dev") == git("rev-parse", "master")
 
 
 def test_executor_prompt_names_the_integration_branch(tmp_path):
@@ -1723,7 +1850,7 @@ def test_executor_prompt_names_the_integration_branch(tmp_path):
     from workbench.tasks import executor_prompt
 
     named, plain = tmp_path / "named", tmp_path / "plain"
-    named.mkdir()
+    review_flow_repo(named, branches=["feat", "dev"])
     plain.mkdir()
     save_settings(dict(path=str(named)), ReviewSettings(merge_branch="feat", release_branch="dev"))
 
@@ -1737,9 +1864,90 @@ def test_executor_prompt_names_the_integration_branch(tmp_path):
     assert "不合并到" not in prompt and "审核通过时工作台会压缩" not in prompt
     assert "基于 feat@<父提交短 hash>" in prompt and "从集成分支创建" not in prompt
     generic = executor_prompt([task(plain, "T261201-02")])
-    assert "从集成分支创建 agent/<任务编号>" in generic and "各项目的集成分支" not in generic
+    assert "agent.lock" in generic and ".workbench/backups/" in generic
+    assert "worktree" not in generic and "rebase" not in generic
     mixed = executor_prompt([task(named, "T261201-01"), task(plain, "T261201-02")])
-    assert "从集成分支创建" in mixed and "各项目的集成分支：named 为 feat；plain 未设置" in mixed
+    assert "从 feat 创建" in mixed and "非 git 项目：plain" in mixed and "agent.lock" in mixed
+
+
+def test_prompt_precedence_and_planner_scenarios(tmp_path):
+    from workbench.tasks import PROMPT_PRECEDENCE_RULE, planner_prompt
+
+    project = {"name": "sample", "path": str(tmp_path)}
+    task = {"id": "T261214-01", "title": "x", "project_name": project["name"],
+            "project_path": project["path"], "status": "todo"}
+    blocked = {**task, "id": "T261214-02", "status": "blocked", "returned_from": "review"}
+    for projects, tasks in [([project], []), ([], [task]), ([], [blocked]), ([], [task, blocked])]:
+        prompt = planner_prompt(projects, tasks)
+        assert prompt.splitlines()[1] == PROMPT_PRECEDENCE_RULE
+        assert prompt.count("先查看目录中已有编号") == 1
+
+
+def test_executor_delivery_scenarios_default_to_dev(tmp_path):
+    from workbench.review_launch import ReviewSettings, save_settings
+    from workbench.tasks import (
+        FILE_DELIVERY_HEADING, GIT_DELIVERY_HEADING, PROMPT_PRECEDENCE_RULE,
+        executor_prompt, executor_worktree_rules, parse_review_delivery,
+    )
+
+    def task(folder):
+        return {"id": "T261214-01", "title": "x", "project_name": folder.name, "project_path": str(folder)}
+
+    main, master, named, plain = (tmp_path / name for name in ("main-only", "master-only", "named", "plain"))
+    review_flow_repo(main)
+    review_flow_repo(master)("branch", "-m", "master")
+    review_flow_repo(named, branches=["feat"])
+    save_settings({"path": str(named)}, ReviewSettings(merge_branch="feat"))
+    plain.mkdir()
+
+    for tasks in ([], [task(main)], [task(main), task(master)], [task(named)],
+                  [task(main), task(named), task(plain)], [task(plain)]):
+        prompt = executor_prompt(tasks)
+        rules = executor_worktree_rules(tasks)
+        assert prompt.splitlines()[1] == PROMPT_PRECEDENCE_RULE
+        assert rules in prompt
+        assert prompt.count("遵守全局 Agent 规则") == 1
+        assert "未设置，用主目录当前检出的分支" not in prompt
+        for heading in (GIT_DELIVERY_HEADING, FILE_DELIVERY_HEADING):
+            assert (f"「{heading}」" in prompt) == (f"{heading}：" in rules)
+        if not tasks or tasks[0] == task(main) and task(named) not in tasks:
+            assert "从 dev 创建 agent/<任务编号>" in rules
+            assert "git branch dev <基线>" in rules
+            assert "rebase 到最新的 dev" in rules and "agent/<任务编号>:dev" in rules
+            assert "worktree remove（不加 --force）" in rules and "设 review" in rules
+        if task(named) in tasks and task(main) in tasks:
+            assert f"main-only（{main}）为 dev" in rules and f"named（{named}）为 feat" in rules
+        if tasks == [task(plain)]:
+            assert "git" not in prompt.lower() and "dev" not in prompt
+
+    delivery = f"交付：仓库 {main}，分支 agent/T261214-01，提交 abc1234，基于 dev@1234567"
+    assert parse_review_delivery(delivery)["base_branch"] == "dev"
+
+
+def test_non_git_project_dispatch_and_stale_lock(tmp_path):
+    import json
+    from datetime import datetime, timedelta
+    from core.models import CHINA
+    from workbench.tasks import change_status, clear_stale_agent_lock, project_agent_lock
+
+    project = dict(id="demo", name="Demo", path=str(tmp_path))
+    write_flow_task(tmp_path, "T261201-01", "in-progress")
+    write_flow_task(tmp_path, "T261201-02", "approved")
+    with pytest.raises(ValueError, match="同一时间"):
+        change_status(project, "T261201-02", "dispatch")
+    lock = tmp_path / ".workbench" / "agent.lock"
+    started = datetime.now(CHINA) - timedelta(hours=13)
+    lock.write_text(json.dumps({"task_id": "T261201-01", "executor": "Test",
+                                "started_at": started.isoformat()}), encoding="utf-8")
+    status = project_agent_lock(project)
+    assert not status["stale"]
+    with pytest.raises(ValueError, match="锁仍有效"):
+        clear_stale_agent_lock(project, "T261201-01", status["started_at"])
+    write_flow_task(tmp_path, "T261201-01", "review")
+    assert project_agent_lock(project)["stale"]
+    clear_stale_agent_lock(project, "T261201-01", status["started_at"])
+    assert not lock.exists()
+    assert change_status(project, "T261201-02", "dispatch")["status"] == "queued"
 
 
 def test_branch_cleanup_lists_finished_tasks_worktrees_off_agent_branches(tmp_path):
@@ -1772,3 +1980,59 @@ def test_branch_cleanup_lists_finished_tasks_worktrees_off_agent_branches(tmp_pa
     assert [Path(item["worktree"]).name for item in result["kept_worktrees"]] == ["T261201-02"]
     assert (trees / "T261201-04").exists()
     assert "codex/old" in git("branch", "--format=%(refname:short)").split()
+
+
+def test_confirm_discoveries_persists_after_scan_and_reopen(tmp_path):
+    source = tmp_path / "source"
+    names = ("dismiss", "dismiss-a", "dismiss-b", "activate", "activate-a", "activate-b", "manual", "unseen")
+    for name in names:
+        (source / name).mkdir(parents=True)
+    db_path = tmp_path / "workbench.sqlite3"
+    sources = [{"path": str(source), "label": "测试"}]
+    registry = Registry(db_path, sources)
+    registry.scan()
+    ids = {project["name"]: project["id"] for project in registry.new_project_notices()}
+    assert set(ids) == set(names)
+
+    registry.dismiss_discoveries([ids["dismiss"]])
+    registry.dismiss_discoveries([ids["dismiss-a"], ids["dismiss-b"]])
+    assert registry.activate_discoveries([ids["activate"]]) == [ids["activate"]]
+    assert set(registry.activate_discoveries([ids["activate-a"], ids["activate-b"]])) == {
+        ids["activate-a"], ids["activate-b"]}
+    assert registry.activate_discoveries([ids["dismiss"]]) == []
+    registry.update([ids["manual"]], status="dormant")
+
+    registry = Registry(db_path, sources)
+    registry.scan()
+    assert [project["name"] for project in registry.new_project_notices()] == ["unseen"]
+    projects = {project["name"]: project for project in registry.projects()}
+    for name in set(names) - {"unseen"}:
+        assert not projects[name]["is_new"]
+        assert projects[name]["discovery_dismissed"]
+        assert projects[name]["status"] == ("active" if name.startswith("activate") else "dormant")
+
+
+def test_project_order_defaults_restore_builtin_then_saved(tmp_path):
+    from workbench.projects import DEFAULT_STATES
+
+    first, second = tmp_path / "alpha", tmp_path / "beta"
+    first.mkdir()
+    second.mkdir()
+    sources = [{"path": str(path), "label": path.name} for path in (second, first)]
+    config = tmp_path / "config.json"
+    config.write_text("{}", encoding="utf-8")
+    registry = Registry(tmp_path / "registry.sqlite3", sources, config)
+    reversed_states = list(reversed(DEFAULT_STATES))
+    registry.set_states(reversed_states)
+    registry.project_order_defaults(restore=True)
+    assert [entry["label"] for entry in registry.sources] == ["alpha", "beta"]
+    assert registry.state_keys() == [entry["key"] for entry in DEFAULT_STATES]
+
+    registry.set_sources(sources)
+    registry.set_states(reversed_states)
+    registry.project_order_defaults()
+    registry.set_sources(list(reversed(sources)))
+    registry.set_states(DEFAULT_STATES)
+    registry.project_order_defaults(restore=True)
+    assert [entry["label"] for entry in registry.sources] == ["beta", "alpha"]
+    assert registry.state_keys() == [entry["key"] for entry in reversed_states]

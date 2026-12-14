@@ -16,9 +16,48 @@ const taskColumns = [
   ["archived", "存档", ""],
 ];
 const taskLabels = Object.fromEntries(taskColumns.map(([key, label]) => [key, label]));
-const tk = {tasks: null, projects: [], project: "", timer: null, showArchived: false, dragging: null,
-  picked: new Set(), anchor: null,
-  order: JSON.parse(localStorage.getItem("wb-task-order") || "[]")};
+const taskColorKey = "wb-task-status-colors";
+let taskStatusColors = readStored(taskColorKey, {});
+const taskColorStyle = document.createElement("style");
+document.head.append(taskColorStyle);
+
+function applyTaskStatusColors() {
+  taskColorStyle.textContent = taskColumns.flatMap(([key]) => {
+    const color = taskStatusColors?.[key];
+    return typeof color === "string" && /^#[0-9a-f]{6}$/i.test(color) ?
+      [".task-" + key + " { --task: " + color + "; }"] : [];
+  }).join("\n");
+}
+applyTaskStatusColors();
+
+function openTaskStatusColors() {
+  const rows = taskColumns.map(([key, label]) => {
+    const sample = el("span", {class: "task-" + key, hidden: true});
+    document.body.append(sample);
+    const current = getComputedStyle(sample).getPropertyValue("--task").trim();
+    sample.remove();
+    const control = el("input", {type: "color", value: /^#[0-9a-f]{6}$/i.test(current) ? current : "#808080",
+      "aria-label": label + "的颜色"});
+    control.addEventListener("input", () => {
+      taskStatusColors = {...taskStatusColors, [key]: control.value};
+      writeStored(taskColorKey, taskStatusColors);
+      applyTaskStatusColors();
+    });
+    return el("label", {class: "task-color-choice"}, control, label);
+  });
+  dialog("任务状态配色", el("div", {class: "task-color-options"}, rows),
+    el("div", {class: "form-actions"},
+      button("恢复默认配色", () => {
+        taskStatusColors = {};
+        writeStored(taskColorKey, taskStatusColors);
+        applyTaskStatusColors();
+        openTaskStatusColors();
+      }, "outline"),
+      button("完成", () => $("dialog").close(), "primary")));
+}
+
+const tk = {tasks: null, projects: [], project: "", timer: null, version: 0, refreshTimer: null, showArchived: false, dragging: null,
+  picked: new Set(), anchor: null};
 
 function taskPill(status) {
   return el("span", {class: "pill task-" + status}, el("i", {"aria-hidden": "true"}), taskLabels[status] || status);
@@ -28,7 +67,7 @@ function taskKey(task) {
 }
 
 async function loadTasks() {
-  const [tasks, projects] = await Promise.all([api("/tasks"), api("/projects?activity=false")]);
+  const [tasks, projects] = await Promise.all([api("/tasks"), api("/projects?activity=false&git=false&scan=false")]);
   tk.tasks = tasks.tasks;
   wb.sources = projects.sources;
   if (view === "board") refreshSuggestionCount();
@@ -48,20 +87,141 @@ function watchTasks() {
     if (document.activeElement?.matches("input:not(.board-choice), textarea, select")) return;
     if (view === "board" && (wb.editing?.mode === "edit" || wb.editing?.feedback || wb.editing?.dirty || wb.renaming)) return;
     if (view === "home" && (wb.editing || wb.loading)) return;
-    if (["home", "board"].includes(view)) loadWorkbench({background: view === "home"}).catch(() => {});
+    if (["home", "board"].includes(view)) loadWorkbench({background: true}).catch(() => {});
     else clearInterval(tk.timer);
   }, 10000);
 }
 
+// Mirrors TRANSITIONS in workbench/tasks.py: action → [allowed statuses, target status].
+const taskTransitions = {
+  approve: [["todo", "draft", "blocked"], "approved"], withdraw: [["approved"], "draft"], plan: [["todo"], "planning"],
+  unplan: [["planning"], "todo"], dispatch: [["approved"], "queued"], redispatch: [["in-progress"], "queued"],
+  halt: [["in-progress"], "approved"], undispatch: [["queued"], "approved"], start_review: [["review"], "reviewing"],
+  stop_review: [["reviewing"], "review"], accept: [["review", "reviewing"], "done"], mark_review: [["blocked"], "review"],
+  mark_done: [["blocked"], "done"], reject: [["review", "reviewing", "blocked", "draft"], "todo"],
+  unreject: [["todo"], null],
+  close: [["todo", "planning", "draft", "approved", "queued", "in-progress", "blocked"], "closed"],
+  reopen: [["done", "closed"], "draft"],
+};
+// The fields a status action changes, so the board can redraw before the server answers.
+// Returns null when the result cannot be predicted; the page then waits for the reply.
+function predictTaskChange(task, name) {
+  if (name === "archive" || name === "unarchive") {
+    const archive = name === "archive";
+    if (archive ? !["done", "closed"].includes(task.status) || task.archived : !task.archived) return null;
+    return {archived: archive, editable: false, feedback_editable: false};
+  }
+  const rule = taskTransitions[name];
+  if (!rule || !rule[0].includes(task.status)) return null;
+  const status = name === "unreject" ? task.returned_from : rule[1];
+  if (!status || (name === "unreject" && (task.archived || !["draft", "review"].includes(status)))) return null;
+  const patch = {status, editable: ["todo", "draft", "blocked"].includes(status),
+    returned_from: name === "reject" && ["draft", "review", "reviewing"].includes(task.status) ?
+      (task.status === "draft" ? "draft" : "review") : ""};
+  patch.feedback_editable = patch.editable || status === "planning";
+  if (!["done", "closed"].includes(status)) patch.archived = false;
+  return patch;
+}
+function taskCopies(task) {
+  const key = taskKey(task), found = new Set([task]);
+  const lists = [tk.tasks, ...(wb.board || []).map(card => card.tasks), ...(wb.active || []).map(card => card.tasks)];
+  for (const list of lists) for (const item of list || []) if (taskKey(item) === key) found.add(item);
+  return [...found];
+}
+// Patches every in-memory copy of the task (list, board cards, today view); returns a function that undoes it.
+function patchTask(task, patch) {
+  const before = taskCopies(task).map(copy => [copy, Object.fromEntries(Object.keys(patch).map(name => [name, copy[name]]))]);
+  for (const [copy] of before) Object.assign(copy, patch);
+  tk.version++;
+  return () => {
+    for (const [copy, old] of before) Object.assign(copy, old);
+    tk.version++;
+  };
+}
+function upsertLocalTasks(updatedTasks, {removeTodoId = null} = {}) {
+  const list = Array.isArray(updatedTasks) ? updatedTasks : [updatedTasks];
+  for (const saved of list) {
+    if (!saved) continue;
+    if (tk.tasks) {
+      const idx = tk.tasks.findIndex(entry => entry.project_id === saved.project_id && entry.id === saved.id);
+      if (idx >= 0) Object.assign(tk.tasks[idx], saved);
+      else tk.tasks.push(saved);
+    }
+    for (const card of [...(wb.board || []), ...(wb.active || [])]) {
+      if (card.id !== saved.project_id) continue;
+      if (card.tasks) {
+        const idx = card.tasks.findIndex(entry => entry.id === saved.id);
+        if (idx >= 0) Object.assign(card.tasks[idx], saved);
+        else card.tasks.push(saved);
+      }
+      if (removeTodoId != null && card.todos) {
+        card.todos = card.todos.filter(item => item.id !== removeTodoId);
+      }
+    }
+  }
+  if (removeTodoId != null && wb.todos) {
+    wb.todos = wb.todos.filter(item => item.id !== removeTodoId);
+  }
+  tk.version++;
+  redrawTasks();
+  scheduleTaskRefresh();
+}
+function redrawTasks() {
+  if (["home", "board"].includes(view)) renderWorkbench();
+}
+// Sends a status change after redrawing it locally. A rejected change is rolled back.
+async function changeTask(task, name, send) {
+  const patch = predictTaskChange(task, name);
+  const undo = patch ? patchTask(task, patch) : null;
+  if (undo) redrawTasks();
+  try {
+    const saved = await send();
+    patchTask(task, saved);
+    redrawTasks();
+    scheduleTaskRefresh();
+    return saved;
+  } catch (error) {
+    if (undo) {
+      undo();
+      redrawTasks();
+    }
+    throw error;
+  }
+}
+// Reconciles with the files without blocking: dependents' waiting state and outside edits show up here.
+function scheduleTaskRefresh() {
+  clearTimeout(tk.refreshTimer);
+  tk.refreshTimer = setTimeout(() => refreshTasksQuiet().catch(() => {}), 500);
+}
+async function refreshTasksQuiet() {
+  const version = tk.version;
+  const result = await api("/tasks");
+  // A newer local change owns the next refresh; this answer may predate it.
+  if (version !== tk.version || !tk.tasks) return;
+  const byProject = new Map();
+  for (const task of result.tasks) byProject.set(task.project_id, [...(byProject.get(task.project_id) || []), task]);
+  let changed = JSON.stringify(tk.tasks) !== JSON.stringify(result.tasks);
+  tk.tasks = result.tasks;
+  for (const card of [...(wb.board || []), ...(wb.active || [])]) {
+    const fresh = byProject.get(card.id);
+    if (!fresh || !card.tasks || JSON.stringify(card.tasks) === JSON.stringify(fresh)) continue;
+    card.tasks = fresh;
+    changed = true;
+  }
+  if (!changed || document.activeElement?.matches("input:not(.board-choice), textarea, select")) return;
+  if (wb.editing?.mode === "edit" || wb.editing?.feedback || wb.editing?.dirty || wb.renaming) return;
+  redrawTasks();
+}
+
 async function taskAction(task, actionName, control, feedback = "") {
   await action(control, async () => {
-    const saved = await api("/tasks/action", "POST", {project_id: task.project_id, task_id: task.id, action: actionName, feedback});
-    if (actionName === "undispatch") appendUndispatchedTask(task);
-    if (actionName === "dispatch") saveOrder(tk.order.filter(key => key !== taskKey(task)));
-    await refreshTasks();
+    const saved = await changeTask(task, actionName,
+      () => api("/tasks/action", "POST", {project_id: task.project_id, task_id: task.id, action: actionName, feedback}));
     if (saved.review_message) toast(saved.review_message + (saved.review_warning ? "；" + saved.review_warning : ""), saved.review_warning ? "warning" : "success");
     else if (saved.review_warning) toast(saved.review_warning, "warning");
     else if (actionName === "accept") toast(task.id + " 已审核通过", "success");
+    else if (actionName === "mark_review") toast(task.id + " 已标为待审核", "success");
+    else if (actionName === "mark_done") toast(task.id + " 已标为已完成", "success");
     if (actionName === "unreject") toast(task.id + " 已撤销退回");
     if (actionName === "redispatch") redispatchToast(task);
   }, error => toast(error.message, "error"));
@@ -69,10 +229,6 @@ async function taskAction(task, actionName, control, feedback = "") {
 function redispatchToast(task) {
   toast("已重新派发，可复制执行提示词", false,
     button("复制执行提示词", event => copySingleTaskPrompt(task, "executor", event.currentTarget), "toast-action"));
-}
-function appendUndispatchedTask(task) {
-  const key = taskKey(task);
-  saveOrder([...orderedApproved(tk.tasks || []).map(taskKey).filter(item => item !== key), key]);
 }
 async function refreshTasks() {
   await loadWorkbench();
@@ -100,9 +256,9 @@ function askFeedback(task, actionName, title) {
     if (uploads.size) return dialogError(new Error("请等图片上传完成后再提交"));
     if (reopening && !text.value.trim()) return dialogError(new Error("请写明重新打开的原因"));
     action(event.currentTarget, async () => {
-      const saved = await api("/tasks/action", "POST", {project_id: task.project_id, task_id: task.id, action: actionName, feedback: text.value});
+      const saved = await changeTask(task, actionName,
+        () => api("/tasks/action", "POST", {project_id: task.project_id, task_id: task.id, action: actionName, feedback: text.value}));
       $("dialog").close();
-      await refreshTasks();
       returnToast(task.id + (reopening ? " 已回到待确认" : " 已回到待规划"), [{...task, ...saved}]);
     }, dialogError);
   }, "primary", {"data-save": "", title: saveHint(label)});
@@ -113,7 +269,7 @@ function askFeedback(task, actionName, title) {
 const taskActionLabels = {
   plan: "复制规划提示词", repeatPlan: "再次复制规划提示词", unplan: "撤回规划", approve: "批准", approveCopy: "批准并复制执行提示词", execute: "复制执行提示词",
   repeat: "再次复制执行提示词", edit: "编辑", reject: "退回重新规划", unreject: "撤销退回", withdraw: "撤回批准",
-  undispatch: "撤回派发", redispatch: "中止并重新派发", halt: "中止", accept: "审核通过", start_review: "开始审核", stop_review: "结束审核", archive: "存档", unarchive: "取消存档",
+  undispatch: "撤回派发", redispatch: "中止并重新派发", halt: "中止", accept: "审核通过", mark_review: "标为待审核", mark_done: "标为已完成", start_review: "开始审核", stop_review: "结束审核", archive: "存档", unarchive: "取消存档",
   reopen: "重新打开", close: "放弃", toTodo: "转回待办",
 };
 const taskActionIcons = {plan: "⧉", repeatPlan: "⧉", approve: "✓", approveCopy: "⧉", execute: "⧉", repeat: "⧉", accept: "✓✓", archive: "↓", unarchive: "↑"};
@@ -125,7 +281,8 @@ function taskNextActions(task) {
     approved: ["execute", "withdraw", "close"],
     queued: ["repeat", "undispatch", "close"],
     "in-progress": ["redispatch", "halt", "close"],
-    blocked: ["approve", "approveCopy", "plan", "edit", "reject", "close"],
+    // 标为待审核 / 标为已完成: the person finished the blocked step themselves (e.g. pushed a release).
+    blocked: ["approve", "approveCopy", "plan", "edit", "reject", "mark_review", "mark_done", "close"],
     // 审核通过 / 开始审核 / 结束审核 only set the status: the delivery is already on the integration branch.
     review: ["accept", "start_review", "reject"],
     reviewing: ["accept", "stop_review", "reject"],
@@ -203,22 +360,39 @@ function focusDependency(task, dep) {
 }
 function taskDependencyMarkers(task) {
   const pending = (task.dependencies || []).filter(dep => !dep.satisfied);
-  // Several dependencies collapse into one badge so the row stays a single line; the tooltip lists them.
-  if (pending.length > 1) {
-    const title = pending.map(dep => [dep.id + (dep.returned ? "（已退回）" : ""), dep.title, dep.label].filter(Boolean).join(" · ")).join("\n");
-    return [button("等 " + pending.length + " 项", event => {
+  if (!pending.length) return null;
+  const description = dep => [dep.id + (dep.returned ? "（已退回）" : ""), dep.title, dep.label]
+    .filter(Boolean).join(" · ");
+  const mark = (control, dep) => {
+    control.classList.add("task-dependency-active");
+    setTimeout(() => control.classList.remove("task-dependency-active"), 1600);
+    focusDependency(task, dep);
+  };
+  const visible = pending.length > 4 ? pending.slice(0, 3) : pending;
+  const markers = visible.map(dep => {
+    const number = dep.id.slice(0, -3) === task.id.slice(0, -3) ? dep.id.slice(-3) : dep.id;
+    const title = description(dep);
+    return button("等 " + number + (dep.returned ? " · 已退回" : ""), event => {
       event.stopPropagation();
-      focusDependency(task, pending[0]);
-    }, "task-dependency-marker", {title, "aria-label": "等待 " + pending.map(dep => dep.id).join("、")})];
-  }
-  return pending.map(dep => {
-    const title = [dep.returned ? "前置任务 " + dep.id + " 已退回" : dep.id, dep.title, dep.label].filter(Boolean).join(" · ");
-    return button("等 " + dep.id + (dep.returned ? " · 已退回" : ""), event => {
-      event.stopPropagation();
-      focusDependency(task, dep);
+      mark(event.currentTarget, dep);
     }, "task-dependency-marker", {title, "aria-label": title});
   });
+  if (visible.length < pending.length) {
+    const extra = pending.slice(visible.length);
+    markers.push(button("+" + extra.length, event => {
+      event.stopPropagation();
+      const control = event.currentTarget;
+      const rect = control.getBoundingClientRect();
+      showContextMenu({clientX: rect.left, clientY: rect.bottom, preventDefault() {}},
+        extra.map(dep => ({label: description(dep), run: () => mark(control, dep)})));
+    }, "task-dependency-marker", {
+      title: extra.map(description).join("\n"), "aria-label": "其他 " + extra.length + " 项前置任务",
+      "aria-haspopup": "menu",
+    }));
+  }
+  return el("span", {class: "task-dependency-markers"}, markers);
 }
+
 function removeDependencies(task, control = null, after = null, cancel = null) {
   const submit = (ids, trigger, fromDialog) => action(trigger, async () => {
     await api("/tasks/dependencies/remove", "POST", {...taskRef(task), dependencies: ids});
@@ -496,14 +670,35 @@ function taskFeedbackSection(task) {
     task.feedback_editable ? button("补充审核意见", () => openTaskFeedbackEditor(task), "outline") : null);
 }
 
+function copyTaskNumber(task) {
+  return navigator.clipboard.writeText(task.id).then(() => toast("已复制 " + task.id), () => toast(task.id));
+}
+
+function taskNumber(task, copy = false) {
+  const number = el("span", {class: "task-number", onclick: event => event.stopPropagation(),
+    ondblclick: event => {
+      event.preventDefault();
+      event.stopPropagation();
+      const range = document.createRange();
+      range.selectNodeContents(event.currentTarget);
+      getSelection().removeAllRanges();
+      getSelection().addRange(range);
+    },
+    oncontextmenu: event => {
+      event.stopPropagation();
+      showContextMenu(event, [{label: "复制编号", run: () => copyTaskNumber(task)}]);
+    }}, task.id);
+  return copy ? [number, button("复制", () => copyTaskNumber(task), "link", {"aria-label": "复制任务编号 " + task.id})] : number;
+}
+
 function taskPanel(task, redraw, {withTitle = false} = {}) {
   const editing = wb.editing;
   const editMode = editing.mode === "edit" && task.editable && !task.archived;
   const uploads = editMode ? (editing.imageUploads ??= new Set()) : null;
   const heading = withTitle ? el("header", {class: "task-panel-head"}, taskPill(task.status),
     task.archived ? taskPill("archived") : null,
-    editMode ? inlineTitleInput("任务标题") : el("h3", {}, task.title), el("span", {class: "todo-meta"}, task.id, taskDispatchMarker(task))) : null;
-  const meta = el("div", {class: "task-meta"}, withTitle ? el("span", {}, task.project_name) : null,
+    editMode ? inlineTitleInput("任务标题") : el("h3", {}, task.title), el("span", {class: "todo-meta"}, taskDispatchMarker(task))) : null;
+  const meta = el("div", {class: "task-meta"}, el("span", {class: "task-number-group"}, taskNumber(task, true)), withTitle ? el("span", {}, task.project_name) : null,
     task.author ? el("span", {}, "规划：" + task.author) : null,
     task.executor ? el("span", {}, "执行：" + task.executor) : null,
     editMode ? el("label", {class: "task-depends-input"}, "依赖：",
@@ -552,13 +747,13 @@ function taskPanel(task, redraw, {withTitle = false} = {}) {
       if (feedbackUploads.size) return toast("请等图片上传完成后再提交", "warning");
       if (name === "reopen" && !editing.values.feedback?.trim()) return toast("请写明重新打开的原因", "warning");
       action(event.currentTarget, async () => {
-        const saved = await api("/tasks/action", "POST", {project_id: task.project_id, task_id: task.id, action: name,
-          feedback: editing.values.feedback});
+        const saved = await changeTask(task, name, () => api("/tasks/action", "POST", {project_id: task.project_id,
+          task_id: task.id, action: name, feedback: editing.values.feedback}));
         if (wb.editing === editing && editing.feedback === feedback) {
           Object.assign(editing, {feedback: null, dirty: false, mode: "view"});
           editing.values.feedback = "";
+          renderWorkbench();
         }
-        await refreshTasks();
         returnToast(task.id + (name === "reject" ? " 已回到待规划" : " 已回到待确认"), [{...task, ...saved}]);
       });
     }, "primary", {"data-save": "", title: saveHint("确认" + label)});
@@ -609,16 +804,17 @@ function taskEditorValues(task) {
 function closeContextMenu() {
   document.querySelector(".context-menu")?.remove();
 }
-function showContextMenu(event, items) {
+function showContextMenu(event, items, host = document.body) {
   event.preventDefault();
   closeMultiFilter();
   closeContextMenu();
   const menu = el("div", {class: "context-menu", role: "menu"}, items.map(item => item === "-" ? el("hr") :
-    el("button", {type: "button", role: "menuitem", class: item.danger ? "danger-item" : item.primary ? "primary-item" : "", disabled: item.disabled || null, title: item.title || null,
+    el("button", {type: "button", role: item.checked === undefined ? "menuitem" : "menuitemradio",
+      "aria-checked": item.checked === undefined ? null : String(item.checked), class: item.danger ? "danger-item" : item.primary ? "primary-item" : "", disabled: item.disabled || null, title: item.title || null,
       onclick: () => { closeContextMenu(); item.run(); }},
     item.dot ? el("i", {class: "dot state-" + item.dot, "aria-hidden": "true"}) : null,
     item.icon ? el("span", {class: "task-action-icon", "aria-hidden": "true"}, item.icon) : null, item.label)));
-  document.body.append(menu);
+  host.append(menu);
   const {width, height} = menu.getBoundingClientRect();
   menu.style.left = Math.max(8, Math.min(event.clientX, innerWidth - width - 8)) + "px";
   menu.style.top = Math.max(8, Math.min(event.clientY, innerHeight - height - 8)) + "px";
@@ -685,13 +881,8 @@ function columnOf(task) {
 }
 
 function orderedApproved(tasks) {
-  const rank = new Map(tk.order.map((key, index) => [key, index]));
-  return tasks.filter(task => task.status === "approved" && !task.archived)
-    .sort((a, b) => (rank.get(taskKey(a)) ?? 1e9) - (rank.get(taskKey(b)) ?? 1e9));
-}
-function saveOrder(keys) {
-  tk.order = keys;
-  localStorage.setItem("wb-task-order", JSON.stringify(keys));
+  const keys = new Set(tasks.map(taskKey));
+  return (tk.tasks || tasks).filter(task => keys.has(taskKey(task)) && task.status === "approved" && !task.archived);
 }
 
 
@@ -751,7 +942,7 @@ function boardMarquee(down, selector, projects = false, homeScope = null) {
     }
     return;
   }
-  const control = target.closest("button,input,select,a,textarea,[draggable=true]");
+  const control = target.closest("button,input,select,a,textarea,.task-number,[draggable=true]");
   if (down.button || busy || tk.dragging || wb.dragging || target.closest(".board-editor-row, .task-drawer") ||
       (control && !control.matches(".todo-title"))) return;
   const board = homeScope ?? (down.currentTarget instanceof Element ? down.currentTarget : $("board-view"));
@@ -903,14 +1094,14 @@ function promptDependencyWarnings(tasks, after, cancel) {
       task.id + " " + task.title + " · 等 " + task.waiting_on.join("、"),
       canRemoveDependencies(task) ? dependencyRemoveButton(task, after, cancel) : null)))) : null;
 }
-async function promptResult(title, prompt, target, summary = "", dispatched = 0, taskResults = []) {
+async function promptResult(title, prompt, target, summary = "", dispatched, taskResults, copyLatest) {
   const area = el("textarea", {class: "prompt-text", readonly: true, "aria-label": "提示词"});
   area.value = prompt;
   const waiting = title === taskPromptOptions.executor.title ? taskResults.filter(task => task.waiting_on?.length) : [];
   const count = taskResults.length ? "（" + taskResults.length + " 个任务）" : "";
   const show = () => dialog(title, notice("将提示词粘贴到" + target + "的对话中开始。" + summary),
     promptDependencyWarnings(waiting, () => showTaskPrompt("executor", taskResults, [], summary), show),
-    area, el("div", {class: "form-actions"}, button("再次复制", copy), button("完成", () => $("dialog").close(), "primary")));
+    area, el("div", {class: "form-actions"}, button("再次复制", event => action(event.currentTarget, copyLatest)), button("完成", () => $("dialog").close(), "primary")));
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(prompt);
@@ -932,14 +1123,12 @@ async function promptResult(title, prompt, target, summary = "", dispatched = 0,
 async function showTaskPrompt(mode, tasks, projects = [], summary = "") {
   const config = taskPromptOptions[mode];
   const body = mode === "planner" ? {project_ids: projects} : {};
-  if (tasks.length) body.tasks = tasks.map(taskRef);
+  if (tasks.length || projects.length) body.tasks = tasks.map(taskRef);
   const result = await api("/prompts/" + mode, "POST", body);
-  if (mode === "executor") {
-    const sent = new Set(result.tasks.map(taskKey));
-    saveOrder(tk.order.filter(key => !sent.has(key)));
-  }
-  await promptResult(config.title, result.prompt, config.target, summary, result.dispatched_count || 0, result.tasks);
-  await refreshTasks();
+  await promptResult(config.title, result.prompt, config.target, summary, result.dispatched_count || 0, result.tasks || [],
+    () => showTaskPrompt(mode, result.tasks || tasks, projects, summary));
+  if (result.tasks?.length) upsertLocalTasks(result.tasks);
+  else scheduleTaskRefresh();
 }
 function copySingleTaskPrompt(task, mode, control = null) {
   return action(control, () => showTaskPrompt(mode, [task]));
@@ -1057,11 +1246,11 @@ async function openNewTask(projectId = "", todo = null, editing = null) {
   const save = button(editing ? "保存修改" : "保存为待确认任务", event => action(event.currentTarget, async () => {
     if (editing) {
       if (uploads.size) return toast("请等图片上传完成后再保存", "warning");
-      await api("/tasks/edit", "POST", {project_id: editing.project_id, task_id: editing.id, title: title.value,
+      const saved = await api("/tasks/edit", "POST", {project_id: editing.project_id, task_id: editing.id, title: title.value,
         goal: sectionValue(goal, "目标"), criteria: sectionValue(criteria, "完成标准"),
         notes: sectionValue(notes, "说明"), depends: depends.value});
       $("dialog").close();
-      await refreshTasks();
+      upsertLocalTasks(saved);
       toast("已更新 " + editing.id, "success");
       return;
     }
@@ -1070,7 +1259,7 @@ async function openNewTask(projectId = "", todo = null, editing = null) {
       status: goal.value.trim() || criteria.value.trim() ? "draft" : "todo"});
     $("dialog").close();
     if (todo && view === "board") selectConvertedBoardItems("task", [task]);
-    await refreshTasks();
+    upsertLocalTasks(task, {removeTodoId: todo?.id ?? null});
     toast("已写入 " + task.id + (await revealCreatedTasks([task], {edit: !todo}) ? "" : "，当前筛选下不显示"));
   }, dialogError), "primary", {"data-save": "", title: saveHint()});
   dialog(editing ? "编辑 " + editing.id : todo ? "转为 Agent 任务" : "新建任务",
