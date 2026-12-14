@@ -1,12 +1,13 @@
 """Turn free text typed into the quick-capture box into calendar events and todos (local rules, no AI).
 
-Each non-empty line (or numbered/bulleted item) becomes one row with kind, date, time, title,
+Each block separated by a blank line becomes one row with kind, date, time, title,
 location and notes. Recognised: absolute and relative dates (今天/明天/后天, 下周三, 12月3日, 2026-12-03),
 times and ranges (14:00-15:30, 下午2点半到4点), locations (在…/地点：…/@…), notes (备注：…, （…）)
 and todo cues (截止/之前/提交/待办/DDL).
 """
 
 import re
+import unicodedata
 from datetime import date, timedelta
 
 CN_DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
@@ -14,6 +15,7 @@ WEEKDAYS = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5, "日": 6
             "5": 4, "6": 5, "7": 6}
 NUM = r"[0-9零〇一二两三四五六七八九十]{1,3}"
 TODO_CUES = re.compile(r"截止|之前|以前|前完成|前提交|前交|ddl|deadline|待办|todo|提醒我|记得", re.I)
+KIND_PREFIX = re.compile(r"^(日程|待办)\s*[:：]\s*")
 ITEM_PREFIX = re.compile(r"^\s*(?:[-*•·]|\d{1,3}[.、)）]|[（(]\d{1,3}[)）])\s*")
 
 
@@ -31,12 +33,8 @@ def number(text):
 
 
 def split_entries(text):
-    entries = []
-    for line in text.replace("\r", "").split("\n"):
-        line = ITEM_PREFIX.sub("", line).strip()
-        if line:
-            entries.append(line)
-    return entries
+    blocks = re.split(r"\n[^\S\n]*\n(?:[^\S\n]*\n)*", text.replace("\r\n", "\n").replace("\r", "\n").strip())
+    return [block.splitlines() for block in blocks if block.strip()]
 
 
 def take(pattern, text, flags=0):
@@ -167,7 +165,7 @@ def clean_title(text):
     return text.strip()
 
 
-def parse_entry(line, today, default_kind):
+def extract_line(line, today):
     notes, text = find_notes(line)
     day, text = find_date(text, today)
     period = next((word for word in ("今晚", "明晚", "明早") if word in line), "")
@@ -175,10 +173,18 @@ def parse_entry(line, today, default_kind):
     location, text = find_location(text)
     # 「周五前 交报告」: a date directly followed by 前 is a deadline.
     todo_cue = TODO_CUES.search(line) or (day is not None and re.match(r"\s*前", text))
-    kind = "todo" if todo_cue else default_kind
+    return day, hour, location, notes, text, bool(todo_cue)
+
+
+def parse_entry(line, today, default_kind):
+    return parse_block([line], today, default_kind)
+
+
+def entry_from_fields(line, today, kind, fields):
+    day, hour, location, notes, text, _ = fields
     if kind == "todo":
         hour = ""
-        text = re.sub(r"(?:截止(?:日期|时间)?|之前|以前|ddl|deadline|待办|todo|提醒我|记得)[:：]?", " ", text, flags=re.I)
+        text = re.sub(r"(?:截止(?:日期|时间)?|之前|以前|ddl|deadline|待办(?!\d)|todo(?!\d)|提醒我|记得)[:：]?", " ", text, flags=re.I)
         text = re.sub(r"^\s*前\s*", " ", text)
     title = clean_title(text) or clean_title(line)
     hints = []
@@ -189,16 +195,69 @@ def parse_entry(line, today, default_kind):
             "notes": notes, "hint": "；".join(hints)}
 
 
+def parse_block(lines, today, default_kind):
+    first = ITEM_PREFIX.sub("", lines[0]).strip() or lines[0].strip()
+    prefix = KIND_PREFIX.match(first)
+    if prefix:
+        first = KIND_PREFIX.sub("", first, count=1)
+    fields = extract_line(first, today)
+    details = []
+    for line in lines[1:]:
+        try:
+            details.append(extract_line(line.strip(), today))
+        except ValueError:
+            details.append((None, "", "", "", line, bool(TODO_CUES.search(line))))
+    if prefix:
+        kind = "todo" if prefix[1] == "待办" else "event"
+    elif fields[-1] or any(detail[-1] for detail in details):
+        kind = "todo"
+    elif fields[1] or any(detail[1] for detail in details):
+        kind = "event"
+    else:
+        kind = default_kind
+    row = entry_from_fields(first, today, kind, fields)
+    has_date = not row["hint"]
+    has_time = bool(fields[1])
+    notes = [row["notes"]] if row["notes"] else []
+    location_candidates = []
+    for line, (day, hour, location, note, rest, _) in zip(lines[1:], details):
+        original = line.strip()
+        duplicate = ((day is not None and has_date) or (hour and has_time)
+                     or (location and row["location"]))
+        if day is not None and not has_date:
+            row.update(date=day.isoformat(), hint="")
+            has_date = True
+        if hour and not has_time:
+            if row["kind"] == "event":
+                row["time"] = hour
+            has_time = True
+        if location and not row["location"]:
+            row["location"] = location
+
+        # An unmarked short line can supply a missing place if the block has a date or time.
+        if (not (day or hour or location or note or TODO_CUES.search(original)) and len(original) <= 20
+                and not any(char.isdigit() or unicodedata.category(char).startswith("P") for char in original)):
+            location_candidates.append(len(notes))
+        if duplicate or clean_title(rest):
+            notes.append(original)
+        elif note:
+            notes.append(note)
+    if not row["location"] and (has_date or has_time) and location_candidates:
+        row["location"] = notes.pop(location_candidates[0])
+    row["notes"] = "\n".join(notes)
+    return row
+
+
 def parse_text(text, today, default_kind="event"):
     if default_kind not in ("event", "todo"):
         raise ValueError("未知的类型")
     rows = []
-    for line in split_entries(text):
+    for lines in split_entries(text):
         try:
-            rows.append(parse_entry(line, today, default_kind))
+            rows.append(parse_block(lines, today, default_kind))
         except ValueError:
-            rows.append({"kind": default_kind, "date": today.isoformat(), "time": "", "title": line,
-                         "location": "", "notes": "", "hint": "日期无法识别，先按今天"})
+            rows.append({"kind": default_kind, "date": today.isoformat(), "time": "", "title": ITEM_PREFIX.sub("", lines[0]).strip(),
+                         "location": "", "notes": "\n".join(lines[1:]), "hint": "日期无法识别，先按今天"})
     if len(rows) > 500:
         raise ValueError("一次最多识别 500 条")
     return rows

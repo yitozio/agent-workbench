@@ -2,10 +2,8 @@
 
 const todoFilterState = {
   list: readStored("todo-filter-list", []),
-  category: readStored("todo-filter-category", []),
   status: readStored("todo-filter-status", []),
 };
-const todoFilterLabels = {category: "分类", status: "状态"};
 const todoStatusEntries = [
   ["pending", "未完成", "todo-pending"], ["completed", "已完成", "todo-completed"],
   ["overdue", "已过期", "todo-overdue"], ["today", "今天到期", "todo-today"],
@@ -17,9 +15,6 @@ function todoMatchesFilter(item, key, selection) {
   if (!selection.length) return true;
   switch (key) {
     case "list": return selection.includes(item.container_id);
-    case "category": return item.categories?.length
-      ? item.categories.some(category => selection.includes(category))
-      : selection.includes(null);
     case "status": return selection.some(status => taskMatchesStatus(item, status));
   }
 }
@@ -95,11 +90,8 @@ function refreshTodoListChoices() {
 function todoFilterView() {
   const lists = options("todo");
   const listColors = todoListColors(lists);
-  const categoryColors = todoCategoryColors();
   const entries = {
     list: lists.map(({id, name}) => [id, name, {color: listColors.get(id)}]),
-    category: [[null, "无分类", {color: "var(--sys-gray)"}],
-      ...categoryOptions().map(name => [name, name, {color: categoryColors.get(name) ?? categorySwatches.none}])],
     status: todoStatusEntries,
   };
   for (const [key, options] of Object.entries(entries)) {
@@ -110,16 +102,15 @@ function todoFilterView() {
     }
   }
   const items = filterableTodos();
-  return {...queryTodoFilters(items, todoFilterState, entries, $("filter-text").value), listColors, categoryColors};
+  return {...queryTodoFilters(items, todoFilterState, entries, $("filter-text").value), listColors};
 }
 
-function renderTodoFilters({facets: {category, status}}) {
+function renderTodoFilters({facets: {status}}) {
   updateTodoListSelection();
   const container = $("todo-filters");
-  container.replaceChildren(...Object.entries({category, status}).map(([key, entries]) =>
-    multiFilter(todoFilterState, key, todoFilterLabels[key], entries, () => {
-      writeStored("todo-filter-" + key, todoFilterState[key]);
-      todoPage = 1;
-      render();
-    })));
+  container.replaceChildren(multiFilter(todoFilterState, "status", "状态", status, () => {
+    writeStored("todo-filter-status", todoFilterState.status);
+    todoPage = 1;
+    render();
+  }));
 }

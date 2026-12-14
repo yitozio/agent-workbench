@@ -222,7 +222,7 @@ def confirm_deletion(count, confirmation):
         raise ValueError("删除超过 10 条时，请输入「删除」确认")
 
 
-def bulk(db, ids, action, value, confirmation):
+def bulk(db, ids, action, value, confirmation, *, after_edit=None):
     if not ids or len(ids) != len(set(ids)):
         raise ValueError("请选择要操作的条目")
     if action == "delete":
@@ -256,7 +256,9 @@ def bulk(db, ids, action, value, confirmation):
         elif action not in ("minutes", "time", "complete", "reopen"):
             raise ValueError("未知批量操作")
         if before != item:
-            changes[identifier] = before
+            changes.setdefault(identifier, before)
+            if after_edit:
+                after_edit(db, item, before, changes, catalog)
     record_undo(db, changes)
     return len(changes)
 
