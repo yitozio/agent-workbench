@@ -258,6 +258,7 @@ def test_batch_preview_whitelist_confirm_and_undo(setup):
         "start_at": "2026-11-20T00:00:00", "end_at": "2026-11-21T00:00:00", "all_day": True,
     })
     before = preview(request)
+    assert not before["safe"] and "含 1 条被拦截" in before["risks"]
     assert [row["id"] for row in before["rows"] if row["blocked"]] == [forbidden["local_id"]]
     call(request, "PATCH", "/items/" + identifiers[0], json={"notes": "改变预览"})
     assert request("POST", "/api/outlook/push", json={"token": before["token"]}).status_code == 400
@@ -275,6 +276,29 @@ def test_batch_preview_whitelist_confirm_and_undo(setup):
     assert request("POST", "/api/outlook/push", json={"token": p["token"]}).status_code == 400
     assert call(request, "POST", "/outlook/push", json={"token": p["token"], "confirmation": "删除"})["success"] == 20
     assert len(mailbox.items) == 1
+
+
+def test_automatic_push_requires_safe_preview(setup):
+    request, mailbox = setup
+    call(request, "POST", "/outlook/pull")
+    assert not preview(request)["safe"]
+    first = add(request, "自动新增")
+    planned = preview(request)
+    assert planned["safe"] and not planned["risks"]
+    assert call(request, "POST", "/outlook/push", json={
+        "token": planned["token"], "automatic": True,
+    })["success"] == 1
+    call(request, "PATCH", "/items/" + first["local_id"], json={"notes": "自动更新"})
+    assert preview(request)["safe"]
+    call(request, "POST", "/bulk", json={"ids": [first["local_id"]], "action": "delete"})
+    planned = preview(request)
+    assert not planned["safe"] and "含 1 条删除" in planned["risks"]
+    response = request("POST", "/api/outlook/push", json={
+        "token": planned["token"], "automatic": True, "confirmation": "删除",
+    })
+    assert response.status_code == 400
+    assert "需要确认" in response.text
+    assert commit(request, planned)["success"] == 1
 
 
 def test_save_table_mixed_changes_roll_back_and_undo_together(setup):
@@ -1059,7 +1083,26 @@ def test_execution_summary_prompt_formats():
     assert "指向阻塞段落" in execution
     assert "提交已完成的部分，把 status 改为 blocked" in execution
     assert "会话额度不足，需要重新批准并派发" in execution
-    planning = tasks.planner_prompt([], [])
-    assert "保留现有「执行总结」" in planning
-    assert "## 执行总结\n\n## 执行记录" in planning
+    # Chronological stage order: 认领 -> 实现 -> 交付 -> 总结 -> 阻塞
+    assert execution.index("一、认领与隔离环境") < execution.index("二、实现、验证与进度维护")
+    assert execution.index("二、实现、验证与进度维护") < execution.index("三、交付、清理与服务重启")
+    assert execution.index("三、交付、清理与服务重启") < execution.index("四、总结、记录与阻塞处理")
+    assert execution.count("![](assets/") == 1  # image path rule is not duplicated
+
+    plain_todo = {"id": "T261214-01", "title": "普通待规划", "status": "todo",
+                  "project_name": "alpha", "project_path": "/tmp/alpha", "sections": {}}
+    planning_plain = tasks.planner_prompt([], [plain_todo])
+    assert "不修改项目代码、不维护进度、不提交 Git" in planning_plain
+    assert "保留用户已填写的原始描述及粘贴图片" in planning_plain
+    assert "维护进度" not in planning_plain.replace("不维护进度", "")
+    assert "用户确认新想法后按下方模板新建 draft" not in planning_plain
+    assert "## 执行总结\n\n## 执行记录" not in planning_plain
+    assert "按审核意见修订" not in planning_plain
+
+    returned_todo = {**plain_todo, "returned_from": "review", "sections": {"审核意见": "- 请补充"}}
+    planning_returned = tasks.planner_prompt([{"name": "beta", "path": "/tmp/beta"}], [returned_todo])
+    assert "（含审核意见/退回）" in planning_returned
+    assert "按审核意见修订" in planning_returned
+    assert "保留现有「执行总结」" in planning_returned
+    assert "## 执行总结\n\n## 执行记录" in planning_returned
     assert "## 执行总结\n\n## 执行记录" in tasks.TEMPLATE
