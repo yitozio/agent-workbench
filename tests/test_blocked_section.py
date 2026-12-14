@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 import pytest
@@ -7,6 +8,7 @@ from workbench.tasks import change_status, create_task, executor_prompt, planner
 
 @pytest.mark.parametrize(("action", "label"), [
     ("approve", "重新批准"), ("reject", "退回"), ("close", "放弃"),
+    ("mark_review", "标为待审核"), ("mark_done", "标为已完成"),
 ])
 def test_block_section_is_archived_by_actions_and_board_drops(tmp_path, action, label):
     task = create_task({"path": tmp_path}, "阻塞测试")
@@ -45,7 +47,7 @@ def test_block_prompts_and_nonblocked_transition(tmp_path):
     assert "阻塞，见阻塞段落" in execution
     blocked = {**task, "status": "blocked", "project_name": "测试", "project_path": str(tmp_path)}
     planning = planner_prompt([], [blocked])
-    assert f"无人值守执行：{unattended}" in planning
+    assert "在「说明」写「假设：…」" in planning
     assert "完成标准须能由执行者自行验证" in planning
     assert "待确认：…" in planning and "先问我" not in planning
     assert "先读「阻塞」段落和执行记录" in planning
@@ -87,3 +89,42 @@ def test_unreject_requires_a_current_return(tmp_path, intervening):
             f.truncate()
     with pytest.raises(ValueError, match="不能执行这个操作|没有可撤销的退回记录"):
         change_status(project, task["id"], "unreject")
+
+
+def _blocked_task(tmp_path, title="手动完成"):
+    task = create_task({"path": tmp_path}, title)
+    path = Path(task["file"])
+    text = path.read_text(encoding="utf-8").replace("status: draft", "status: blocked")
+    text = re.sub(r"(?m)^updated:.*$", "updated: 2000-01-01T00:00+08:00", text, count=1)
+    path.write_text(text.replace("## 执行记录", "## 阻塞\n\n- 原因：需要用户推送。\n\n## 执行记录"), encoding="utf-8")
+    task = read_task(path)
+    assert task["status"] == "blocked"
+    return task
+
+
+@pytest.mark.parametrize(("action", "status"), [("mark_review", "review"), ("mark_done", "done")])
+def test_blocked_task_can_be_marked_review_or_done(tmp_path, action, status):
+    task = _blocked_task(tmp_path)
+    saved = change_status({"path": tmp_path}, task["id"], action)
+    assert saved["status"] == status
+    assert saved["updated"] != task["updated"] and saved["updated"].endswith("+08:00")
+    # 已完成 gets the same completion stamp as 审核通过; 待审核 is not finished yet.
+    assert saved["completed"] == (saved["updated"] if status == "done" else "")
+    assert "## 阻塞" not in Path(task["file"]).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("status", ["draft", "review", "in-progress", "done"])
+@pytest.mark.parametrize("action", ["mark_review", "mark_done"])
+def test_mark_actions_only_apply_to_blocked_tasks(tmp_path, action, status):
+    task = create_task({"path": tmp_path}, "非阻塞")
+    path = Path(task["file"])
+    path.write_text(path.read_text(encoding="utf-8").replace("status: draft", f"status: {status}"), encoding="utf-8")
+    with pytest.raises(ValueError, match="不能执行这个操作"):
+        change_status({"path": tmp_path}, task["id"], action)
+
+
+def test_mark_actions_are_accepted_by_the_api_model():
+    from web.app import TaskAction
+
+    for action in ("mark_review", "mark_done"):
+        assert TaskAction(project_id="p", task_id="T261209-01", action=action).action == action
