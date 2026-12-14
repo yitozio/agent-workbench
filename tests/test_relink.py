@@ -54,6 +54,7 @@ def test_renamed_folder_is_found_and_relinked(tmp_path):
     client, home, first, _, old, pid = setup_home(tmp_path)
     new = first / "260618_新名"
     os.rename(old, new)
+    client.post("/api/projects/rescan")
     rows = projects(client)
     assert rows["260618_旧名"]["missing"] and rows["260618_新名"]["is_new"]
     new_id = rows["260618_新名"]["id"]
@@ -88,6 +89,7 @@ def test_renamed_folder_is_found_and_relinked(tmp_path):
 def test_moved_to_other_source_and_batch_plan(tmp_path):
     client, _, first, second, old, pid = setup_home(tmp_path)
     os.rename(old, second / old.name)
+    client.post("/api/projects/rescan")
     by_id = {p["id"]: p for p in client.get("/api/projects").json()["projects"]}
     assert by_id[pid]["missing"]
     plan = client.post("/api/project-relink/plan", json={"ids": [pid]}).json()
@@ -124,6 +126,7 @@ def test_moved_source_is_relocated_with_its_projects(tmp_path):
     client, home, first, _, old, pid = setup_home(tmp_path)
     renamed = tmp_path / "代码仓库"
     os.rename(first, renamed)
+    client.post("/api/projects/rescan")
     data = client.get("/api/projects").json()
     assert data["missing_sources"] == [str(first)]
     assert {p["name"]: p for p in data["projects"]}["260618_旧名"]["missing"]
