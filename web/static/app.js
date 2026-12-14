@@ -196,7 +196,7 @@ function dialog(title, ...parts) {
   const modal = $("dialog");
   const content = $("dialog-content");
   $("dialog-title").textContent = title;
-  content.replaceChildren(...parts);
+  content.replaceChildren(...parts.flat(Infinity).filter(part => part != null));
   trackDialogChanges(modal, content);
   if (!modal.open) modal.showModal();
 }
@@ -367,12 +367,6 @@ function refreshOptions() {
       ...available.map(entry => el("option", {value: entry.id}, entry.name)));
     picker.value = available.some(entry => entry.id === active) ? active : "";
   }
-  const category = $("filter-category");
-  const chosen = category.value;
-  const names = categoryOptions();
-  category.replaceChildren(el("option", {value: ""}, "全部分类"),
-    ...names.map(name => el("option", {value: name}, name)));
-  category.value = names.includes(chosen) ? chosen : "";
   refreshCalendarChoices();
   refreshTodoListChoices();
 }
@@ -380,7 +374,6 @@ function filtered() {
   if (view === "todo") return todoFilterView().rows;
   const kind = currentKind();
   const container = containerFilter(kind).value;
-  const category = $("filter-category").value;
   const contacts = kind === "contact";
   const phrase = $(contacts ? "filter-contact-query" : "filter-text").value.trim().toLocaleLowerCase();
   const status = $("filter-status").value;
@@ -392,7 +385,6 @@ function filtered() {
         (item.sync_state === "conflict" && item.conflict.previous === "deleted")) return false;
     if (editing && item.sync_state === "new") return true;
     return (view === "calendar" ? calendarIsSelected(eventCalendarId(item)) : !container || item.container_id === container) &&
-      (contacts || !category || item.categories.includes(category)) &&
       (kind !== "todo" || taskMatchesStatus(item, status)) &&
       (kind !== "event" || eventMatchesStatus(item, eventStatus, now)) &&
       (!phrase || (contacts ? contactSearchText(item) : item.title).toLocaleLowerCase().includes(phrase));
@@ -404,6 +396,7 @@ async function reload() {
   refreshOptions();
   render();
   refreshSuggestionCount();
+  refreshExpiries().catch(() => {});
   if (view === "calendar") refreshCalendarCompletions().catch(() => {});
 }
 function render() {
@@ -415,11 +408,14 @@ function render() {
     const controls = $(name + "-controls");
     if (controls) controls.hidden = view !== name;
   }
-  $("calendar-sidebar").hidden = view !== "calendar";
+  $("calendar-sidebar").hidden = view !== "calendar" || calendarMode === "expiries";
+  $("calendar-completions-panel").hidden = view !== "calendar" || ["month", "expiries"].includes(calendarMode);
   $("todo-sidebar").hidden = view !== "todo";
+  $("board-sidebar").hidden = view !== "board";
+  $("projects-sidebar").hidden = view !== "projects";
   $("filters").hidden = workbench;
+  renderQuick();
   if (workbench) {
-    $("quick-capture").hidden = true;
     for (const id of ["calendar-view", "calendar-controls", "todo-view", "contacts-view", "contact-controls",
       "table-view", "table-controls"]) $(id).hidden = true;
     markActiveNav();
@@ -427,9 +423,19 @@ function render() {
     return;
   }
   const calendar = view === "calendar";
-  $("calendar-completions").hidden = !calendar || calendarMode === "month";
+  const expiryPage = calendar && calendarMode === "expiries";
+  $("calendar-completions").hidden = !calendar || expiryPage || calendarMode === "month";
+  $("calendar-expiry-view").hidden = !expiryPage;
+  $("calendar-date-nav").hidden = $("calendar-today").hidden = expiryPage;
+  $("calendar-slot-control").hidden = !calendar || expiryPage || calendarMode === "month";
+  document.querySelector("#calendar-view .calendar-scroll").hidden = expiryPage;
+  if (expiryPage) {
+    $("calendar-selection").hidden = true;
+    $("calendar-completions-panel").hidden = true;
+  }
   const todo = view === "todo";
   $("todo-calendar-suggest").hidden = !todo;
+  $("new-todo").hidden = !todo;
   const contacts = view === "contacts";
   const editing = view === "table";
   const kind = currentKind();
@@ -445,7 +451,6 @@ function render() {
   $("todo-filters").hidden = !todo;
   $("list-filter").hidden = $("status-filter").hidden = !editing || kind !== "todo";
   $("contact-folder-filter").hidden = $("contact-search").hidden = !contacts;
-  $("category-filter").hidden = contacts || todo;
   const itemSearch = $("item-search");
   itemSearch.hidden = contacts;
   itemSearch.classList.toggle("search", !todo);
@@ -454,7 +459,6 @@ function render() {
   } else if (itemSearch.nextElementSibling !== $("contact-search")) {
     $("contact-search").before(itemSearch);
   }
-  $("open-categories").hidden = contacts;
   markActiveNav();
   document.querySelectorAll("[data-mode]").forEach(node =>
     node.setAttribute("aria-pressed", String(node.dataset.mode === calendarMode)));
@@ -469,9 +473,9 @@ function render() {
   const rows = todoResult?.rows ?? filtered();
   if (todoResult) renderTodoFilters(todoResult);
   $("table-pending-hint").hidden = !editing || !rows.some(item => item.sync_state === "new");
-  const range = calendar ? calendarRange() : null;
-  $("view-title").textContent = ({calendar: "日历", todo: "待办", contacts: "联系人", table: "编辑表格"})[view];
-  $("view-summary").textContent = range ? range.heading :
+  const range = calendar && !expiryPage ? calendarRange() : null;
+  document.title = ({calendar: "日历", todo: "待办", contacts: "联系人", table: "编辑表格"})[view] + " · AI Agent 工作台";
+  $("view-summary").textContent = expiryPage ? "到期事项" : range ? range.heading :
     "共 " + (todoResult?.total ?? rows.length) + " 条" + (kind === "event" ? "日程" : tags[kind]) +
     (todoResult?.active ? " · 显示 " + rows.length + " 条" : "");
   const pending = state.items.filter(pendingForOutlook).length;
@@ -479,8 +483,8 @@ function render() {
   $("pending-dot").textContent = pending;
   $("footer-sync").textContent = state.config_error ? "Outlook 配置有误" :
     state.configured ? (pending ? pending + " 条待处理" : "Outlook 同步") : "配置 Outlook 同步";
-  renderQuick();
-  if (calendar) renderCalendar(rows, range);
+  if (expiryPage) renderExpiryPage();
+  else if (calendar) renderCalendar(rows, range);
   else if (todo) renderTasks(todoResult);
   else if (contacts) renderContacts(rows);
   else if (editing && typeof renderTable === "function") renderTable(rows, tableKind);
@@ -569,7 +573,6 @@ function describe(item) {
   return [
     tags[item.kind] + " · " + item.title, displayDate || "无截止日期", time,
     item.container_name, item.location && "地点 " + item.location,
-    item.categories.length ? "分类 " + item.categories.join("、") : null,
     item.status && tags[item.status], item.notes && "备注 " + item.notes,
   ].filter(Boolean).join("\n");
 }
@@ -582,7 +585,6 @@ function previewFields(item) {
       ? step(item.end_at.slice(0, 10), -1) : item.end_at?.slice(0, 10)) : item?.due_date,
     "时间": item ? formatTime(item) : "",
     "地点": item?.location,
-    "分类": [...(item?.categories || [])].sort().join("、"),
     "状态": tags[item?.status] || item?.status,
   };
   if (item?.kind === "todo") fields["优先级"] = {low: "低", normal: "一般", high: "高"}[item.importance] || item.importance;
@@ -845,16 +847,7 @@ function openItem(item, day = state.today, {kind: explicitKind, onClose, tableEd
   const place = input("text", shown.location);
   const notes = el("textarea", {rows: 3}, shown.notes || "");
   if (rejectImagePaste) rejectOutlookImagePaste(notes);
-  const categories = el("div", {class: "item-category-chips", role: "group", "aria-label": "分类"});
-  function setCategories(values = []) {
-    const names = [...new Set([...values, ...categoryOptions()])];
-    categories.replaceChildren(...names.map(name => {
-      const [chip] = checks(name, values.includes(name), {value: name, disabled: locked});
-      chip.className = "item-category-chip";
-      return chip;
-    }));
-  }
-  setCategories(shown.categories);
+  let templateCategories = shown.categories;
   const status = select([["notStarted", "未完成"], ["completed", "已完成"]], shown.status || "notStarted");
   const importance = select([["low", "低"], ["normal", "普通"], ["high", "重要"]], shown.importance || "normal");
   const [allLabel, allDay] = checks("全天日程", (edited.all_day ?? String(shown.all_day)) === "true");
@@ -991,7 +984,7 @@ function openItem(item, day = state.today, {kind: explicitKind, onClose, tableEd
     title.value = draft.title;
     notes.value = draft.notes || "";
     presetContainer = draft.container_id;
-    setCategories(draft.categories);
+    templateCategories = draft.categories;
     if (kind === "todo") importance.value = draft.importance;
     else {
       place.value = draft.location || "";
@@ -1064,9 +1057,14 @@ function openItem(item, day = state.today, {kind: explicitKind, onClose, tableEd
     }, error => errors.replaceChildren(notice(error.message, "alert"))), "danger"));
   }
   if (item?.kind === "event") controls.prepend(button("复制", () => copyEvent(item)));
-  form.append(errors, item ? itemDateField("类型", kind === "event" ? "日程" : "待办") : kindGroup,
+  const scheduled = item?.kind === "event" && Object.values(state.calendar_records || {})
+    .find(record => record.event_id === item.local_id && record.method === "scheduled");
+  const source = scheduled && state.items.find(todo => calendarSourceKey(todo, "todo") === scheduled.source);
+  const sourceLink = source ? button("来自待办：" + source.title + (source.status === "completed" ? "（已完成）" : ""),
+    () => { modal.close(); openItem(source); }, "link") : null;
+  form.append(errors, ...(sourceLink ? [sourceLink] : []), item ? itemDateField("类型", kind === "event" ? "日程" : "待办") : kindGroup,
     el("div", {class: "item-title-field"}, field("标题", title), suggestions), containerField,
-    allLabel, eventDates, dueField, location, field("备注", notes), itemDateField("分类（可多选）", categories),
+    allLabel, eventDates, dueField, location, field("备注", notes),
     statusField, importanceField, item?.sync_error ? notice(item.sync_error, "alert") : document.createTextNode(""),
     item?.is_readonly ? notice("Outlook 循环日程，只读") :
       item?.move_target ? notice("已在目标位置创建副本，下次推送会继续完成移动。") : document.createTextNode(""),
@@ -1077,8 +1075,7 @@ function openItem(item, day = state.today, {kind: explicitKind, onClose, tableEd
     event.preventDefault();
     errors.replaceChildren();
     action(submit, async () => {
-      const values = {title: title.value, container_id: container.value, notes: notes.value,
-        categories: [...categories.querySelectorAll("input:checked")].map(input => input.value)};
+      const values = {title: title.value, container_id: container.value, notes: notes.value};
       if (kind === "event") {
         let [start_at, end_at] = updateEventRange();
         if (!start_at || !end_at) throw new Error("请选择开始或结束日期和时间");
@@ -1096,7 +1093,10 @@ function openItem(item, day = state.today, {kind: explicitKind, onClose, tableEd
         toast("已应用到表格，保存改动后写入本地", false, null, 3000);
         return;
       }
-      if (!item) values.kind = kind;
+      if (!item) {
+        values.kind = kind;
+        if (templateCategories?.length) values.categories = templateCategories;
+      }
       const saved = await api(item ? "/items/" + item.local_id : "/items", item ? "PATCH" : "POST", values);
       if (!item) {
         try {
@@ -1196,20 +1196,17 @@ function openBulk(selection) {
     const labels = [];
     if (actionName === "set") {
       const sameKind = kinds.size === 1;
-      const [setCategories, changeCategories] = checks("设置分类", false);
-      const cats = select(categoryOptions().map(name => [name, name]), [], {multiple: true, size: 3});
       const [setPlace, changePlace] = checks("设置事件地点", false);
       const place = input("text");
       const [setNotes, changeNotes] = checks("设置备注", false);
       const notes = el("textarea", {rows: 2});
       const [setContainer, changeContainer] = checks("设置日历或待办列表", false, {disabled: !sameKind});
       const group = select(sameKind ? containers(items[0].kind) : [], "", {disabled: !sameKind});
-      labels.push(setCategories, cats, setContainer, group,
+      labels.push(setContainer, group,
         sameKind ? null : notice("请仅选择一种类型后设置日历或待办列表。"),
         setPlace, place, setNotes, notes);
       read = () => {
         const value = {};
-        if (changeCategories.checked) value.categories = selected(cats);
         if (changeContainer.checked) value.container_id = group.value;
         if (changePlace.checked) value.location = place.value;
         if (changeNotes.checked) value.notes = notes.value;
@@ -1430,27 +1427,38 @@ function revertQueued(control, item) {
 
 function pendingRow(item, {before, after, label, blocked, moving = false}) {
   const display = after || before || item;
-  const deleted = item.sync_state === "deleted";
   const conflict = item.sync_state === "conflict";
-  const movedTo = deleted || item.status === "completed" ? state.moved?.[item.local_id] : null;
-  const title = el(deleted ? "del" : "strong", {class: "pending-name"}, display.title);
+  const deleted = item.sync_state === "deleted";
+  const moved = deleted || item.status === "completed" ? state.moved?.[item.local_id] : null;
   const fields = previewFields(display);
-  const added = item.sync_state === "new";
+  const first = !deleted && before && after ? changedPreviewFields(before, after)[0] : null;
+  const summary = moved ? "原待办将标记完成" : first ?
+    [first.label, first.oldValue || "无", "→", first.newValue || "无"].join(" ") :
+    [display.container_name, fields["时间"], fields["截止"], moving ? "创建目标后移除源条目" : ""].filter(Boolean).join(" · ");
   const error = blocked || item.sync_error;
+  const area = el("div", {class: "ios-row-expansion"});
   const commands = pendingButtons(item);
-  return el("article", {class: "pending-row"},
-    el("div", {class: "pending-content"},
-      el("div", {class: "pending-heading"}, badge(item.sync_state, label), title,
-        added ? el("span", {class: "pending-meta"}, [
-          fields["列表"] || "默认列表", fields["截止"] || "无截止日期", fields["状态"],
-        ].filter(Boolean).join(" · ")) : null,
-        movedTo ? el("span", {class: "moved-tag"}, "→ 项目「" + movedTo + "」") : null),
-      !added && !deleted ? previewDiff(before, after, conflict) : null,
-      error ? el("details", {}, el("summary", {}, "错误信息"), notice(error, "alert")) : null,
-      moving ? notice("先在目标位置创建，再删除源条目。") : null,
-      movedTo ? notice("这条待办已移到项目「" + movedTo + "」。" +
-        (deleted ? "原条目待删除。" : "原条目已标记完成。")) : null),
-    commands.length ? el("div", {class: "pending-actions"}, commands) : null);
+  const retarget = blocked && !conflict && !uncertain(item) && writable(item) && /不可写|白名单|只读|选择目标/.test(blocked);
+  if (retarget) commands.unshift(button("改选目标", () => openItem(item, state.today, {
+    onClose: () => requestPushPreview(syncPull),
+  }), "link"));
+  const row = groupedRow({
+    leading: el("small", {class: "ios-row-sub"}, {event: "日程", todo: "待办", contact: "联系人"}[display.kind]),
+    title: el(deleted ? "del" : "strong", {title: display.title}, display.title),
+    sub: error || summary,
+    trail: el("span", {class: "ios-row-sub"}, moved ? "→ 项目 " + moved : label),
+    actions: commands,
+    onExpand: first || conflict ? event => {
+      const expanded = event.currentTarget.getAttribute("aria-expanded") === "true";
+      event.currentTarget.setAttribute("aria-expanded", String(!expanded));
+      area.replaceChildren(...(expanded ? [] : [previewDiff(before, after, conflict)].filter(Boolean)));
+    } : null,
+    details: area,
+    className: "pending-grouped-row" + (error ? " pending-warning" : ""),
+  });
+  if (commands.length) row.addEventListener("contextmenu", event =>
+    showContextMenu(event, commands.map(command => ({label: command.textContent, run: () => command.click()})), $("dialog")));
+  return row;
 }
 
 function syncTargets(kind) {
@@ -1499,9 +1507,9 @@ function paintOutlookJob() {
   const status = $("outlook-job-status");
   status.textContent = active ? (latestOutlookJob.kind === "push" ? "正在推送…" : "正在拉取…") : "";
   status.classList.toggle("outlook-working", active);
-  document.querySelectorAll("[data-outlook-action]").forEach(control => {
-    control.disabled = active || !state?.configured;
-  });
+  const split = $("open-sync");
+  split.disabled = active;
+  split.classList.toggle("outlook-working", active);
 }
 
 async function pollOutlookJob() {
@@ -1513,13 +1521,20 @@ async function pollOutlookJob() {
   if (!job || !["success", "failed"].includes(job.status) || job.id !== outlookJobId) return;
   outlookJobId = undefined;
   if (job.status === "failed") {
+    if (job.automatic && job.error === "本次推送需要确认，请重新预览") {
+      await requestPushPreview(syncPull, true);
+      return;
+    }
+    if (job.error.startsWith("需要登录 Outlook")) openSync(true);
     toast(job.error + "。请重新连接 Outlook 或重试。", "error",
       el("span", {}, button("连接 Outlook", openSync, "toast-action"),
         button("重试", () => outlookAction(job.kind), "toast-action")), 8000);
     return;
   }
+  if (job.kind !== "push") rememberPull(job.ended, false);
   await reload();
   paintOutlookJob();
+  if (job.kind === "sync" && await previewAfterPull(job.result)) return;
   const blockedTargets = (job.result.details || []).filter(row => row.change === "blocked" &&
       /不可写|白名单|只读|选择目标/.test(row.explanation || "")).length;
   const conflicts = job.result.conflicts + blockedTargets;
@@ -1528,7 +1543,7 @@ async function pollOutlookJob() {
   if (job.kind === "push") syncPull = undefined;
   toast((conflicts ? "发现 " + conflicts + " 条冲突 · " : "") + summary, conflicts ? "warning" : "success",
     button(conflicts ? "去处理" : "查看详情", () => outlookDetails(job)), 8000);
-  if (job.kind === "sync") await requestPushPreview(job.result);
+
 }
 
 async function beginOutlookJob(kind, body, preservePull = false) {
@@ -1539,7 +1554,24 @@ async function beginOutlookJob(kind, body, preservePull = false) {
   paintOutlookJob();
 }
 
-async function requestPushPreview(pulled) {
+async function previewAfterPull(pulled) {
+  try {
+    const preview = await api("/outlook/preview", "POST");
+    if (!preview.rows.some(row => !row.blocked)) return false;
+    syncPull = pulled;
+    if (preview.safe) {
+      await beginOutlookJob("push", {token: preview.token, automatic: true}, true);
+    } else {
+      openPush(preview, true);
+    }
+    return true;
+  } catch (error) {
+    toast(compactPullSummary(pulled) + " · " + error.message, "error");
+    return true;
+  }
+}
+
+async function requestPushPreview(pulled, needsConfirmation = false) {
   dialog("推送差异预览", notice("正在生成预览…"),
     button("取消", () => $("dialog").close()));
   const pending = $("dialog-content").firstElementChild;
@@ -1547,7 +1579,7 @@ async function requestPushPreview(pulled) {
     const preview = await api("/outlook/preview", "POST");
     if (!$("dialog").open || !$("dialog-content").contains(pending)) return;
     syncPull = pulled;
-    openPush(preview);
+    openPush(preview, needsConfirmation);
   } catch (error) {
     if ($("dialog").open && $("dialog-content").contains(pending)) dialogError(error);
   }
@@ -1559,11 +1591,11 @@ function outlookAction(kind) {
 }
 
 function outlookButton(kind, label) {
-  return button(label, () => outlookAction(kind), "outline", {"data-outlook-action": kind,
+  return button(label, () => outlookAction(kind), "outline", {
     disabled: !state.configured || ["queued", "running"].includes(latestOutlookJob?.status)});
 }
 
-function openSync() {
+function openSync(needsLogin = false) {
   const pending = state.items.filter(pendingForOutlook);
   const labels = {new: "新增", modified: "修改", deleted: "删除", conflict: "冲突"};
   const counts = ["new", "modified", "deleted", "conflict"].map(key =>
@@ -1594,6 +1626,7 @@ function openSync() {
   });
   const history = el("details", {}, el("summary", {}, "同步记录与备份"),
     ...outlookHistory.map(job => button(job.ended.slice(0, 16).replace("T", " ") + " · " +
+      (job.kind === "push" ? (job.automatic ? "自动推送 · " : "确认后推送 · ") : "") +
       (job.error || outlookSummary(job.result)), () => outlookDetails(job))),
     state.logs.length ? compact(["时间", "记录"], state.logs.map(row => [row.at.slice(0, 19), row.message])) :
       notice("暂无同步记录。"),
@@ -1601,7 +1634,8 @@ function openSync() {
       "下载备份 · " + row.at.slice(0, 19).replace("T", " ")))));
   const config = state.config_error || (!state.configured ?
     "请按 README 注册个人 Microsoft 应用，在 config.json 中填入客户端 ID，再连接 Outlook。" :
-    "默认可写入 Outlook 允许编辑的位置。核对预览并确认后才会推送。");
+    (needsLogin === true || !outlookConnected()) ? "请先连接 Outlook。" :
+    "默认可写入 Outlook 允许编辑的位置。同步时，无风险变更会直接推送。仅推送始终需要确认。");
   dialog("Outlook 同步", notice(config, state.config_error ? "alert" : "muted"),
     actions, el("div", {class: "sync-stats"}, counts),
     pending.length ? el("div", {class: "pending-queue"}, queue) : notice("没有待推送的条目。"),
@@ -1612,37 +1646,49 @@ function previewOperationLabel(row, labels) {
       row.before?.status !== "completed" && row.after.status === "completed") return "标记完成";
   return labels[row.operation];
 }
-function openPush(preview) {
+function compactPullSummary(result) {
+  const kinds = {event: "日程", todo: "待办", contact: "联系人"};
+  const actions = {added: "新增", updated: "更新", deleted: "删除", conflict: "冲突"};
+  const changes = Object.entries(result.counts || {}).flatMap(([kind, counts]) =>
+    Object.entries(actions).flatMap(([key, label]) => counts[key] ? [kinds[kind] + label + " " + counts[key]] : []));
+  return "已拉取 " + result.received + " 条" + (changes.length ? "：" + changes.join("、") : "，无变化");
+}
+
+function openPush(preview, needsConfirmation = false) {
   const labels = {create: "新增", update: "修改", delete: "删除", discard: "清理本地删除", move: "移动"};
   const confirm = confirmDelete("删除");
   const allowed = preview.rows.filter(row => !row.blocked).length;
-  const targets = preview.rows.filter(row => row.blocked &&
-    /不可写|白名单|只读|选择目标/.test(row.blocked));
-  const submit = button("确认推送 " + allowed + " 条", event => action(event.currentTarget, async () => {
+  const submit = button("推送 " + allowed + " 条", event => action(event.currentTarget, async () => {
     await beginOutlookJob("push", {token: preview.token, confirmation: confirm.value}, true);
     $("dialog").close();
   }, dialogError), "primary", {disabled: !allowed || preview.deletes > 10});
-  confirm.addEventListener("input", () => submit.disabled = confirm.value !== "删除");
-  const rows = preview.rows.map(row => pendingRow(row.item, {
-    before: row.before, after: row.after,
-    label: previewOperationLabel(row, labels) + (row.blocked ? " · 已拦截" : ""),
-    blocked: row.blocked, moving: row.operation === "move",
-  }));
-  dialog("推送差异预览",
-    syncPull ? notice(outlookSummary(syncPull)) : null,
-    targets.length ? notice("发现 " + targets.length + " 条目标冲突，请检查日历或列表的可写权限。",
-      "outlook-target-notice") : null,
-    ...targets.filter(row => writable(row.item)).map(row => button(
-      "改选目标 · " + row.item.title, () => openItem(row.item, state.today, {
-        onClose: () => requestPushPreview(syncPull),
-      }))),
-    ...state.items.filter(item => item.sync_state === "conflict").map(item =>
-      button("冲突 · " + item.title, () => openConflict(item))),
-    notice(allowed ? "确认后会备份 Outlook 现状，再推送允许的变更。" : "本地没有待推送的修改"),
-    ...(preview.categories.length ? [notice("将创建主分类 " + preview.categories.join("、"))] : []),
-    el("div", {class: "preview-scroll stack"}, rows),
-    ...(preview.deletes > 10 ? [field("本次含超过 10 条删除，请输入「删除」", confirm)] : []),
-    el("div", {class: "form-actions"}, button("返回同步", openSync), submit));
+  confirm.addEventListener("input", () => submit.disabled = !allowed || confirm.value !== "删除");
+  const groups = new Map(["需处理", "新增", "修改", "标记完成", "移动", "删除", "清理本地删除"]
+    .map(title => [title, []]));
+  const visible = new Set();
+  for (const row of preview.rows) {
+    const label = previewOperationLabel(row, labels);
+    groups.get(row.blocked ? "需处理" : label).push(pendingRow(row.item, {
+      before: row.before, after: row.after, label, blocked: row.blocked, moving: row.operation === "move",
+    }));
+    visible.add(row.item.local_id);
+  }
+  for (const item of state.items) {
+    if (item.sync_state !== "conflict" || visible.has(item.local_id)) continue;
+    groups.get("需处理").push(pendingRow(item, {before: item.conflict?.remote, after: item,
+      label: "冲突", blocked: "解决冲突后可以重新推送"}));
+  }
+  const sections = [...groups].filter(([, rows]) => rows.length).map(([title, rows]) => ({title, count: rows.length, rows}));
+  dialog("推送差异预览", el("div", {class: "ios-sheet push-sheet"},
+    el("div", {class: "push-sheet-summary"},
+      syncPull ? el("details", {}, el("summary", {"aria-label": "拉取详情"}, compactPullSummary(syncPull)),
+        notice(outlookSummary(syncPull))) : null,
+      notice(allowed ? "将推送 " + allowed + " 条到 Outlook，推送前会自动备份" : "本地没有可推送的修改"),
+      needsConfirmation ? notice("需要确认 · " + (preview.risks?.join("、") || "本地数据或配置已变化"), "alert") : null,
+      preview.categories.length ? notice("将创建主分类 " + preview.categories.join("、")) : null),
+    el("div", {class: "ios-sheet-body"}, groupedList(sections)),
+    preview.deletes > 10 ? el("div", {class: "push-sheet-summary"}, field("本次含超过 10 条删除，请输入「删除」", confirm)) : null,
+    el("footer", {class: "sheet-footer"}, button("返回同步", openSync), el("div", {}, submit))));
 }
 
 function openExit() {
@@ -1682,22 +1728,26 @@ document.querySelectorAll("[data-mode]").forEach(node => node.addEventListener("
   if (!state) return;
   calendarMode = node.dataset.mode;
   render();
+  if (calendarMode === "expiries") refreshExpiries().catch(showError);
 }));
+$("calendar-slot-minutes").addEventListener("change", event => {
+  calendarSlotMinutes = Number(event.target.value);
+  localStorage.setItem("calendar-slot-minutes", String(calendarSlotMinutes));
+  if (state) render();
+});
 document.querySelectorAll("[data-table-kind]").forEach(node => node.addEventListener("click", () => {
   if (!state) return;
   tableKind = node.dataset.tableKind;
   render();
 }));
-$("new-item").addEventListener("click", () => state && openItem(null));
+$("new-todo").addEventListener("click", () => state && openItem(null, state.today, {kind: "todo"}));
+$("new-contact").addEventListener("click", () => state && openItem(null, state.today, {kind: "contact"}));
 $("exit-app").addEventListener("click", openExit);
-document.querySelectorAll(".masthead [data-outlook-action]").forEach(control => {
-  control.addEventListener("click", () => state && outlookAction(control.dataset.outlookAction));
-});
+bindOutlookMenu();
+paintPullNote();
 setInterval(() => pollOutlookJob().catch(() => {}), 1000);
-$("open-sync").addEventListener("click", () => state && openSync());
 $("footer-sync").addEventListener("click", () => state && openSync());
 $("open-import").addEventListener("click", () => openImport());
-$("open-categories").addEventListener("click", () => state && openCategories());
 $("open-trash").addEventListener("click", () => openTrash());
 $("contact-trash").addEventListener("click", () => openTrash("contact"));
 $("connect-contacts").addEventListener("click", event => authorizeContacts(event.currentTarget));
@@ -1712,7 +1762,7 @@ bindCalendarSelection();
 for (const [id, offset] of [["calendar-today", 0], ["calendar-prev", -1], ["calendar-next", 1]]) {
   $(id).addEventListener("click", () => moveCalendar(offset));
 }
-for (const id of ["filter-calendar", "filter-list", "filter-category", "filter-status", "filter-event", "filter-text",
+for (const id of ["filter-calendar", "filter-list", "filter-status", "filter-event", "filter-text",
   "filter-contact-folder", "filter-contact-query"]) {
   $(id).addEventListener($(id).type === "search" ? "input" : "change", () => {
     if (!state) return;
@@ -1723,7 +1773,7 @@ for (const id of ["filter-calendar", "filter-list", "filter-category", "filter-s
 if (typeof bindTableActions === "function") bindTableActions();
 const savedCalendars = readStored("calendar-filter-selection", null);
 if (Array.isArray(savedCalendars)) selectedCalendars = new Set(savedCalendars);
-for (const [name, title] of [["calendar", "日历"], ["todo", "待办列表"]]) bindViewSidebar(name, title);
+for (const [name, title] of [["calendar", "日历"], ["todo", "待办列表"], ["board", "看板筛选"], ["projects", "项目筛选"]]) bindViewSidebar(name, title);
 $("calendar-select-all").addEventListener("click", () => selectCalendars(null));
 $("calendar-clear-selection").addEventListener("click", () => selectCalendars(new Set()));
 $("todo-select-all").addEventListener("click", () => selectTodoLists([]));
@@ -1788,6 +1838,7 @@ $("save-table").title = saveHint("保存改动");
 const pageId = crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2);
 let serviceRetry = 0;
 let pageContactPending = false;
+let servicePid;
 async function pageBeat() {
   if (exited || pageContactPending) return;
   pageContactPending = true;
@@ -1802,11 +1853,16 @@ async function pageBeat() {
       method: "POST", signal: AbortSignal.timeout(4000)
     });
     if (!response.ok) throw new Error();
-    if (!banner.hidden) {
+    const runtime = await response.json();
+    if (!banner.hidden || (servicePid && runtime.pid && servicePid !== runtime.pid)) {
       await reload();
       await loadWorkbench();
       banner.hidden = true;
     }
+    if (servicePid && runtime.pid && servicePid !== runtime.pid) {
+      toast("工作台已于 " + runtime.started.slice(11, 16) + " 重启，原因：" + runtime.previous_exit);
+    }
+    if (runtime.pid) servicePid = runtime.pid;
   } catch {
     if (!exited) {
       banner.hidden = false;
@@ -1819,7 +1875,9 @@ async function pageBeat() {
 pageBeat();
 setInterval(() => { if ($("service-reconnect").hidden) pageBeat(); }, 15000);
 document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && pageBeat());
-window.addEventListener("pagehide", () => navigator.sendBeacon("/api/pages/" + pageId + "/close"));
+window.addEventListener("pagehide", event => {
+  if (!event.persisted) navigator.sendBeacon("/api/pages/" + pageId + "/close");
+});
 for (const event of ["pageshow", "focus", "online"]) window.addEventListener(event, pageBeat);
 let versionInfo;
 function showVersion(info) {
