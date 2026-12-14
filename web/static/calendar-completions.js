@@ -6,6 +6,9 @@ let completionRequest = 0;
 const pickedCompletions = new Set();
 let draggedCompletions = [];
 let completionDropTarget;
+let completionDropLabel;
+let completionAnchor;
+let calendarCompletionRange = readStored("wb-completion-range", "visible");
 
 async function refreshCalendarCompletions() {
   const request = ++completionRequest;
@@ -26,7 +29,7 @@ function completionsIn(range) {
 }
 
 function paintCompletionSelection() {
-  for (const row of $("calendar-grid").querySelectorAll(".calendar-completion")) {
+  for (const row of $("calendar-completions-panel").querySelectorAll(".calendar-completion")) {
     row.setAttribute("aria-pressed", String(pickedCompletions.has(row.dataset.source)));
   }
 }
@@ -46,22 +49,25 @@ function openCompletionSource(entry) {
   });
 }
 
-function completionShelf(items) {
-  return el("div", {class: "calendar-completion-shelf"}, items.length ? el("small", {}, "已完成") : null,
-    items.map(entry => {
+function completionShelf(items, ordered) {
+  return el("div", {class: "calendar-completion-shelf"}, items.map(entry => {
       const row = button(entry.task_title || entry.title, event => {
-        if (event.ctrlKey || event.metaKey) {
+        if (event.shiftKey && ordered.includes(completionAnchor)) {
+          const bounds = [ordered.indexOf(completionAnchor), ordered.indexOf(entry.source)].sort((a, b) => a - b);
+          ordered.slice(bounds[0], bounds[1] + 1).forEach(key => pickedCompletions.add(key));
+        } else if (event.ctrlKey || event.metaKey) {
           if (!pickedCompletions.delete(entry.source)) pickedCompletions.add(entry.source);
         } else {
           pickedCompletions.clear();
           pickedCompletions.add(entry.source);
         }
+        if (!event.shiftKey) completionAnchor = entry.source;
         paintCompletionSelection();
       }, "calendar-completion completion-" + entry.kind, {
         draggable: "true", "data-source": entry.source, "aria-pressed": String(pickedCompletions.has(entry.source)),
         title: entry.label + " · " + entry.title,
       });
-      if (entry.project_name) row.append(el("small", {}, entry.project_name));
+      row.append(el("small", {}, [entry.project_name || entry.label, entry.completed.slice(11, 16)].filter(Boolean).join(" · ")));
       row.addEventListener("contextmenu", event => showContextMenu(event, [
         {label: "加入日历…", run: () => openCalendarRecords([entry.source])},
         {label: "忽略", run: () => action(null, async () => {
@@ -77,6 +83,29 @@ function completionShelf(items) {
       });
       return row;
     }));
+}
+
+function renderCompletionPanel(items, visible) {
+  const panel = $("calendar-completions-panel");
+  panel.hidden = !visible;
+  if (!visible) return;
+  const groups = Map.groupBy([...items].sort((a, b) => b.completed.localeCompare(a.completed)),
+    entry => entry.completed.slice(0, 10));
+  const ordered = [...groups.values()].flat().map(entry => entry.source);
+  const scope = select([["visible", "只看当前范围"], ["recent", "最近 7 天"]], calendarCompletionRange,
+    {"aria-label": "完成事项范围"});
+  scope.addEventListener("change", () => {
+    calendarCompletionRange = scope.value;
+    writeStored("wb-completion-range", calendarCompletionRange);
+    render();
+  });
+  $("calendar-completions-count").textContent = "已完成（" + items.length + "）";
+  $("calendar-completions-sidebar-body").replaceChildren(scope, el("div", {class: "calendar-completion-groups"},
+    ...[...groups].map(([day, entries]) => el("section", {},
+      el("h4", {}, dateLabel(day), " ", weekdays[(new Date(day + "T00:00:00Z").getUTCDay() + 6) % 7]),
+      completionShelf(entries, ordered))),
+    ...(items.length ? [] : [notice("没有待记入的完成事项")])));
+
 }
 
 function showIgnoredCompletions() {
@@ -122,17 +151,27 @@ function dropCompletionSources(keys, target, y) {
 }
 
 function bindCalendarCompletions() {
-  $("calendar-completions-toggle").addEventListener("click", () => {
-    showCalendarCompletions = !showCalendarCompletions;
-    writeStored("wb-calendar-completions", showCalendarCompletions);
-    pickedCompletions.clear();
-    render();
+  bindViewSidebar("calendar-completions", "已完成", {
+    sidebarId: "calendar-completions-panel", side: "right",
+    storageKey: "wb-calendar-completions", defaultExpanded: false,
+    onChange(open) {
+      showCalendarCompletions = open;
+      $("calendar-completions-toggle").setAttribute("aria-pressed", String(open));
+      if (!open) {
+        pickedCompletions.clear();
+        paintCompletionSelection();
+      }
+    },
   });
-  $("calendar-completions-ignored").addEventListener("click", showIgnoredCompletions);
+  $("calendar-completions-toggle").addEventListener("click", () => $("calendar-completions-sidebar-toggle").click());
+  $("calendar-completions-ignored").addEventListener("click", event =>
+    showContextMenu(event, [{label: "已忽略…", run: showIgnoredCompletions}]));
   const grid = $("calendar-grid");
   const clearTarget = () => {
     completionDropTarget?.classList.remove("calendar-drop-target");
     completionDropTarget = null;
+    completionDropLabel?.remove();
+    completionDropLabel = null;
   };
   grid.addEventListener("dragover", event => {
     if (!draggedCompletions.length) return;
@@ -143,6 +182,12 @@ function bindCalendarCompletions() {
     event.dataTransfer.dropEffect = "copy";
     completionDropTarget = target;
     target.classList.add("calendar-drop-target");
+    const allDay = target.classList.contains("calendar-all-day");
+    completionDropLabel = el("div", {class: "calendar-drop-label"},
+      dateLabel(target.closest(".day").dataset.day) + " " +
+      (allDay ? "全天" : calendarTimeLabel(calendarTimeAt(target, event.clientY))));
+    Object.assign(completionDropLabel.style, {left: event.clientX + 12 + "px", top: event.clientY + 12 + "px"});
+    document.body.append(completionDropLabel);
   });
   grid.addEventListener("dragleave", event => {
     if (!grid.contains(event.relatedTarget)) clearTarget();

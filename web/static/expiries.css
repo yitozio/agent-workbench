@@ -1,0 +1,28 @@
+.event.expiry-mark {
+  --event-color: var(--sys-orange, #ff9500);
+  background: transparent;
+  border: 1px dashed var(--event-color);
+  color: inherit;
+}
+.event.expiry-mark .event-time { color: var(--event-color); font-weight: 600; }
+.event.expiry-mark.expiry-overdue { --event-color: var(--sys-red, #ff3b30); }
+.expiry-row {
+  display: flex;
+  align-items: center;
+  gap: .6rem;
+  padding: .3rem 0;
+}
+.expiry-row .expiry-title { flex: 1; text-align: left; }
+.expiry-row.expiry-overdue .todo-meta { color: var(--sys-red, #ff3b30); }
+.expiry-form { display: grid; gap: .6rem; }
+
+#calendar-expiry-view { padding: 14px; }
+.expiry-page-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.expiry-page-actions label { display: flex; align-items: center; gap: 6px; }
+.expiry-page-list { margin-top: 12px; }
+.expiry-page-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 12px; }
+.expiry-page-row + .expiry-page-row { border-top: 1px solid var(--line); }
+.expiry-page-copy { display: grid; gap: 3px; min-width: 0; flex: 1 1 260px; overflow-wrap: anywhere; }
+.expiry-page-copy p { white-space: pre-wrap; }
+
+#calendar-expiries[aria-pressed="true"] { color: var(--brand); background: var(--wash); }

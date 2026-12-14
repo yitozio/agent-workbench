@@ -1,6 +1,8 @@
 "use strict";
 
 let calendarMode = "week";
+const savedCalendarSlot = Number(localStorage.getItem("calendar-slot-minutes"));
+let calendarSlotMinutes = [30, 60, 120].includes(savedCalendarSlot) ? savedCalendarSlot : 60;
 let activeDay;
 let tableKind = "event";
 let todoPage = 1;
@@ -9,7 +11,7 @@ let calendarEntries = new Map();
 let calendarColors = new Map();
 let defaultCalendarId = "";
 
-const calendarModes = {day: "日", week: "周", month: "月"};
+const calendarModes = {day: "日", week: "周", month: "月", expiries: "到期事项"};
 const weekdays = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
 const todoPageSize = 30;
 const calendarPalette = [
@@ -120,28 +122,125 @@ function sidebarChoice(id, name, color, {count, readonly = false, onChange, onOn
     button("仅看", onOnly, "link", {"aria-label": "仅看" + name}));
 }
 
-function bindViewSidebar(name, title) {
-  const sidebar = $(name + "-sidebar");
+function bindViewSidebar(name, title, {sidebarId = name + "-sidebar", side = "left",
+    storageKey = name + "-sidebar-expanded", defaultExpanded, onChange} = {}) {
+  const sidebar = $(sidebarId);
   const toggle = $(name + "-sidebar-toggle");
   const media = matchMedia("(min-width: 900px)");
-  const key = name + "-sidebar-expanded";
-  let preference = readStored(key, null);
+  let preference = readStored(storageKey, null);
+  const updateWidth = bindSidebarResize(sidebar, side, name, title, media);
   function update() {
-    const open = preference ?? media.matches;
+    const open = preference ?? defaultExpanded ?? media.matches;
     sidebar.classList.toggle("collapsed", !open);
     $(name + "-sidebar-body").hidden = !open;
     toggle.setAttribute("aria-expanded", String(open));
     toggle.title = open ? "收起" : "展开";
     toggle.setAttribute("aria-label", toggle.title + title + "侧栏");
-    toggle.textContent = open ? "‹" : "›";
+    toggle.textContent = open === (side === "left") ? "‹" : "›";
+    onChange?.(open);
+    updateWidth();
   }
   toggle.addEventListener("click", () => {
     preference = toggle.getAttribute("aria-expanded") !== "true";
-    writeStored(key, preference);
+    writeStored(storageKey, preference);
     update();
   });
+  if (name === "board" || sidebar.classList.contains("rail-sidebar")) {
+    sidebar.addEventListener("click", event => {
+      if (media.matches && sidebar.classList.contains("collapsed") && !toggle.contains(event.target)) {
+        toggle.click();
+        toggle.focus();
+      }
+    });
+  }
   media.addEventListener("change", update);
   update();
+}
+
+function bindSidebarResize(sidebar, side, name, title, media) {
+  const workspace = sidebar.closest(".workspace");
+  const heading = sidebar.querySelector(".view-sidebar-heading");
+  const key = name + "-sidebar-width";
+  let saved = readStored(key, null);
+  let drag;
+  const resizer = el("div", {class: "view-sidebar-resizer", role: "separator", tabindex: "0",
+    "aria-label": "调整" + title + "侧栏宽度", "aria-orientation": "vertical", "aria-controls": sidebar.id});
+  sidebar.dataset.sidebarSide = side;
+  sidebar.append(resizer);
+
+  function limits() {
+    const width = Math.min(workspace.clientWidth, document.documentElement.clientWidth);
+    const active = [...workspace.querySelectorAll(":scope > .view-sidebar:not([hidden])")];
+    const expanded = active.filter(rail => !rail.classList.contains("collapsed")).length;
+    const collapsed = active.filter(rail => rail.classList.contains("collapsed"))
+      .reduce((sum, rail) => sum + rail.offsetWidth, 0);
+    const available = width - collapsed - Math.min(350, width * .4);
+    const max = Math.max(0, Math.floor(Math.min(width / 2, available / Math.max(1, expanded))));
+    const physical = [...heading.children].reduce((sum, child) =>
+      sum + (child.offsetParent ? child.scrollWidth : 0), 0) + 24;
+    return [Math.min(max, Math.max(164, physical)), max];
+  }
+  function apply() {
+    if (!media.matches || sidebar.hidden || sidebar.classList.contains("collapsed")) {
+      sidebar.style.removeProperty("--sidebar-user-width");
+      return;
+    }
+    const [min, max] = limits();
+    // Remove the inline width when measuring the sidebar's CSS default.
+    if (!Number.isFinite(saved)) sidebar.style.removeProperty("--sidebar-user-width");
+    const width = Math.min(max, Math.max(min, Number.isFinite(saved) ? saved : sidebar.offsetWidth));
+    sidebar.style.setProperty("--sidebar-user-width", width + "px");
+    resizer.setAttribute("aria-valuemin", String(min));
+    resizer.setAttribute("aria-valuemax", String(max));
+    resizer.setAttribute("aria-valuenow", String(width));
+  }
+  function save(value) {
+    saved = value;
+    apply();
+    if (Number.isFinite(saved)) saved = sidebar.offsetWidth;
+    writeStored(key, saved);
+  }
+  resizer.addEventListener("pointerdown", event => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    resizer.focus({preventScroll: true});
+    drag = {x: event.clientX, width: sidebar.offsetWidth, previous: saved};
+    resizer.setPointerCapture(event.pointerId);
+    resizer.classList.add("dragging");
+  });
+  const direction = side === "right" ? -1 : 1;
+  resizer.addEventListener("pointermove", event => {
+    if (!drag || !resizer.hasPointerCapture(event.pointerId)) return;
+    saved = drag.width + direction * (event.clientX - drag.x);
+    apply();
+  });
+  resizer.addEventListener("pointerup", () => {
+    if (drag) save(sidebar.offsetWidth);
+    drag = null;
+  });
+  resizer.addEventListener("lostpointercapture", () => {
+    if (drag) {
+      saved = drag.previous;
+      drag = null;
+      apply();
+    }
+    resizer.classList.remove("dragging");
+  });
+  resizer.addEventListener("dblclick", () => save(null));
+  resizer.addEventListener("keydown", event => {
+    const step = event.key === "ArrowLeft" ? -10 : event.key === "ArrowRight" ? 10 : 0;
+    if (event.key !== "Home" && !step) return;
+    event.preventDefault();
+    save(event.key === "Home" ? null : sidebar.offsetWidth + direction * step);
+  });
+  const observer = new ResizeObserver(() => requestAnimationFrame(apply));
+  observer.observe(workspace);
+  const visibility = new MutationObserver(apply);
+  for (const rail of workspace.querySelectorAll(":scope > .view-sidebar")) {
+    visibility.observe(rail, {attributes: true, attributeFilter: ["hidden", "class"]});
+  }
+  return apply;
 }
 
 function shortDate(iso) {
@@ -211,6 +310,7 @@ function showCalendarDay(day) {
 }
 
 function calendarRange() {
+  // Other views can still ask for a date range while the management page is selected.
   if (calendarMode === "day") {
     return {start: activeDay, end: step(activeDay, 1), heading: dateLabel(activeDay, true)};
   }
@@ -255,10 +355,10 @@ function updateCalendarNow(now) {
   }
 }
 
-function calendarTimeAt(column, y, grabMinutes = 0) {
+function calendarTimeAt(column, y, grabMinutes = 0, snap = calendarSlotMinutes === 120 ? 30 : 15) {
   const bounds = column.getBoundingClientRect();
   const minute = (y - bounds.top) * 1440 / bounds.height - grabMinutes;
-  return Math.max(0, Math.min(1425, Math.floor(minute / 15) * 15));
+  return Math.max(0, Math.min(1440 - snap, Math.floor(minute / snap) * snap));
 }
 
 function calendarTimeLabel(minutes) {
@@ -275,9 +375,9 @@ function calendarTimedCards(items, day, now) {
   let group = [], lanes = [], groupEnd = 0;
   const finish = () => {
     for (const {item, start, end, lane} of group) {
-      const card = eventCard(item, day, now);
+      const card = eventCard(item, day, now, true);
       card.dataset.minute = start;
-      card.classList.toggle("event-short", end - start < 30);
+      card.classList.toggle("event-short", end - start < calendarSlotMinutes / 2);
       Object.assign(card.style, {
         top: start / 14.4 + "%", height: (end - start) / 14.4 + "%",
         left: lane * 100 / lanes.length + "%", width: 100 / lanes.length + "%",
@@ -304,22 +404,23 @@ function calendarTimedCards(items, day, now) {
 setInterval(refreshCalendarCards, 60000);
 document.addEventListener("visibilitychange", refreshCalendarCards);
 
-function eventCard(item, day, now) {
+function eventCard(item, day, now, timed = false) {
   const calendar = calendarEntries.get(eventCalendarId(item));
   const start = item.start_at.slice(0, 10) === day ? item.start_at.slice(11, 16) : "00:00";
   const end = item.end_at.slice(0, 10) === day ? item.end_at.slice(11, 16) : "24:00";
-  const label = item.all_day ? "全天" : start + "–" + end;
+  const label = item.all_day ? "" : start + "–" + end;
   const details = calendarMode === "day" ? [item.container_name, item.location].filter(Boolean).join(" · ") :
     calendarMode === "week" ? item.location : "";
   const card = button([
-    el("span", {class: "event-time"}, label, item.is_readonly ?
+    timed || !label ? null : el("span", {class: "event-time"}, label, item.is_readonly ?
       el("span", {title: "循环日程 · 只读", "aria-label": "循环日程，只读"}, " ↻") : null),
-    el("strong", {class: "event-title"}, item.title),
+    el("strong", {class: "event-title"}, item.title, (timed || !label) && item.is_readonly ?
+      el("span", {"aria-label": "循环日程，只读"}, " ↻") : null),
     details ? el("span", {class: "event-detail"}, details) : null,
   ], event => {
     if (event.ctrlKey) setCalendarSelection(calendarSelection(pickedEvents, [item.local_id], "toggle"));
     else openItem(item);
-  }, "event", {title: [item.title, calendar?.name].filter(Boolean).join(" · ")});
+  }, "event", {title: [item.title, timed ? label : "", calendar?.name].filter(Boolean).join(" · ")});
   card.style.setProperty("--event-color", eventCalendarColor(item));
   card.classList.toggle("event-past", isAgendaPast(item, now, true));
   calendarCards.set(card, item);
@@ -337,7 +438,7 @@ function eventCard(item, day, now) {
 function renderCalendar(rows, range) {
   const grid = $("calendar-grid");
   finishCalendarGesture();
-  const rangeKey = [calendarMode, range.start, range.end, activeDay].join("/");
+  const rangeKey = [calendarMode, range.start, range.end, activeDay, calendarSlotMinutes].join("/");
   const rangeChanged = rangeKey !== calendarRangeKey;
   const previousScroll = grid.scrollTop;
   if (rangeChanged) {
@@ -352,7 +453,13 @@ function renderCalendar(rows, range) {
       a.start_at.localeCompare(b.start_at) || a.title.localeCompare(b.title, "zh-CN"));
   const cells = [];
   const timed = calendarMode !== "month";
-  const completions = timed ? completionsIn(range) : [];
+  const slotCount = 1440 / calendarSlotMinutes;
+  grid.dataset.slotMinutes = String(calendarSlotMinutes);
+  $("calendar-slot-control").hidden = !timed;
+  $("calendar-slot-minutes").value = String(calendarSlotMinutes);
+  const completionRange = calendarCompletionRange === "recent" ?
+    {start: step(state.today, -6), end: step(state.today, 1)} : range;
+  const completions = timed ? completionsIn(completionRange) : [];
   const shelves = timed && showCalendarCompletions;
   const completionKeys = new Set(completions.map(entry => entry.source));
   for (const key of pickedCompletions) {
@@ -361,6 +468,7 @@ function renderCalendar(rows, range) {
   const completionToggle = $("calendar-completions-toggle");
   completionToggle.textContent = "已完成" + (completions.length ? " · " + completions.length : "");
   completionToggle.setAttribute("aria-pressed", String(shelves));
+  renderCompletionPanel(completions, timed);
   for (let day = range.start; day < range.end; day = step(day, 1)) {
     const next = step(day, 1);
     const dayEvents = events.filter(item => item.start_at < next + "T00:00:00" &&
@@ -384,15 +492,17 @@ function renderCalendar(rows, range) {
         if (event.target.closest("button")) return;
         const column = event.target.closest(".calendar-time-column");
         if (!column) return addEvent();
-        const start_at = day + "T" + calendarTimeLabel(calendarTimeAt(column, event.clientY));
-        openItem(null, day, {kind: "event", template: {start_at, end_at: defaultEventEnd(start_at, false), all_day: false}});
+        const minute = calendarTimeAt(column, event.clientY, 0, calendarSlotMinutes);
+        const start_at = day + "T" + calendarTimeLabel(minute);
+        const end_at = new Date(Date.parse(start_at + "Z") + calendarSlotMinutes * 60000).toISOString().slice(0, 16);
+        openItem(null, day, {kind: "event", template: {start_at, end_at, all_day: false}});
       },
     }, el("header", {class: "day-head"}, dayNumber,
       el("span", {class: "day-lunar" + (lunar.festival ? " festival" : ""), title: "农历" + lunar.full}, lunar.label),
       calendarMode === "month" ? null : el("span", {class: "day-weekday"}, weekdays[weekday]), add),
     el("div", {class: timed ? "day-body calendar-all-day" : "day-body"},
+      expiriesOn(day).map(expiryMark),
       dayEvents.filter(item => !timed || item.all_day).map(item => eventCard(item, day, now))),
-    shelves ? completionShelf(completions.filter(entry => entry.completed.slice(0, 10) === day)) : null,
     timed ? el("div", {class: "calendar-time-column" + (weekday >= 5 ? " weekend" : "")},
       calendarTimedCards(dayEvents.filter(item => !item.all_day), day, now),
       el("span", {class: "calendar-now", "aria-hidden": "true"}, "")) : null));
@@ -400,18 +510,17 @@ function renderCalendar(rows, range) {
   const monthLabels = calendarMode === "month" ?
     weekdays.map(label => el("div", {class: "month-weekday"}, label)) : [];
   grid.className = "calendar-grid calendar-" + calendarMode + (timed ? " calendar-timeline" : "");
-  grid.classList.toggle("calendar-timeline-completions", shelves);
+  grid.style.setProperty("--slot-count", slotCount);
   const ruler = timed ? [
     el("div", {class: "calendar-ruler-head"}, ""),
     el("div", {class: "calendar-ruler-all-day"}, "全天"),
     el("div", {class: "calendar-time-ruler", "aria-hidden": "true"},
-      Array.from({length: 24}, (_, hour) => el("span", {}, calendarTimeLabel(hour * 60)))),
+      Array.from({length: slotCount}, (_, index) => el("span", {}, calendarTimeLabel(index * calendarSlotMinutes)))),
   ] : [];
   grid.replaceChildren(...ruler, ...monthLabels, ...cells, ...(!timed && !events.length ? [
     el("p", {class: "calendar-empty"}, "这段时间暂无日程"),
   ] : []));
   if (timed) {
-    if (shelves) grid.style.setProperty("--all-day-height", grid.querySelector(".calendar-all-day").offsetHeight + "px");
     updateCalendarNow(now);
     const wallTime = calendarWallTime(now);
     const minute = activeDay === wallTime.slice(0, 10) ? Math.max(480, calendarClockMinutes(wallTime) - 45) : 480;
@@ -454,10 +563,14 @@ function taskRow(item, listColors, categoryColors, selectable = false) {
   }));
   const overdue = taskMatchesStatus(item, "overdue");
   const due = item.due_date ? dateLabel(item.due_date, item.due_date.slice(0, 4) !== state.today.slice(0, 4)) : "无截止日期";
-  const categories = (item.categories || []).map(name =>
+  const categories = categoryColors && (item.categories || []).map(name =>
     el("span", {class: "todo-category-tag", title: name,
       style: "--category-color: " + (categoryColors.get(name) ?? categorySwatches.none)}, name));
-  const title = button(item.title, null, "todo-title", {title: item.title, "aria-expanded": "false"});
+  const notesMark = item.notes?.trim()
+    ? el("span", {class: "notes-mark", "aria-label": "有备注", title: "有备注"}, "≡")
+    : null;
+  const title = button([el("span", {class: "outlook-todo-title-text"}, item.title), notesMark], null,
+    "todo-title", {title: item.title, "aria-expanded": "false"});
   const row = el("li", {class: "todo-row outlook-list-row" + (complete ? " done" : "")}, box,
     el("div", {class: "todo-detail"}, title),
     el("div", {class: "outlook-row-meta"},
@@ -633,12 +746,81 @@ function bindTodoSelection(list, {home = false} = {}) {
   });
 }
 
-function renderTasks({rows, listColors, categoryColors}) {
+const todoQuickDraftKey = "todo-quick";
+let todoQuickReveal;
+
+function saveTodoQuickDraft(value) {
+  if (value) wb.drafts.set(todoQuickDraftKey, value);
+  else wb.drafts.delete(todoQuickDraftKey);
+  writeStored(todoQuickDraftKey, value);
+}
+
+function todoQuickRow() {
+  const targets = quickTargets("todo");
+  const unavailable = !targets.length;
+  const text = el("textarea", {id: "todo-quick-text", rows: 1, disabled: unavailable,
+    placeholder: unavailable ? "没有可写入的待办列表" : "添加待办，回车新增",
+    "aria-label": "快速添加待办"}, wb.drafts.get(todoQuickDraftKey) ?? readStored(todoQuickDraftKey, ""));
+  const add = el("button", {type: "submit", class: "outline", disabled: unavailable}, "添加");
+  const form = el("form", {class: "wb-add todo-quick-form"}, text, add);
+  text.addEventListener("input", () => saveTodoQuickDraft(text.value));
+  text.addEventListener("keydown", event => {
+    if (event.isComposing) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      text.value = "";
+      saveTodoQuickDraft("");
+    } else if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      form.requestSubmit();
+    }
+  });
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    const draft = text.value;
+    if (!draft.trim() || unavailable) return;
+    action(add, async () => {
+      const result = await api("/quick/parse", "POST", {text: draft, kind: "todo"});
+      const [row] = result.rows;
+      if (result.rows.length === 1 && row.kind === "todo") {
+        const selection = todoFilterState.list;
+        row.container = targets.find(target => Array.isArray(selection) && selection.includes(target.id))?.id ??
+          quickDefault("todo");
+        const {checks} = await api("/quick/check", "POST", {rows: [row]});
+        if (checks[0]?.status === "new") {
+          const saved = await api("/quick/add", "POST", {rows: [row]});
+          if (saved.created === 1) {
+            if (text.value === draft) saveTodoQuickDraft("");
+            todoQuickReveal = row;
+            await reload();
+            $("todo-quick-text")?.focus();
+            toast("已新增 1 条待办", "success");
+            return;
+          }
+        }
+        row.targetEdited = true;
+      }
+      setQuickOpen(true);
+      $("quick-text").value = draft;
+      await showQuickResult(result);
+      $("quick-text").focus();
+    });
+  });
+  return el("li", {class: "todo-quick-row"}, form);
+}
+
+function renderTasks({rows, listColors}) {
   const sorted = rows.slice().sort((a, b) =>
     Number(a.status === "completed") - Number(b.status === "completed") ||
     (a.due_date || "9999").localeCompare(b.due_date || "9999") ||
     a.title.localeCompare(b.title, "zh-CN"));
   const pages = Math.max(1, Math.ceil(sorted.length / todoPageSize));
+  if (todoQuickReveal) {
+    const {title, date, container} = todoQuickReveal;
+    const index = sorted.findIndex(item => item.title === title && item.due_date === date && item.container_id === container);
+    if (index >= 0) todoPage = Math.floor(index / todoPageSize) + 1;
+    todoQuickReveal = null;
+  }
   todoPage = Math.min(todoPage, pages);
   const start = (todoPage - 1) * todoPageSize;
   const list = $("todo-items");
@@ -649,16 +831,24 @@ function renderTasks({rows, listColors, categoryColors}) {
   }
   todoFilteredRows = sorted;
   todoVisibleRows = new Map(sorted.slice(start, start + todoPageSize).map(item =>
-    [item.local_id, taskRow(item, listColors, categoryColors, true)]));
+    [item.local_id, taskRow(item, listColors, null, true)]));
   if (!todoVisibleRows.has(todoAnchor)) todoAnchor = undefined;
+  const previousQuick = $("todo-quick-text");
+  const keepFocus = Boolean(previousQuick && document.activeElement === previousQuick);
+  const quick = todoQuickRow();
   list.replaceChildren(...(todoVisibleRows.size ? todoVisibleRows.values() : [
     el("li", {class: "todo-empty"}, "没有符合筛选的待办"),
-  ]));
+  ]), pager, quick);
+  if (keepFocus) {
+    const nextQuick = quick.querySelector("textarea");
+    nextQuick.focus({preventScroll: true});
+    nextQuick.setSelectionRange(previousQuick.selectionStart, previousQuick.selectionEnd);
+  }
   setTodoSelection(pruneSelection(todoPicked, sorted.map(item => item.local_id)));
   pager.hidden = pages < 2;
   const go = offset => {
     todoPage += offset;
-    renderTasks({rows, listColors, categoryColors});
+    renderTasks({rows, listColors});
     list.scrollIntoView({block: "nearest"});
   };
   pager.replaceChildren(

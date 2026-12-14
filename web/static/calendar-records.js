@@ -52,6 +52,7 @@ function calendarEventInputs(values) {
   };
   allDay.addEventListener("change", updateTimeFormat);
   updateTimeFormat();
+  const location = el("input", {value: values.location || ""});
   const calendars = options("event").filter(entry => entry.writable !== false);
   const calendar = el("select", {}, ...(calendars.length ? calendars : [{id: "", name: "默认日历"}])
     .map(entry => el("option", {value: entry.id}, entry.name)));
@@ -66,10 +67,10 @@ function calendarEventInputs(values) {
   return {
     node: el("fieldset", {class: "calendar-record-fields"},
       field("标题", title), el("label", {class: "check"}, allDay, "全天"),
-      field("开始", inputs[0]), field("结束", inputs[1]), field("日历", calendar), field("备注", notes)),
+      field("开始", inputs[0]), field("结束", inputs[1]), field("日历", calendar), field("地点", location), field("备注", notes)),
     read() {
       if (!title.value.trim()) throw new Error("请填写标题");
-      return {title: title.value, notes: notes.value, all_day: allDay.checked,
+      return {title: title.value, notes: notes.value, location: location.value, all_day: allDay.checked,
         start_at: time(inputs[0], "开始"), end_at: time(inputs[1], "结束"), container_id: calendar.value};
     },
   };
@@ -153,9 +154,9 @@ async function calendarOperationEditor(entries, initialMode = "create", initialO
   }};
 }
 
-async function writeCalendarOperations(operations, {replace_existing = true} = {}) {
+async function writeCalendarOperations(operations, {replace_existing = true, keepOpen = false} = {}) {
   const result = await api("/calendar-records/apply", "POST", {operations, replace_existing});
-  $("dialog").close();
+  if (!keepOpen) $("dialog").close();
   toast("已写入本地日历 " + result.changed + " 条，需推送到 Outlook", "success");
   await reload().catch(error => toast("已写入本地日历，但刷新失败：" + error.message, "warning"));
 }

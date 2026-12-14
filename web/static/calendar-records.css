@@ -54,3 +54,5 @@
   flex-wrap: wrap;
   gap: .45rem;
 }
+
+.calendar-suggest-summary { white-space: pre-line; max-height: 9em; overflow: auto; }
