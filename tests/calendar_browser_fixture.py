@@ -20,7 +20,7 @@ with TemporaryDirectory(prefix="calendar-selection-") as directory:
     mailbox = Mailbox()
     monday = today() - timedelta(days=today().weekday())
     for title, day, start, end, recurring in [
-        ("Fixture Alpha", 0, "09:00:00", "10:00:00", False),
+        ("Fixture Alpha", 0, "09:00:00", "10:30:00", False),
         ("Fixture Beta", 0, "11:00:00", "11:40:00", False),
         ("Fixture Gamma", 1, "10:00:00", "11:00:00", False),
         ("Fixture Readonly", 2, "09:00:00", "10:00:00", True),

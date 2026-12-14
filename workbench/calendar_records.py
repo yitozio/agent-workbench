@@ -3,7 +3,7 @@ import re
 from datetime import date, datetime, time, timedelta
 
 from core.models import CHINA, container_for, iso, local_datetime
-from core.store import edit, editable, get_item, metadata, new_item, record_undo
+from core.store import edit, editable, get_item, metadata, new_item, record_undo, set_setting, setting
 
 TABLE = "workbench.calendar_records"
 SCHEMA = f"""
@@ -80,6 +80,49 @@ def schedule_defaults(db, keys, now=None):
         result.append(dict(title=item["title"], notes=item["notes"], all_day=False,
                            start_at=iso(start), end_at=iso(previous_end)))
     return result
+
+
+def sync_scheduled(db, item, before, changes, catalog):
+    if item["kind"] not in ("todo", "event") or item["sync_state"] in ("deleted", "conflict"):
+        return
+    fields = {key: item[key] for key in ("title", "notes") if before is None or before[key] != item[key]}
+    if not fields:
+        return
+    if item["kind"] == "todo":
+        rows = db.execute(f"SELECT event_id FROM {TABLE} WHERE method='scheduled' AND source=?",
+                          ("todo:" + item["local_id"],))
+        targets = [row["event_id"] for row in rows]
+    else:
+        rows = db.execute(f"SELECT source FROM {TABLE} WHERE method='scheduled' AND event_id=?",
+                          (item["local_id"],))
+        targets = [row["source"].removeprefix("todo:") for row in rows]
+    for identifier in targets:
+        try:
+            target = get_item(db, identifier)
+            editable(target)
+        except ValueError:
+            # Keep conflicted, deleted and uncertain Outlook items intact.
+            continue
+        if all(target[key] == value for key, value in fields.items()):
+            continue
+        changes.setdefault(identifier, target.copy())
+        edit(db, target, fields, catalog)
+
+
+def align_scheduled(db):
+    if setting(db, "scheduled_links_aligned"):
+        return
+    changes = {}
+    catalog = metadata(db)
+    rows = db.execute(f"SELECT source FROM {TABLE} WHERE method='scheduled'")
+    for row in rows:
+        try:
+            item = get_item(db, row["source"].removeprefix("todo:"))
+        except ValueError:
+            continue
+        sync_scheduled(db, item, None, changes, catalog)
+    record_undo(db, changes)
+    set_setting(db, "scheduled_links_aligned", "1")
 
 
 def records(db):

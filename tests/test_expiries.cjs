@@ -1,0 +1,23 @@
+const assert = require("node:assert/strict");
+const {expiryDaysLeft, expiryReminding, expiryCountdown, addExpiryDuration, formatDurationLabel} = require("../web/static/expiries.js");
+
+const today = "2026-12-10";
+assert.equal(expiryDaysLeft("2026-12-17", today), 7);
+assert.equal(expiryDaysLeft("2026-12-09", today), -1);
+assert.equal(expiryDaysLeft("2027-01-01", "2026-12-31"), 1);
+const entry = (due, remind = 7, status = "active") => ({due_date: due, remind_days: remind, status});
+assert.equal(expiryReminding(entry("2026-12-17"), today), true);
+assert.equal(expiryReminding(entry("2026-12-18"), today), false);
+assert.equal(expiryReminding(entry("2026-12-01"), today), true);
+assert.equal(expiryReminding(entry("2026-12-10", 0), today), true);
+assert.equal(expiryReminding(entry("2026-12-11", 0), today), false);
+assert.equal(expiryReminding(entry("2026-12-01", 7, "done"), today), false);
+assert.equal(expiryCountdown(-2), "已过期 2 天");
+assert.equal(expiryCountdown(0), "今天到期");
+assert.equal(expiryCountdown(3), "还剩 3 天");
+assert.equal(addExpiryDuration("2026-01-31", 0, 1, 0), "2026-02-28");
+assert.equal(addExpiryDuration("2028-01-31", 0, 1, 0), "2028-02-29");
+assert.equal(addExpiryDuration("2026-12-01", 1, 2, 10), "2028-02-11");
+assert.equal(formatDurationLabel(1, 2, 0), "1 年 2 个月");
+assert.equal(formatDurationLabel(0, 0, 0), "");
+console.log("expiries checks passed");

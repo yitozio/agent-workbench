@@ -120,3 +120,22 @@ def test_suggestions_ignore_restore_and_reject_stale_batch(calendar_client):
     assert result["count"] == 2 and not result["ignored"]
     assert operation(client, result["groups"]["combine"][0]["operation"]).is_success
     assert client.get("/api/calendar-records/suggestions").json()["count"] == 0
+
+
+def test_scheduled_items_sync_in_both_directions_and_undo(calendar_client):
+    client, keys = calendar_client
+    key = keys[0]
+    response = operation(client, {"mode": "schedule", "sources": [key]})
+    assert response.is_success, response.text
+    start = client.get("/api/state").json()["calendar_records"][key]["start_at"]
+    event_id = client.get("/api/state").json()["calendar_records"][key]["event_id"]
+    todo_id = key.removeprefix("todo:")
+    assert client.patch(f"/api/items/{todo_id}", json={"title": "待办更新", "notes": "新备注"}).is_success
+    items = {item["local_id"]: item for item in client.get("/api/state").json()["items"]}
+    assert (items[event_id]["title"], items[event_id]["notes"], items[event_id]["start_at"]) == ("待办更新", "新备注", start)
+    assert client.patch(f"/api/items/{event_id}", json={"title": "日程更新"}).is_success
+    items = {item["local_id"]: item for item in client.get("/api/state").json()["items"]}
+    assert items[todo_id]["title"] == "日程更新"
+    assert client.post("/api/undo").is_success
+    items = {item["local_id"]: item for item in client.get("/api/state").json()["items"]}
+    assert items[todo_id]["title"] == items[event_id]["title"] == "待办更新"
