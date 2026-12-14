@@ -58,6 +58,32 @@ def test_progress_untracked_detects_each_kind_of_project(tmp_path):
     assert progress_untracked(tmp_path / "missing") is False
 
 
+def test_progress_untracked_caches_and_invalidates_on_exclude_change(tmp_path, monkeypatch):
+    from workbench import progress
+
+    progress._UNTRACKED_CACHE.clear()
+    root = repo(tmp_path / "cached")
+    git(root, "add", "README.md")
+    git(root, "commit", "-q", "-m", "init")
+    calls = []
+    orig_git = progress._git
+
+    def counted_git(path, *args):
+        calls.append(args)
+        return orig_git(path, *args)
+
+    monkeypatch.setattr(progress, "_git", counted_git)
+    assert progress_untracked(root) is False
+    first_count = len(calls)
+    assert progress_untracked(root) is False
+    assert len(calls) == first_count  # cache hit, zero git calls
+
+    exclude = root / ".git" / "info" / "exclude"
+    exclude.write_text(exclude.read_text(encoding="utf-8") + "/PROGRESS.md\n", encoding="utf-8")
+    assert progress_untracked(root) is True
+    assert len(calls) > first_count
+
+
 def test_progress_untracked_is_false_when_git_fails(tmp_path, monkeypatch):
     root = excluded_project(tmp_path)
 
@@ -88,12 +114,11 @@ def test_executor_prompt_points_untracked_projects_at_main_folder_progress(tmp_p
 
 
 def test_executor_prompt_unchanged_without_untracked_projects(tmp_path, monkeypatch):
-    from workbench.tasks import executor_worktree_rules
-
     tracked = tracked_project(tmp_path)
     tasks = [task(tracked)]
     prompt = executor_prompt(tasks)
-    assert prompt.endswith("\n" + executor_worktree_rules(tasks))  # nothing appended after the old ending
+    assert "以下项目的进度文件不纳入 Git" not in prompt
+    assert f"Git 项目：tracked（{tracked}）。" in prompt
     calls = []
     monkeypatch.setattr("workbench.tasks.progress_untracked", lambda path: calls.append(path) or False)
     assert executor_prompt(tasks) == prompt and calls == [str(tracked)]

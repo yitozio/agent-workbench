@@ -3,6 +3,8 @@
 import os
 import re
 import subprocess
+import threading
+import time
 from pathlib import Path
 
 MAX_BYTES = 256 * 1024
@@ -110,9 +112,29 @@ def safe_child(root, relative):
     return candidate
 
 
+_PROGRESS_CACHE = {}
+_PROGRESS_LOCK = threading.Lock()
+_PROGRESS_LIMIT = 512
+
+
+def _progress_sig(root: Path):
+    folder = root / "progress"
+    try:
+        sub = tuple((p.name, _stat_sig(p)) for p in sorted(folder.glob("*.md"))) if folder.is_dir() else None
+    except OSError:
+        sub = None
+    return _stat_sig(root / "PROGRESS.md"), sub
+
+
 def read_progress(root):
     """Summarise PROGRESS.md (single task or index) and progress/*.md under ``root``."""
     root = Path(root)
+    key = str(root)
+    sig = _progress_sig(root)
+    with _PROGRESS_LOCK:
+        hit = _PROGRESS_CACHE.get(key)
+        if hit and hit[0] == sig:
+            return {"files": list(hit[1]["files"]), "tasks": [dict(item) for item in hit[1]["tasks"]]}
     main = root / "PROGRESS.md"
     text = read_text(main) if main.is_file() else None
     tasks, files = [], []
@@ -139,7 +161,12 @@ def read_progress(root):
             if name not in listed:
                 files.append(name)
                 tasks.append(parse_task(read_text(path) or ""))
-    return {"files": files, "tasks": tasks}
+    result = {"files": files, "tasks": tasks}
+    with _PROGRESS_LOCK:
+        if len(_PROGRESS_CACHE) >= _PROGRESS_LIMIT:
+            _PROGRESS_CACHE.clear()
+        _PROGRESS_CACHE[key] = (sig, result)
+    return {"files": list(result["files"]), "tasks": [dict(item) for item in result["tasks"]]}
 
 
 def headline(progress):
@@ -162,6 +189,28 @@ def _git(root, *args):
         return None
 
 
+_UNTRACKED_CACHE = {}
+_UNTRACKED_LOCK = threading.Lock()
+_UNTRACKED_TTL = 20.0
+
+
+def _stat_sig(path: Path):
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _untracked_sig(root: Path):
+    return (
+        _stat_sig(root / "PROGRESS.md"),
+        _stat_sig(root / ".gitignore"),
+        _stat_sig(root / ".git" / "index"),
+        _stat_sig(root / ".git" / "info" / "exclude"),
+    )
+
+
 def progress_untracked(root):
     """True when ``root`` is in a Git repository whose PROGRESS.md is kept out of Git.
 
@@ -171,13 +220,31 @@ def progress_untracked(root):
     root = Path(root)
     if not root.is_dir():
         return False
+    key = str(root)
+    sig = _untracked_sig(root)
+    now = time.monotonic()
+    with _UNTRACKED_LOCK:
+        hit = _UNTRACKED_CACHE.get(key)
+        if hit and hit[0] == sig and now - hit[1] < _UNTRACKED_TTL:
+            return hit[2]
     inside = _git(root, "rev-parse", "--is-inside-work-tree")
-    if inside is None or inside.returncode or inside.stdout.strip() != "true":
+    if inside is None:
         return False
-    tracked = _git(root, "ls-files", "--", "PROGRESS.md")
-    if tracked is None or tracked.returncode or tracked.stdout.strip():
-        return False
-    if (root / "PROGRESS.md").is_file():
-        return True
-    ignored = _git(root, "check-ignore", "-q", "--", "PROGRESS.md")
-    return ignored is not None and ignored.returncode == 0
+    if inside.returncode or inside.stdout.strip() != "true":
+        result = False
+    else:
+        tracked = _git(root, "ls-files", "--", "PROGRESS.md")
+        if tracked is None:
+            return False
+        if tracked.returncode or tracked.stdout.strip():
+            result = False
+        elif (root / "PROGRESS.md").is_file():
+            result = True
+        else:
+            ignored = _git(root, "check-ignore", "-q", "--", "PROGRESS.md")
+            if ignored is None:
+                return False
+            result = ignored.returncode == 0
+    with _UNTRACKED_LOCK:
+        _UNTRACKED_CACHE[key] = (sig, time.monotonic(), result)
+    return result

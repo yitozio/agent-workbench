@@ -20,7 +20,10 @@ const projectList = {sort: "activity", dir: -1, anchor: null, marquee: null,
 function projectSortValue(project, key) {
   switch (key) {
     case "name": return project.name;
-    case "source": return project.source;
+    case "source": {
+      const index = wb.sources.findIndex(source => source.label === project.source);
+      return index < 0 ? Infinity : index;
+    }
     case "activity": return project.last_activity || "";
     case "status": return project.missing ? Object.keys(projectStates).length : projectOrder(project.status);
     case "start":
@@ -38,6 +41,7 @@ function visibleProjects() {
   return rows.sort((a, b) => {
     const x = projectSortValue(a, sort);
     const y = projectSortValue(b, sort);
+    if (sort === "source" && x !== y && (x === Infinity || y === Infinity)) return x - y;
     const order = typeof x === "string" ? x.localeCompare(y, "zh-CN", {numeric: true}) : x - y;
     return order * dir || a.name.localeCompare(b.name, "zh-CN", {numeric: true});
   });
@@ -186,18 +190,66 @@ async function saveStates(states, control, message, moveTo = "dormant") {
     wb.board = wb.active = null;
     toast(message);
     await loadWorkbench();
+    const settings = $("dialog").querySelector(".board-state-settings");
+    if ($("dialog").open && settings) await openBoardProjectStates(settings);
   });
 }
+async function openBoardProjectStates(previous = null) {
+  const {projects, states} = await api("/projects?activity=false");
+  if (previous && (!previous.isConnected || !$("dialog").open)) return;
+  wb.projects = projects;
+  applyStates(states);
+  if (view === "board") renderBoard();
+  dialog("项目状态管理", el("div", {class: "board-state-settings"}, statesPanel()),
+    el("div", {class: "form-actions"}, button("完成", () => $("dialog").close(), "primary")));
+}
+
 const stateFields = state => ({key: state.key, label: state.label, color: state.color});
 
-function statesPanel() {
-  const all = wb.projects || [];
-  let draggingKey = null;
+function projectSettingsDrag() {
+  let draggingIndex = null;
   const clearDropTarget = row => row.classList.remove("drop-before", "drop-after");
   const dropAfter = (row, event) => {
     const {top, height} = row.getBoundingClientRect();
     return event.clientY > top + height / 2;
   };
+  return (row, handle, index, label, move) => {
+    handle.addEventListener("dragstart", event => {
+      if (busy) return event.preventDefault();
+      draggingIndex = index;
+      event.dataTransfer.effectAllowed = "move";
+      event.dataTransfer.setData("text/plain", label);
+      event.dataTransfer.setDragImage(row, 14, 14);
+      startDragScroll(handle, ':is(.sources-panel, #projects-sidebar) :is(.drop-before, .drop-after)');
+      requestAnimationFrame(() => row.classList.toggle("dragging", draggingIndex === index));
+    });
+    handle.addEventListener("dragend", () => {
+      draggingIndex = null;
+      row.classList.remove("dragging");
+      row.parentElement?.querySelectorAll(".drop-before, .drop-after").forEach(clearDropTarget);
+    });
+    row.addEventListener("dragover", event => {
+      if (draggingIndex === null || draggingIndex === index) return;
+      event.preventDefault();
+      const after = dropAfter(row, event);
+      row.classList.toggle("drop-before", !after);
+      row.classList.toggle("drop-after", after);
+    });
+    row.addEventListener("dragleave", event => {
+      if (!row.contains(event.relatedTarget)) clearDropTarget(row);
+    });
+    row.addEventListener("drop", event => {
+      if (draggingIndex === null || draggingIndex === index) return;
+      event.preventDefault();
+      clearDropTarget(row);
+      move(draggingIndex, index + Number(dropAfter(row, event)) - Number(draggingIndex < index), handle);
+    });
+  };
+}
+
+function statesPanel() {
+  const all = wb.projects || [];
+  const bindDrag = projectSettingsDrag();
   const move = async (key, dest, control = null, restoreFocus = false) => {
     const next = wb.states.map(stateFields);
     const from = next.findIndex(entry => entry.key === key);
@@ -261,37 +313,7 @@ function statesPanel() {
         .map(([label, dest]) => ({label, disabled: dest < 0 || dest > last || dest === index,
           run: () => move(state.key, dest, handle, true)})));
     });
-    handle.addEventListener("dragstart", event => {
-      if (busy) return event.preventDefault();
-      draggingKey = state.key;
-      event.dataTransfer.effectAllowed = "move";
-      event.dataTransfer.setData("text/plain", state.label);
-      event.dataTransfer.setDragImage(row, 14, 14);
-      startDragScroll(handle, '.states-panel :is(.drop-before, .drop-after)');
-      requestAnimationFrame(() => row.classList.toggle("dragging", draggingKey === state.key));
-    });
-    handle.addEventListener("dragend", () => {
-      draggingKey = null;
-      row.classList.remove("dragging");
-      row.parentElement?.querySelectorAll(".drop-before, .drop-after").forEach(clearDropTarget);
-    });
-    row.addEventListener("dragover", event => {
-      if (!draggingKey || draggingKey === state.key) return;
-      event.preventDefault();
-      const after = dropAfter(row, event);
-      row.classList.toggle("drop-before", !after);
-      row.classList.toggle("drop-after", after);
-    });
-    row.addEventListener("dragleave", event => {
-      if (!row.contains(event.relatedTarget)) clearDropTarget(row);
-    });
-    row.addEventListener("drop", event => {
-      if (!draggingKey || draggingKey === state.key) return;
-      event.preventDefault();
-      clearDropTarget(row);
-      const from = wb.states.findIndex(entry => entry.key === draggingKey);
-      move(draggingKey, index + Number(dropAfter(row, event)) - Number(from < index), handle);
-    });
+    bindDrag(row, handle, index, state.label, (from, dest, control) => move(wb.states[from].key, dest, control));
     return row;
   });
   const color = el("input", {type: "color", value: "#0a84ff", "aria-label": "新状态的颜色", class: "state-color"});
@@ -344,6 +366,13 @@ function singleProjectsPanel() {
 }
 
 function sourcesPanel() {
+  const bindDrag = projectSettingsDrag();
+  const move = (from, dest, control) => {
+    if (from === dest || dest < 0 || dest >= wb.sources.length) return;
+    const sources = [...wb.sources];
+    sources.splice(dest, 0, ...sources.splice(from, 1));
+    saveSources(sources, control, "已调整来源顺序");
+  };
   const rows = wb.sources.map((source, index) => {
     const label = input("text", source.label, {"aria-label": source.path + " 的别名", class: "source-label"});
     label.addEventListener("keydown", event => {
@@ -367,12 +396,17 @@ function sourcesPanel() {
       title: "只是不再扫描这个目录，不会删除任何文件；重新添加后项目状态、备注和待办都还在",
     });
     const gone = (wb.missingSources || []).includes(source.path);
-    return el("div", {class: "source-row" + (gone ? " missing" : "")}, label,
+    const handle = wb.sources.length < 2 ? null : el("button", {type: "button",
+      class: "drag-handle state-handle source-handle", draggable: "true", title: "拖动调整顺序",
+      "aria-label": "调整「" + source.label + "」的顺序"}, "⋮⋮");
+    const row = el("div", {class: "source-row" + (handle ? " source-sortable" : "") + (gone ? " missing" : "")}, handle, label,
       el("code", {class: "source-path", title: source.path}, source.path),
       gone ? el("small", {class: "missing-tag"}, MISSING_LABEL) : null,
       gone ? button("重新定位…", event => relocateSource(source, event.currentTarget), "bar-btn plain", {
         title: "来源目录被改名或移走后，改到新位置，里面同名的项目会自动重新关联"}) : null,
       remove);
+    if (handle) bindDrag(row, handle, index, source.label, move);
+    return row;
   });
   const path = input("text", "", {placeholder: "要添加的目录完整路径，如 D:\\Projects", "aria-label": "新来源目录路径"});
   const alias = input("text", "", {placeholder: "别名（可选）", "aria-label": "新来源目录别名", class: "source-label"});
@@ -386,7 +420,7 @@ function sourcesPanel() {
     if (event.key === "Enter" && !event.isComposing) add();
   });
   return el("section", {class: "sources-panel", "aria-label": "来源目录"},
-    el("p", {class: "wb-hint"}, "工作台扫描这些目录下的一级文件夹作为项目。改别名直接在框里改，回车保存；移除只是不再扫描，不删除任何文件。",
+    el("p", {class: "wb-hint"}, "工作台扫描这些目录下的一级文件夹作为项目。拖动左侧把手调整来源顺序。改别名直接在框里改，回车保存；移除只是不再扫描，不删除任何文件。",
       " 添加出错时可", button("打开日志文件夹", event => {
         event.currentTarget.disabled = true;
         openLogFolder(event.currentTarget);
@@ -419,7 +453,7 @@ document.addEventListener("pointerdown", event => {
   if (typeof view === "undefined" || view !== "projects" || !wb.statesOpen && !wb.sourcesOpen) return;
   if (event.target.closest(".sources-panel, #projects-states, #projects-sources, .context-menu, dialog")) return;
   const panel = $("projects-view").querySelector(".sources-panel");
-  if (!panel?.querySelector(".state-row.dragging, .state-tail select")) closeProjectsPanel();
+  if (!panel?.querySelector(".source-row.dragging, .state-tail select")) closeProjectsPanel();
 }, true);
 document.addEventListener("keydown", event => {
   if (event.key !== "Escape" || document.querySelector("dialog[open], .context-menu")) return;
@@ -510,6 +544,72 @@ function showProjectMenu(event, project, select) {
   ]);
 }
 
+function renderProjectsSidebar(stateNames, shownStates, counts, redraw) {
+  const sourceCounts = new Map();
+  const all = wb.projects || [];
+  for (const project of all) sourceCounts.set(project.source, (sourceCounts.get(project.source) || 0) + 1);
+
+  function filterGroup(key, title, entries, buildOrder) {
+    const keys = entries.map(entry => entry.key);
+    wb[key] = normalizeMultiFilter(wb[key], keys);
+    const bindDrag = projectSettingsDrag();
+    const group = el("fieldset", {class: "board-filter-group"}, el("legend", {}, title));
+    const move = (from, to, button) => {
+      if (from === to || to < 0 || to >= entries.length || !entries[from]?.movable || !entries[to]?.movable) return;
+      buildOrder(from, to, button);
+    };
+    const controls = [["", "全选"], ...entries.map(entry => [entry.key, entry.name])].map(([value, name], index) => {
+      const entry = entries[index - 1];
+      const box = input("checkbox", value);
+      const handle = entry?.movable && entries.filter(item => item.movable).length > 1 ?
+        el("button", {type: "button", class: "drag-handle project-filter-handle", draggable: "true",
+          "aria-label": "调整「" + name + "」的顺序"}, "⋮⋮") : null;
+      const row = el("div", {class: "project-filter-row"}, handle, el("label", {class: "view-sidebar-choice"}, box,
+        el("span", {class: "view-sidebar-name"}, name),
+        entry ? el("span", {class: "view-sidebar-count"}, entry.count) : null));
+      if (handle) bindDrag(row, handle, index - 1, name, move);
+      box.addEventListener("change", () => {
+        wb[key] = changeFilterSelection(wb[key], keys, value, box.checked);
+        sync();
+        redraw();
+      });
+      group.append(row);
+      return box;
+    });
+    function sync() {
+      controls.forEach(box => {
+        box.checked = filterIncludes(wb[key], box.value);
+        box.indeterminate = !box.value && Array.isArray(wb[key]) && wb[key].length > 0;
+      });
+    }
+    sync();
+    return group;
+  }
+  function reordered(entries, from, to) {
+    const updated = [...entries];
+    updated.splice(to, 0, ...updated.splice(from, 1));
+    return updated;
+  }
+  const sources = wb.sources.map(({label}) => ({key: label, name: label, count: sourceCounts.get(label) || 0, movable: true}));
+  const states = shownStates.map(key => ({key, name: stateNames[key], count: counts[key], movable: key !== MISSING_STATE}));
+  const changeDefaults = (restore, control) => action(control, async () => {
+    await api("/project-order/default?restore=" + Number(restore), "POST");
+    if (restore) {
+      wb.board = wb.active = null;
+      await loadWorkbench();
+    }
+    toast(restore ? "已恢复默认排序" : "已保存为默认排序");
+  });
+  $("projects-sidebar-body").replaceChildren(
+    filterGroup("sourceFilter", "来源", sources, (from, to, control) => saveSources(
+      reordered(wb.sources, from, to), control, "已调整来源顺序")),
+    filterGroup("statusFilter", "状态", states, (from, to, control) => saveStates(
+      reordered(wb.states, from, to).map(stateFields), control, "已调整状态顺序")),
+    el("div", {class: "project-order-actions"},
+      button("保存为默认排序", event => changeDefaults(false, event.currentTarget), "outline"),
+      button("恢复默认排序", event => changeDefaults(true, event.currentTarget), "outline")));
+}
+
 function renderProjects() {
   const gantt = projectList.mode === "gantt";
   const ganttScrollTop = $("project-gantt")?.querySelector(".gantt-scroll").scrollTop || 0;
@@ -530,9 +630,8 @@ function renderProjects() {
     drawRows();
   });
   const toolbar = el("div", {class: "mac-toolbar"},
+    button("文件管理器", event => action(event.currentTarget, openFileManagerSettings)),
     el("label", {class: "mac-search"}, el("span", {"aria-hidden": "true"}, "⌕"), search),
-    multiFilter(wb, "sourceFilter", "来源", wb.sources.map(entry => [entry.label, entry.label]), drawRows, closeProjectsPanel),
-    multiFilter(wb, "statusFilter", "状态", shownStates.map(key => [key, stateNames[key], key, counts[key]]), drawRows, closeProjectsPanel),
     segmentedFilter([["list", "列表"], ["gantt", "甘特图"]], projectList.mode, "项目视图", value => {
       projectList.mode = value;
       writeStored("wb-projects-view", value);
@@ -577,6 +676,7 @@ function renderProjects() {
     wb.sourcesOpen ? null : noSourcesGuide(), missingBanner(all),
     gantt ? null : el("p", {class: "wb-hint"}, "点击选择，⌘/Ctrl 点击多选，⇧ 点击连续选择，在列表中拖动可框选；双击项目名重命名目录，右键更多操作。点右上角「来源目录」增删来源或改别名。备注和待办写在各项目的 .workbench 文件夹（note.md、todos.md，可直接编辑），重命名会改动磁盘目录名，其他内容只读。"),
     gantt ? el("div", {id: "project-gantt"}) : list].filter(Boolean));
+  renderProjectsSidebar(stateNames, shownStates, counts, drawRows);
   if (!gantt) bindMarquee(list, body);
   drawRows();
   if (gantt) $("project-gantt").querySelector(".gantt-scroll").scrollTop = ganttScrollTop;
@@ -641,6 +741,8 @@ function renderProjects() {
           getSelection()?.removeAllRanges();
           startRename(project);
         }}, project.name),
+        projectGitBadge(project), projectAgentLockBadge(project),
+        projectGitAction(project) ? button(projectGitAction(project), event => openGitSetup(project, event.currentTarget), "link project-git-action") : null,
         project.is_new && !project.missing ? el("small", {class: "project-new"}, "新") : null,
         project.sync_error && !project.missing ? el("small", {class: "missing-tag", title: project.sync_error + "\n详情见日志"},
           "文件读取失败") : null),
@@ -856,6 +958,34 @@ async function openReviewSettings(project, control) {
 
 const reviewLaunchPolls = new Map();
 
+async function openFileManagerSettings() {
+  const endpoint = "/settings/file-manager";
+  const settings = await api(endpoint);
+  const path = input("text", settings.path, {placeholder: "留空使用 Windows 资源管理器"});
+  const args = input("text", settings.args, {placeholder: '例如 --open "{path}"'});
+  const save = el("button", {type: "submit", class: "primary"}, "保存");
+  async function apply(values) {
+    await api(endpoint, "PUT", values);
+    $("dialog").close();
+    toast(values.path.trim() ? "文件管理器设置已保存" : "已恢复 Windows 资源管理器", "success");
+  }
+  const form = el("form", {onsubmit: event => {
+    event.preventDefault();
+    action(save, () => apply({path: path.value, args: args.value}), dialogError);
+  }},
+  field("可执行文件路径", path),
+  settings.candidates.map(candidate => button("使用 " + candidate.name, () => {
+    path.value = candidate.path;
+    path.focus();
+  }, "outline", {title: candidate.path})),
+  field("启动参数模板（可选）", args),
+  el("p", {class: "wb-hint"}, "用 {path} 指定目录参数的位置。没有占位符时，目录会加到参数末尾。"),
+  el("div", {class: "form-actions"},
+    button("恢复默认", event => action(event.currentTarget, () => apply({path: "", args: ""}), dialogError)),
+    save));
+  dialog("文件管理器", form);
+}
+
 function watchReviewLaunch(projectId, initial) {
   const path = "/projects/" + encodeURIComponent(projectId) + "/review-launch";
   const token = {};
@@ -907,107 +1037,62 @@ function watchReviewLaunch(projectId, initial) {
   void poll();
 }
 
-// 审核流程总览: every registered project's branches, worktrees and review settings in one table,
-// with 「启用…」 (create the missing feat/dev branches and fill the settings) and 「清理…」.
-let reviewFlowActiveOnly = true;
+function projectAgentLockBadge(project) {
+  const lock = project.agent_lock;
+  if (!lock) return null;
+  const label = lock.active_task ? lock.active_task + " 执行中" :
+    lock.error || lock.task_id + (lock.stale ? " 锁已失效" : " 执行中");
+  return el("small", {class: "project-git-badge git-missing",
+    title: [lock.executor, lock.started_at].filter(Boolean).join(" · ")}, label);
+}
 
-async function openReviewFlow(control) {
-  await action(control, async () => {
-    const {projects} = await api("/review-flow");
-    paintReviewFlow(projects);
+function unlockProjectAgent(project) {
+  return action(null, async () => {
+    const lock = project.agent_lock;
+    if (!await askConfirm({title: "解除锁定", message: "解除 " + lock.task_id + " 的已失效项目锁？", confirmLabel: "解除锁定"})) return;
+    const query = new URLSearchParams({task_id: lock.task_id, started_at: lock.started_at});
+    await api("/projects/" + encodeURIComponent(project.id) + "/agent-lock?" + query, "DELETE");
+    await loadWorkbench();
+    toast("已解除项目锁", "success");
   });
 }
 
-function reviewFlowRow(row) {
-  const project = {id: row.id, name: row.name};
-  const cells = [el("td", {}, el("div", {class: "review-flow-name"}, el("strong", {}, row.name),
-    el("small", {class: "muted", title: row.path}, row.path),
-    row.status !== "active" ? el("small", {class: "muted"}, projectStates[row.status] || row.status) : null))];
-  if (row.error) {
-    cells.push(el("td", {colspan: "6", class: "review-flow-error"}, "读取失败：" + row.error));
-  } else if (!row.git) {
-    cells.push(el("td", {colspan: "6", class: "muted"}, row.note));
-  } else {
-    const branch = (name, exists) => name ? el("span", {class: exists ? "" : "review-flow-missing",
-      title: exists ? "" : "分支不存在"}, name + (exists ? "" : "（不存在）")) : el("span", {class: "muted"}, "未设置");
-    cells.push(
-      el("td", {}, row.branch, row.dirty ? el("small", {class: "review-flow-dirty"}, "有未提交修改") : null),
-      el("td", {}, branch(row.merge_branch, row.merge_exists)),
-      el("td", {}, branch(row.release_branch, row.release_exists)),
-      el("td", {class: "num"}, row.branches + " / " + row.worktrees),
-      el("td", {class: "num"}, String(row.cleanable)),
-      el("td", {class: "num", title: row.finished_leftovers.join("、")}, String(row.finished_leftovers.length)));
-  }
-  const actions = row.git && !row.error ? [
-    button(row.enabled ? "调整…" : "启用…", event => openReviewFlowEnable(project, event.currentTarget), "outline"),
-    button("清理…", event => openBranchCleanup(project, event.currentTarget), "outline"),
-  ] : [];
-  cells.push(el("td", {class: "review-flow-actions"}, actions));
-  return el("tr", {"data-id": row.id, class: row.enabled ? "review-flow-enabled" : ""}, cells);
+function projectGitAction(project) {
+  if (project.missing || project.available === false) return "";
+  if (!project.git) return "初始化 Git 仓库…";
+  return project.git.missing_branches?.length ? "补齐 main / dev 分支…" : "";
 }
 
-function paintReviewFlow(projects) {
-  const rows = projects.filter(row => !reviewFlowActiveOnly || row.status === "active");
-  const only = el("input", {type: "checkbox"});
-  only.checked = reviewFlowActiveOnly;
-  only.addEventListener("change", () => {
-    reviewFlowActiveOnly = only.checked;
-    paintReviewFlow(projects);
-  });
-  const enabled = projects.filter(row => row.enabled).length;
-  const table = el("div", {class: "review-flow-table"}, el("table", {},
-    el("thead", {}, el("tr", {}, ["项目", "当前分支", "审核通过后合并到", "发布到",
-      "分支 / 工作树", "可清理", "已结束仍有残留", ""].map(text => el("th", {}, text)))),
-    el("tbody", {}, rows.length ? rows.map(reviewFlowRow) :
-      el("tr", {}, el("td", {colspan: "8", class: "muted"}, "没有活动项目，取消勾选可查看全部")))));
-  dialog("审核流程总览", el("div", {class: "review-flow"},
-    el("p", {class: "todo-meta"}, "任务在 .worktrees/<编号> 的 agent/<编号> 分支上完成，执行者交付时已快进到集成分支；审核通过、开始审核、结束审核只改任务状态；" +
-      "「发布到」是发布分支，清理分支时保留；发布请新建任务人工完成。已启用 " + enabled + " / " + projects.length + " 个项目。"),
-    el("label", {class: "check-row"}, only, " 只看活动项目（" + projects.filter(row => row.status === "active").length + "）"),
-    table,
-    el("div", {class: "form-actions"}, button("关闭", () => $("dialog").close(), "outline"))));
+function projectGitBadge(project) {
+  if (project.missing || project.available === false) return null;
+  const git = project.git;
+  if (git?.error) return el("small", {class: "project-git-badge git-missing", title: git.error}, "Git 状态不可用");
+  const missing = git?.missing_branches || [];
+  return el("small", {class: "project-git-badge" + (missing.length ? " git-missing" : "")},
+    git ? [git.branch || "分离 HEAD", ...missing.map(name => "缺 " + name)].join(" · ") : "非 git");
 }
 
-async function openReviewFlowEnable(project, control) {
-  const path = "/projects/" + encodeURIComponent(project.id) + "/review-flow/enable";
+async function openGitSetup(project, control) {
+  const label = projectGitAction(project);
+  const path = "/projects/" + encodeURIComponent(project.id) + "/git-setup";
   await action(control, async () => {
-    let preview = await api(path);
-    const base = el("select", {"aria-label": "起点分支"});
-    const stage = input("text", preview.settings.merge_branch, {"aria-label": "审核通过后合并到"});
-    const target = input("text", preview.settings.release_branch, {"aria-label": "发布到"});
-    const steps = el("ul", {class: "folder-summary cleanup-list"});
-    const paint = () => {
-      base.replaceChildren(...preview.branches.map(name => el("option", {value: name}, name)));
-      base.value = preview.base;
-      const lines = preview.steps.map(step => step.exists ? "已有 " + step.branch + "（" + step.commit + "），不移动" :
-        "将从 " + step.from + "（" + step.commit + "）新建 " + step.branch);
-      lines.push("审核设置：审核通过后合并到 " + preview.settings.merge_branch + "，发布到 " + preview.settings.release_branch +
-        (preview.previous.merge_branch || preview.previous.release_branch ? "（原为 " +
-          (preview.previous.merge_branch || "未设置") + " / " + (preview.previous.release_branch || "未设置") + "）" : ""));
-      lines.push("不切换主目录（当前 " + preview.current + "）、不改任何文件、不删除任何东西");
-      steps.replaceChildren(...lines.map(text => el("li", {}, text)));
-    };
-    const refresh = () => action(null, async () => {
-      preview = await api(path + "?" + new URLSearchParams({base: base.value, stage: stage.value.trim(),
-        target: target.value.trim()}));
-      $("dialog-content").querySelector(".request-error")?.remove();
-      paint();
-    }, dialogError);
-    base.addEventListener("change", refresh);
-    stage.addEventListener("change", refresh);
-    target.addEventListener("change", refresh);
-    paint();
-    const run = button("启用", event => action(event.currentTarget, async () => {
-      const result = await api(path, "POST", {base: base.value, stage: stage.value.trim(), target: target.value.trim()});
-      toast(project.name + "：" + result.message, "success");
-      const {projects} = await api("/review-flow");
-      paintReviewFlow(projects);
-    }, dialogError), "primary");
-    dialog(project.name + " · 启用审核流程",
-      el("p", {class: "todo-meta"}, preview.repository),
-      field("起点分支（缺少的分支从这里建）", base),
-      field("审核通过后合并到", stage), field("发布到", target),
-      el("h4", {class: "cleanup-heading"}, "将要做的事"), steps,
-      el("div", {class: "form-actions"}, button("返回总览", event => openReviewFlow(event.currentTarget), "outline"), run));
+    const {token, plan} = await api(path + "?initialize=" + !project.git);
+    const steps = plan.initialize ? ["初始化 main", ...(plan.ignore ? ["写入默认 .gitignore"] : []),
+      "提交项目文件为初始提交", "从 main 创建 dev 并切换"] : [
+      ...(plan.missing.includes("main") ? ["从 " + plan.base + " 创建 main"] : []),
+      ...(plan.missing.includes("dev") ? ["从 main 创建 dev"] : []),
+      plan.dirty ? "保留当前分支及未提交修改，完成后可手动切到 dev" : "切换到 dev",
+    ];
+    steps.push("保存审核设置，开发分支 dev，稳定分支 main");
+    dialog(project.name + " · " + label.replace("…", ""), el("ol", {}, steps.map(step => el("li", {}, step))),
+      plan.large?.length ? el("div", {}, el("p", {}, "下列超过 50 MB 的文件不提交"),
+        el("ul", {}, plan.large.map(file => el("li", {}, file)))) : null,
+      el("div", {class: "form-actions"}, button("取消", () => $("dialog").close(), "outline"),
+        button("确认", event => action(event.currentTarget, async () => {
+          const result = await api(path, "POST", {token});
+          $("dialog").close();
+          await loadWorkbench();
+          toast(result.switched ? "Git 分支已就绪，当前为 dev" : "Git 分支已就绪，请在合适时切到 dev", "success");
+        }, dialogError), "primary")));
   });
 }

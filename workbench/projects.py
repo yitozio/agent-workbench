@@ -4,10 +4,12 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
 import threading
+import time
 from difflib import SequenceMatcher
 from uuid import uuid4
 from concurrent.futures import ThreadPoolExecutor
@@ -22,7 +24,7 @@ from .folder import (format_todos, read_note, read_schedule, read_todos,
                      write_note, write_schedule, write_todos)
 from .progress import headline, read_progress, read_text
 from .logs import logger
-from .tasks import list_tasks
+from .tasks import list_tasks, project_agent_lock
 
 # No built-in folders: each user adds their own from 「来源目录」 (saved as project_sources in config.json).
 DEFAULT_SOURCES = []
@@ -51,6 +53,14 @@ CREATE TABLE IF NOT EXISTS project_todos (
     created_at TEXT NOT NULL, done_at TEXT
 );
 CREATE INDEX IF NOT EXISTS project_todo_project ON project_todos(project_id, status);
+CREATE TABLE IF NOT EXISTS task_order (
+    project_id TEXT NOT NULL REFERENCES projects(id), task_id TEXT NOT NULL,
+    position INTEGER NOT NULL, PRIMARY KEY (project_id, task_id)
+);
+CREATE TABLE IF NOT EXISTS task_display_order (
+    project_id TEXT NOT NULL, task_id TEXT NOT NULL, position INTEGER NOT NULL,
+    PRIMARY KEY (project_id, task_id)
+);
 CREATE TABLE IF NOT EXISTS agents (
     id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, role TEXT NOT NULL, tool TEXT NOT NULL,
     scope TEXT NOT NULL DEFAULT '[]'
@@ -124,6 +134,8 @@ class Registry:
         self.sync_errors = {}
         # Serialises read-modify-write of the per-project files in .workbench/.
         self.files = threading.RLock()
+        self._scan_lock = threading.Lock()
+        self._last_scan = 0.0
         with self.transaction() as db:
             db.executescript(SCHEMA)
             columns = {row["name"] for row in db.execute("PRAGMA table_info(projects)")}
@@ -152,10 +164,117 @@ class Registry:
         finally:
             db.close()
 
-    def scan(self):
+    def ordered_tasks(self, project):
+        with self.transaction() as db:
+            rank = self._task_order(db, project["id"])
+        return self._ordered_tasks(project, rank)
+
+    def _task_order(self, db, project_id):
+        return {row["task_id"]: row["position"] for row in db.execute(
+            "SELECT task_id, position FROM task_order WHERE project_id=?", (project_id,)
+        )}
+
+    def _ordered_tasks(self, project, rank):
+        tasks = sorted(list_tasks(project), key=lambda task: (rank.get(task["id"], float("inf")), task["id"]))
+        pending = {task["id"]: task for task in tasks}
+        remaining = {task["id"]: {dep["id"] for dep in task["dependencies"] if dep["id"] in pending}
+                     for task in tasks}
+        result = []
+        while pending:
+            identifier = next((key for key in pending if not remaining[key]), None)
+            if identifier is None:
+                # Preserve all tasks in legacy cyclic dependency data.
+                result.extend(pending.values())
+                break
+            result.append(pending.pop(identifier))
+            for key in pending:
+                remaining[key].discard(identifier)
+        return result
+
+    def move_tasks(self, project, identifiers, target, after):
+        with self.transaction() as db:
+            db.execute("BEGIN IMMEDIATE")
+            tasks = self._ordered_tasks(project, self._task_order(db, project["id"]))
+            by_id = {task["id"]: task for task in tasks}
+            moving = set(identifiers)
+            if not moving or target in moving or target not in by_id or moving - by_id.keys():
+                raise ValueError("任务已变化，请刷新后重试")
+            anchor = by_id[target]
+            if any(by_id[key]["archived"] != anchor["archived"] for key in moving):
+                raise ValueError("已归档任务不能与未归档任务混排")
+            ids = [task["id"] for task in tasks if task["id"] not in moving]
+            index = ids.index(target) + int(after)
+            ids[index:index] = [task["id"] for task in tasks if task["id"] in moving]
+            self._save_task_order(db, project["id"], ids, by_id)
+        return [by_id[identifier] for identifier in ids]
+
+    @staticmethod
+    def _save_task_order(db, project_id, ids, by_id):
+        rank = {identifier: index for index, identifier in enumerate(ids)}
+        for identifier in ids:
+            for dep in by_id[identifier]["dependencies"]:
+                if dep["id"] in rank and rank[identifier] <= rank[dep["id"]]:
+                    raise ValueError(f"{identifier} 依赖 {dep['id']}，必须排在它之后")
+        db.executemany(
+            "INSERT INTO task_order(project_id, task_id, position) VALUES (?, ?, ?) "
+            "ON CONFLICT(project_id, task_id) DO UPDATE SET position=excluded.position",
+            [(project_id, identifier, index) for index, identifier in enumerate(ids)],
+        )
+
+    def task_display_order(self):
+        with self.transaction() as db:
+            return [(row["project_id"], row["task_id"]) for row in db.execute(
+                "SELECT project_id, task_id FROM task_display_order ORDER BY position, project_id, task_id"
+            )]
+
+    def save_task_display_order(self, references):
+        grouped = {}
+        if len(references) < 2 or len(set(references)) != len(references):
+            raise ValueError("任务已变化，请刷新后重试")
+        for project_id, task_id in references:
+            grouped.setdefault(project_id, []).append(task_id)
+        statuses = set()
+        with self.transaction() as db:
+            db.execute("BEGIN IMMEDIATE")
+            for project_id, order in grouped.items():
+                project = self.project(db, project_id)
+                tasks = self._ordered_tasks(project, self._task_order(db, project_id))
+                by_id = {task["id"]: task for task in tasks}
+                chosen = set(order)
+                if chosen - by_id.keys():
+                    raise ValueError("任务已变化，请刷新后重试")
+                statuses.update((by_id[key]["status"], by_id[key]["archived"]) for key in chosen)
+                replacement = iter(order)
+                ids = [next(replacement) if key in chosen else key for key in by_id]
+                self._save_task_order(db, project_id, ids, by_id)
+            if len(statuses) != 1:
+                raise ValueError("只能在同一状态内排序")
+            old = [(row["project_id"], row["task_id"]) for row in db.execute(
+                "SELECT project_id, task_id FROM task_display_order ORDER BY position, project_id, task_id"
+            )]
+            chosen = set(references)
+            recorded = set(old)
+            old.extend(ref for ref in references if ref not in recorded)
+            replacement = iter(references)
+            order = [next(replacement) if ref in chosen else ref for ref in old]
+            db.executemany(
+                "INSERT INTO task_display_order(project_id, task_id, position) VALUES (?, ?, ?) "
+                "ON CONFLICT(project_id, task_id) DO UPDATE SET position=excluded.position",
+                [(project_id, task_id, index) for index, (project_id, task_id) in enumerate(order)],
+            )
+        return order
+
+    SCAN_THROTTLE_SECONDS = 30.0
+
+    def scan(self, *, force=True, clock=time.monotonic):
         """Register new first-level folders as dormant and flag registered ones that vanished."""
-        with self.files:
-            return self._scan()
+        with self._scan_lock:
+            if not force and self._last_scan and clock() - self._last_scan < self.SCAN_THROTTLE_SECONDS:
+                return []
+            with self.files:
+                result = self._scan()
+            self._last_scan = clock()
+            return result
 
     def _scan(self):
         found = {}
@@ -203,7 +322,7 @@ class Registry:
 
     def new_project_notices(self):
         return [{"id": project["id"], "name": project["name"]} for project in self.projects("dormant")
-                if project["is_new"] and not project["missing"] and not project["discovery_dismissed"]]
+                if project["is_new"] and not project["missing"]]
 
     def dismiss_discoveries(self, ids):
         with self.transaction() as db:
@@ -215,9 +334,10 @@ class Registry:
             eligible = set()
             for key in ids:
                 project = self.project(db, key)
-                if project["status"] == "dormant" and not project["state_changed"] and not project["missing"]:
+                if (project["status"] == "dormant" and not project["state_changed"]
+                        and not project["discovery_dismissed"] and not project["missing"]):
                     eligible.add(key)
-            db.executemany("UPDATE projects SET status = 'active', state_changed = 1 WHERE id = ?",
+            db.executemany("UPDATE projects SET status = 'active', state_changed = 1, discovery_dismissed = 1 WHERE id = ?",
                            [(key,) for key in eligible])
         return sorted(eligible)
 
@@ -263,6 +383,35 @@ class Registry:
                 temporary.unlink(missing_ok=True)
             except OSError as error:
                 raise ValueError(f"无法写入 config.json：{error.strerror or error}") from error
+
+    def file_manager(self):
+        with self.files:
+            saved = self.config().get("file_manager") or {}
+            if not isinstance(saved, dict) or any(
+                not isinstance(saved.get(field, ""), str) for field in ("path", "args")
+            ):
+                raise ValueError("文件管理器配置格式有误，请检查 config.json 中的 file_manager")
+            return {field: saved.get(field, "") for field in ("path", "args")}
+
+    def project_order_defaults(self, *, restore=False):
+        with self.files:
+            if not restore:
+                self.write_config("default_project_order", {
+                    "sources": [entry["path"] for entry in self.sources],
+                    "states": self.state_keys(),
+                })
+                return
+            saved = self.config().get("default_project_order") or {}
+
+            def ordered(entries, keys, field):
+                ranks = {key: index for index, key in enumerate(keys)}
+                return sorted(entries, key=lambda entry: ranks.get(entry[field], len(ranks)))
+
+            sources = sorted(self.sources, key=lambda source: (source["path"].casefold(), source["label"].casefold()))
+            source_order = ordered(self.sources if "sources" in saved else sources, saved.get("sources", []), "path")
+            state_order = ordered(self.states, saved.get("states", [state["key"] for state in DEFAULT_STATES]), "key")
+            self.set_sources(source_order)
+            self.set_states(state_order)
 
     def state_keys(self):
         return [state["key"] for state in self.states]
@@ -368,8 +517,8 @@ class Registry:
                 (status,) if status else (),
             )
             cutoff = (datetime.now(CHINA) - timedelta(days=7)).isoformat(timespec="seconds")
-            return [dict(with_note(row), is_new=not row["state_changed"] and row["status"] == "dormant"
-                         and row["first_seen"] >= cutoff, sync_error=self.sync_errors.get(row["id"]))
+            return [dict(with_note(row), is_new=not row["state_changed"] and not row["discovery_dismissed"]
+                         and row["status"] == "dormant" and row["first_seen"] >= cutoff, sync_error=self.sync_errors.get(row["id"]))
                     for row in rows if self.in_sources(row["path"])]
 
     def project(self, db, identifier):
@@ -385,7 +534,8 @@ class Registry:
             for identifier in ids:
                 self.project(db, identifier)
                 if status is not None:
-                    db.execute("UPDATE projects SET status = ?, state_changed = 1 WHERE id = ?", (status, identifier))
+                    db.execute("UPDATE projects SET status = ?, state_changed = 1, discovery_dismissed = 1 WHERE id = ?",
+                               (status, identifier))
                 if note is not None:
                     self.sync_project(db, identifier)
                     project = self.project(db, identifier)
@@ -1113,6 +1263,55 @@ def root_commit(path):
     return roots[0] if roots else None
 
 
+def _local_branches(path: Path):
+    """Read local branch names from .git refs/heads and packed-refs without spawning git."""
+    dot_git = path / ".git"
+    if dot_git.is_dir():
+        git_dir = common_dir = dot_git
+    elif dot_git.is_file():
+        try:
+            line = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+        except (OSError, IndexError):
+            return None
+        if not line.lower().startswith("gitdir:"):
+            return None
+        raw = line[7:].strip()
+        git_dir = Path(raw) if Path(raw).is_absolute() else (path / raw).resolve()
+        common_file = git_dir / "commondir"
+        if common_file.is_file():
+            try:
+                rel = common_file.read_text(encoding="utf-8", errors="replace").strip()
+                common_dir = (git_dir / rel).resolve()
+            except OSError:
+                common_dir = git_dir
+        else:
+            common_dir = git_dir
+    else:
+        return None
+    branches = set()
+    heads_dir = common_dir / "refs" / "heads"
+    if heads_dir.is_dir():
+        try:
+            for entry in heads_dir.rglob("*"):
+                if entry.is_file():
+                    branches.add(entry.relative_to(heads_dir).as_posix())
+        except OSError:
+            return None
+    packed = common_dir / "packed-refs"
+    if packed.is_file():
+        try:
+            for raw_line in packed.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith(("#", "^")):
+                    continue
+                parts = line.split(None, 1)
+                if len(parts) == 2 and parts[1].startswith("refs/heads/"):
+                    branches.add(parts[1][len("refs/heads/"):])
+        except OSError:
+            return None
+    return branches
+
+
 def git_info(path):
     path = Path(path)
     if not (path / ".git").exists():
@@ -1133,12 +1332,70 @@ def git_info(path):
                 behind = int(count)
     last = git(path, "log", "-1", "--format=%cI%x09%s")
     commit_at, _, subject = (last or "").strip().partition("\t")
-    return {"branch": branch, "changes": len(lines) - 1 if lines else 0, "ahead": ahead,
+    branches = _local_branches(path)
+    if branches is None:
+        branches = set((git(path, "for-each-ref", "--format=%(refname:short)", "refs/heads") or "").splitlines())
+    return {"branch": branch, "missing_branches": [name for name in ("main", "dev") if name not in branches], "changes": len(lines) - 1 if lines else 0, "ahead": ahead,
             "behind": behind, "last_commit_at": commit_at, "last_commit": subject}
 
 
-def modified_at(path):
-    """Latest mtime among the folder and its direct children (cheap, read-only)."""
+GIT_INFO_TTL = 60.0
+_git_info_cache = {}
+_git_info_lock = threading.Lock()
+_git_refreshing = set()
+_git_refresh_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="git-refresh")
+
+
+def _refresh_git_info(key, path, clock):
+    try:
+        info = git_info(path)
+        with _git_info_lock:
+            _git_info_cache[key] = (clock(), info)
+    finally:
+        with _git_info_lock:
+            _git_refreshing.discard(key)
+
+
+def cached_git_info(path, *, ttl=GIT_INFO_TTL, clock=time.monotonic, refresh=False, stale_ok=False):
+    """git_info with an in-memory cache and optional stale-while-revalidate background refresh."""
+    key = str(path)
+    if not refresh:
+        now_ = clock()
+        with _git_info_lock:
+            hit = _git_info_cache.get(key)
+            if hit and now_ - hit[0] < ttl:
+                return hit[1]
+            if hit and stale_ok:
+                if key not in _git_refreshing:
+                    _git_refreshing.add(key)
+                    _git_refresh_pool.submit(_refresh_git_info, key, path, clock)
+                return hit[1]
+    info = git_info(path)
+    with _git_info_lock:
+        _git_info_cache[key] = (clock(), info)
+    return info
+
+
+def git_infos(paths, *, workers=8, stale_ok=True):
+    """cached_git_info for many paths, computed in parallel; returns {path: info}."""
+    paths = list(dict.fromkeys(str(path) for path in paths))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return dict(zip(paths, pool.map(lambda p: cached_git_info(p, stale_ok=stale_ok), paths)))
+
+
+MODIFIED_AT_TTL = 20.0
+_modified_at_cache = {}
+_modified_at_lock = threading.Lock()
+
+
+def modified_at(path, *, ttl=MODIFIED_AT_TTL, clock=time.monotonic):
+    """Latest mtime among the folder and its direct children (cheap, read-only, short TTL)."""
+    key = str(path)
+    now_ = clock()
+    with _modified_at_lock:
+        hit = _modified_at_cache.get(key)
+        if hit and now_ - hit[0] < ttl:
+            return hit[1]
     latest = 0.0
     try:
         latest = os.stat(path).st_mtime
@@ -1151,12 +1408,21 @@ def modified_at(path):
                 except OSError:
                     continue
     except OSError:
-        return ""
-    return datetime.fromtimestamp(latest, timezone.utc).astimezone(CHINA).isoformat(timespec="seconds")
+        result = ""
+    else:
+        result = datetime.fromtimestamp(latest, timezone.utc).astimezone(CHINA).isoformat(timespec="seconds")
+    with _modified_at_lock:
+        _modified_at_cache[key] = (clock(), result)
+    return result
 
 
 def readme_description(root):
     try:
+        for name in ("README.md", "readme.md", "README", "readme"):
+            readme = root / name
+            if readme.is_file():
+                info = readme.stat()
+                return readme_paragraph(readme, info.st_mtime_ns, info.st_size)
         candidates = {path.name.casefold(): path for path in sorted(root.iterdir())
                       if path.name.casefold() in {"readme", "readme.md"}}
         readme = candidates.get("readme.md") or candidates.get("readme")
@@ -1202,7 +1468,7 @@ def readme_paragraph(path, mtime_ns, size):
     return " ".join(paragraph)
 
 
-def details(project):
+def details(project, *, refresh=False, stale_ok=True):
     path = Path(project["path"])
     if project["missing"] or not path.is_dir():
         return {**project, "available": False, "progress": {"files": [], "tasks": []},
@@ -1211,11 +1477,52 @@ def details(project):
     progress = read_progress(path)
     description = readme_description(path)
     return {**project, "available": True, "progress": progress, "featured": headline(progress),
-            "git": git_info(path), "modified_at": modified_at(path),
+            "git": cached_git_info(path, refresh=refresh, stale_ok=stale_ok), "modified_at": modified_at(path),
             "description": description[:120], "description_full": description}
 
 
-def open_folder(path, app, *, run=subprocess.Popen, which=shutil.which):
+def file_manager_arguments(template):
+    """Split quoted arguments, preserving Windows path separators."""
+    lexer = shlex.shlex(template, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    lexer.escape = ""
+    try:
+        arguments = list(lexer)
+    except ValueError as error:
+        raise ValueError("文件管理器启动参数的引号未配对") from error
+    if any("\0" in argument for argument in arguments):
+        raise ValueError("文件管理器启动参数包含无效字符")
+    return arguments
+
+
+def file_manager_executable(value):
+    path = Path(value)
+    if not path.is_absolute() or path.suffix.lower() != ".exe" or "\0" in value:
+        raise ValueError("请输入文件管理器 .exe 的绝对路径，或清空恢复默认资源管理器")
+    if not path.is_file():
+        raise ValueError("找不到文件管理器可执行文件，请重新配置路径或清空恢复默认资源管理器")
+    return path
+
+
+def file_manager_candidates():
+    paths = [shutil.which("OneCommander.exe")]
+    for variable in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+        if base := os.environ.get(variable):
+            folder = Path(base)
+            paths.append(folder / "OneCommander" / "OneCommander.exe")
+            if variable == "LOCALAPPDATA":
+                paths.append(folder / "Programs" / "OneCommander" / "OneCommander.exe")
+    candidates = {}
+    for candidate in paths:
+        if candidate:
+            path = Path(candidate)
+            if path.is_absolute() and path.is_file():
+                candidates.setdefault(os.path.normcase(str(path)), str(path))
+    return [{"name": "OneCommander", "path": path} for path in candidates.values()]
+
+
+def open_folder(path, app, *, file_manager=None, run=subprocess.Popen, which=shutil.which):
     """Open a registered project folder in VS Code or Windows Explorer (registry paths only)."""
     path = Path(path)
     if not path.is_dir():
@@ -1239,6 +1546,18 @@ def open_folder(path, app, *, run=subprocess.Popen, which=shutil.which):
         if not code:
             raise ValueError("找不到 VS Code 的 code 命令，请在 VS Code 中安装到 PATH")
         run([code, str(path.resolve())], env=environment, **options)
+    elif file_manager and file_manager.get("path"):
+        executable = file_manager_executable(file_manager["path"])
+        arguments = file_manager_arguments(file_manager.get("args", ""))
+        directory = str(path.resolve())
+        if any("{path}" in argument for argument in arguments):
+            arguments = [argument.replace("{path}", directory) for argument in arguments]
+        else:
+            arguments.append(directory)
+        try:
+            run([str(executable), *arguments], **options)
+        except OSError as error:
+            raise ValueError(f"无法启动文件管理器：{error.strerror or error}。请检查配置或恢复默认资源管理器") from error
     else:
         run(["explorer.exe", str(path)], **options)
 
@@ -1249,47 +1568,58 @@ RUNNABLE_SUFFIXES = {".exe", ".com", ".bat", ".cmd", ".ps1", ".psm1", ".vbs", ".
                      ".py", ".pyw", ".sh", ".url", ".appref-ms"}
 
 
-def open_path(path, *, run=subprocess.Popen, start=None):
+def open_path(path, *, file_manager=None, run=subprocess.Popen, start=None):
     """Open a folder in Explorer, a document with its default program; runnable files are only selected."""
     path = Path(path)
     if path.is_dir():
-        return open_folder(path, "explorer", run=run) or "folder"
+        return open_folder(path, "explorer", file_manager=file_manager, run=run) or "folder"
     if not path.is_file():
         raise ValueError(f"找不到 {path}")
     options = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0), "close_fds": True}
     if path.suffix.lower() in RUNNABLE_SUFFIXES:
+        if file_manager and file_manager.get("path"):
+            open_folder(path.parent, "explorer", file_manager=file_manager, run=run)
+            return "folder"
         run(["explorer.exe", "/select,", str(path)], **options)
         return "selected"
     (start or os.startfile)(str(path))
     return "file"
 
 
-def last_activity(project):
+def last_activity(project, *, git_info_data=None):
     """Newest of the folder's direct-child mtimes and, for git repos, the last commit time."""
     path = Path(project["path"])
     if project["missing"] or not path.is_dir():
         return {**project, "last_activity": ""}
     stamps = [modified_at(path)]
-    if (path / ".git").exists():
+    if git_info_data is not None:
+        if git_info_data.get("last_commit_at"):
+            stamps.append(git_info_data["last_commit_at"])
+    elif (path / ".git").exists():
         stamps.append((git(path, "log", "-1", "--format=%cI") or "").strip())
     stamps = [datetime.fromisoformat(stamp).astimezone(CHINA) for stamp in stamps if stamp]
     return {**project, "last_activity": max(stamps).isoformat(timespec="seconds") if stamps else ""}
 
 
-def with_activity(projects):
+def with_activity(projects, git_infos_map=None):
+    info_map = git_infos_map or {}
     with ThreadPoolExecutor(max_workers=8) as pool:
-        return list(pool.map(last_activity, projects))
+        return list(pool.map(lambda p: last_activity(p, git_info_data=info_map.get(str(p["path"]))), projects))
 
 
-def board(registry, status="active"):
+def board(registry, status="active", task_reader=list_tasks, *, refresh=False):
     projects = registry.projects(status)
     todos = registry.todos()
     by_project = {}
     for todo in todos:
         by_project.setdefault(todo["project_id"], []).append(todo)
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        cards = list(pool.map(details, projects))
-    for card in cards:
+
+    def load_card(project):
+        card = details(project, refresh=refresh, stale_ok=not refresh)
         card["todos"] = by_project.get(card["id"], [])
-        card["tasks"] = list_tasks(card) if card["available"] else []
-    return cards
+        card["tasks"] = task_reader(card) if card["available"] else []
+        card["agent_lock"] = project_agent_lock(card, card["tasks"]) if card["available"] else None
+        return card
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        return list(pool.map(load_card, projects))

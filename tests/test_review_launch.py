@@ -52,6 +52,28 @@ def test_local_settings_and_task_targets(project, tmp_path, monkeypatch):
     assert len(restarted) == 4
 
 
+def test_review_directory_uses_current_file_manager(project, tmp_path, monkeypatch):
+    from functools import partial
+    from workbench.projects import open_folder
+
+    destination = tmp_path / "review folder"
+    destination.mkdir()
+    executable = tmp_path / "Manager.exe"
+    executable.touch()
+    launch.save_settings(project, launch.ReviewSettings(open=[destination.name]))
+    config = {"path": "", "args": ""}
+    service = launch.ReviewLaunch(tmp_path, "instance", tmp_path / "data", file_manager=lambda: config)
+    commands = []
+    monkeypatch.setattr(launch, "open_folder", partial(
+        open_folder, run=lambda command, **kwargs: commands.append(command),
+    ))
+    service.run(service.prepare(project, task(""), "start"))
+    config.update(path=str(executable), args='--dir "{path}"')
+    service.run(service.prepare(project, task(""), "start"))
+    assert service.status(project)["phase"] == "opened"
+    assert commands == [["explorer.exe", str(destination)], [str(executable), "--dir", str(destination)]]
+
+
 @pytest.mark.parametrize("event", ["start", "stop", "accept", "reject"])
 def test_self_restart_is_skipped(project, tmp_path, monkeypatch, event):
     (tmp_path / "start-workbench.ps1").touch()
@@ -86,6 +108,7 @@ def test_executor_restart_rule_only_for_workbench(tmp_path):
                 "title": "demo", "status": "queued"}
 
     root = tmp_path / "workbench"
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
     other = tmp_path / "other"
     assert "start-workbench.ps1 -Restart" in executor_prompt([project_task(root)], app_root=root)
     assert "start-workbench.ps1 -Restart" not in executor_prompt([project_task(other)], app_root=root)

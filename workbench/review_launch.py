@@ -231,12 +231,12 @@ def task_open_items(task):
     return open_items
 
 
-def launch_target(target):
+def launch_target(target, *, file_manager=None):
     if isinstance(target, str):
         if not webbrowser.open(target):
             raise ValueError(f"无法打开网址：{target}")
     elif target.is_dir():
-        open_folder(target, "explorer")
+        open_folder(target, "explorer", file_manager=file_manager)
     elif target.is_file():
         os.startfile(target)
     else:
@@ -244,10 +244,11 @@ def launch_target(target):
 
 
 class ReviewLaunch:
-    def __init__(self, app_root, instance, data_dir):
+    def __init__(self, app_root, instance, data_dir, *, file_manager=None):
         self.app_root = app_root.resolve()
         self.data_dir = Path(data_dir)
         self.instance = instance
+        self.file_manager = file_manager
         self.lock = Lock()
         self.jobs = {}
         self.project_locks = {}
@@ -317,7 +318,10 @@ class ReviewLaunch:
         for target in targets:
             if cancelled.is_set():
                 return
-            launch_target(target)
+            if self.file_manager and isinstance(target, Path) and target.is_dir():
+                launch_target(target, file_manager=self.file_manager())
+            else:
+                launch_target(target)
         if not cancelled.is_set():
             status.update(phase="opened" if targets else "done")
 
