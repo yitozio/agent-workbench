@@ -18,7 +18,7 @@ BUILTINS = {
     "claude": ("Claude Code", "claude"),
 }
 EFFORTS = {
-    "codex": ("minimal", "low", "medium", "high", "xhigh"),
+    "codex": ("minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"),
     "claude": ("low", "medium", "high", "max"),
     "antigravity": ("low", "medium", "high", "max"),
 }
@@ -57,17 +57,39 @@ class Settings(StrictModel):
     planning: Stage = Field(default_factory=Stage)
     execution: Stage = Field(default_factory=Stage)
 
+    planning_alternatives: list[Stage] = Field(default_factory=list, max_length=30)
+    execution_alternatives: list[Stage] = Field(default_factory=list, max_length=30)
+
+    def stage_options(self, phase):
+        return [getattr(self, phase), *getattr(self, phase + "_alternatives")]
+
+    def stage_choice(self, phase, agent_id):
+        return next((option for option in self.stage_options(phase) if option.agent == agent_id),
+                    Stage(agent=agent_id))
+
     @model_validator(mode="after")
     def validate_choices(self):
         ids = [item.id for item in self.agents]
         if len(ids) != len(set(ids)):
             raise ValueError("Agent ID 重复")
-        for stage in (self.planning, self.execution):
+        for phase in ("planning", "execution"):
+            default, *alternatives = self.stage_options(phase)
+            selected = [option.agent for option in alternatives]
+            if "" in selected or default.agent in selected or len(selected) != len(set(selected)):
+                raise ValueError("同一阶段的默认和备选 Agent 不可重复，备选不可为空")
+        for stage in self.stage_options("planning") + self.stage_options("execution"):
             if stage.effort and stage.effort not in EFFORTS.get(stage.agent, ()):
                 raise ValueError("所选 Agent 不支持这一级思考深度")
             if stage.model and stage.agent not in BUILTINS:
                 raise ValueError("所选 Agent 没有模型参数适配器")
         return self
+
+    def validate_references(self):
+        available = {agent.id for agent in self.catalog()}
+        for phase in ("planning", "execution"):
+            for stage in self.stage_options(phase):
+                if stage.agent and stage.agent not in available:
+                    raise ValueError(f"阶段设置引用了不存在的 Agent：{stage.agent}")
 
     def catalog(self):
         configured = {agent.id: agent for agent in self.agents}
@@ -249,10 +271,17 @@ def _codex_models(executable, cwd, timeout):
                     continue
                 mid = item.get("id") or item.get("model")
                 if isinstance(mid, str) and MODEL_ID.fullmatch(mid):
+                    efforts = [
+                        e.get("reasoningEffort")
+                        for e in (item.get("supportedReasoningEfforts") or [])
+                        if isinstance(e, dict) and e.get("reasoningEffort") in EFFORTS["codex"]
+                    ]
                     models.append({
                         "id": mid,
                         "label": str(item.get("displayName") or mid),
                         "default": bool(item.get("isDefault")),
+                        "efforts": efforts,
+                        "default_effort": item.get("defaultReasoningEffort"),
                     })
             return {
                 "status": "ok" if models else "empty",

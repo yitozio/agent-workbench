@@ -6,13 +6,15 @@ let agentStatsSignature = "";
 let agentStatsData;
 let agentStatsError = "";
 let agentStatsSeq = 0;
+let agentStatsPopover;
+let agentStatsPopoverTimer;
 
 const AGENT_STATS_MODES = {
   "agent-stats-home": {key: "wb-agent-stats-mode-home", fallback: "detailed"},
-  "agent-stats-board": {key: "wb-agent-stats-mode-board", fallback: "compact"},
 };
 
 function getAgentStatsMode(hostId) {
+  if (hostId === "agent-stats-board") return "compact";
   const cfg = AGENT_STATS_MODES[hostId];
   if (!cfg) return "detailed";
   try {
@@ -20,6 +22,81 @@ function getAgentStatsMode(hostId) {
     if (saved === "detailed" || saved === "compact") return saved;
   } catch {}
   return cfg.fallback;
+}
+
+function createRefreshIconButton() {
+  const svgNS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(svgNS, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("width", "15");
+  svg.setAttribute("height", "15");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "2.1");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  for (const d of [
+    "M21 12a9 9 0 1 1-2.64-6.36",
+    "M21 3v6h-6",
+  ]) {
+    const p = document.createElementNS(svgNS, "path");
+    p.setAttribute("d", d);
+    svg.append(p);
+  }
+  const btn = el("button", {
+    type: "button",
+    class: "agent-stats-refresh-btn" + (agentStatsBusy ? " is-busy" : ""),
+    "aria-label": "刷新额度",
+    title: agentStatsBusy ? "正在查询额度…" : "刷新额度",
+  }, svg);
+  btn.disabled = agentStatsBusy;
+  btn.addEventListener("click", () => loadAgentStats(true));
+  return btn;
+}
+
+function closeAgentStatsPopover() {
+  clearTimeout(agentStatsPopoverTimer);
+  if (agentStatsPopover) {
+    agentStatsPopover.remove();
+    agentStatsPopover = null;
+  }
+}
+
+function openAgentStatsPopover(pill, agent) {
+  closeAgentStatsPopover();
+  const card = renderDetailedCard(agent, Date.now());
+  const quota = agent.quota || {};
+  const meta = [];
+  if (quota.updated) meta.push("更新 " + formatUtcTimestamp(quota.updated));
+  if (quota.windows?.length) {
+    const labels = resolveWindowLabels(quota.windows);
+    quota.windows.forEach((w, i) => {
+      if (w.reset) meta.push(`${labels[i]}重置 ${formatUtcTimestamp(w.reset)}`);
+    });
+  }
+  const pop = el("div", {class: "agent-stats-popover", role: "tooltip", "data-agent": agent.id},
+    el("ul", {class: "agent-stats-card-list"}, card),
+    meta.length ? el("p", {class: "agent-stats-popover-meta"}, meta.join(" · ")) : null);
+  pop.addEventListener("mouseenter", () => clearTimeout(agentStatsPopoverTimer));
+  pop.addEventListener("mouseleave", () => {
+    agentStatsPopoverTimer = setTimeout(closeAgentStatsPopover, 120);
+  });
+  document.body.append(pop);
+  agentStatsPopover = pop;
+
+  const rect = pill.getBoundingClientRect();
+  const popRect = pop.getBoundingClientRect();
+  let left = rect.right + 8;
+  if (left + popRect.width > window.innerWidth - 10) {
+    left = Math.max(10, rect.left - popRect.width - 8);
+  }
+  let top = rect.top;
+  if (top + popRect.height > window.innerHeight - 10) {
+    top = Math.max(10, window.innerHeight - popRect.height - 10);
+  }
+  pop.style.left = `${Math.round(left)}px`;
+  pop.style.top = `${Math.round(top)}px`;
 }
 
 function setAgentStatsMode(hostId, mode) {
@@ -215,7 +292,7 @@ function renderDetailedCard(agent, nowMs) {
   return el("li", {class: "agent-stats-card" + (hasWarn ? " is-warn" : ""), "data-agent": agent.id}, top, body);
 }
 
-function renderCompactPill(agent, nowMs) {
+function renderCompactPill(agent, nowMs, {popover = false} = {}) {
   const quota = agent.quota || {};
   const windows = quota.windows || [];
   const labels = resolveWindowLabels(windows);
@@ -231,18 +308,33 @@ function renderCompactPill(agent, nowMs) {
     ? buildWindowTip(win, labels[index] || win.label, quota, nowMs)
     : `${agent.name}：${quota.reason || "尚未查询额度"} · 规划 ${agent.planning} · 执行 ${agent.execution}`;
 
-  return el("li", {
-      class: `agent-stats-pill ${tone}` + (hasVal && win.remaining <= 20 ? " is-warn-bg" : ""),
-      "data-agent": agent.id,
-      tabindex: "0",
-      "data-tip": tip,
-      title: tip,
-    },
+  const attrs = {
+    class: `agent-stats-pill ${tone}` + (hasVal && win.remaining <= 20 ? " is-warn-bg" : ""),
+    "data-agent": agent.id,
+    tabindex: "0",
+    "aria-label": `${agent.name} 剩余 ${pctText}`,
+  };
+  if (!popover) {
+    attrs["data-tip"] = tip;
+    attrs.title = tip;
+  }
+  const pill = el("li", attrs,
     agentStatsIcon(agent),
     el("div", {class: "agent-stats-track is-short", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": "100",
         "aria-valuenow": hasVal ? String(pct) : "", "aria-label": `${agent.name} 剩余 ${pctText}`},
       el("div", {class: `agent-stats-fill ${tone}`, style: `width: ${pct}%`})),
     el("span", {class: `agent-stats-pct ${tone}`}, pctText));
+  if (popover) {
+    pill.addEventListener("mouseenter", () => openAgentStatsPopover(pill, agent));
+    pill.addEventListener("focus", () => openAgentStatsPopover(pill, agent));
+    pill.addEventListener("mouseleave", () => {
+      agentStatsPopoverTimer = setTimeout(closeAgentStatsPopover, 120);
+    });
+    pill.addEventListener("blur", () => {
+      agentStatsPopoverTimer = setTimeout(closeAgentStatsPopover, 120);
+    });
+  }
+  return pill;
 }
 
 function updateAgentStatsCountdowns() {
@@ -268,17 +360,18 @@ function drawAgentStats() {
   const eligible = allAgents.filter(agent => agent.eligible);
   const hiddenRuns = allAgents.filter(agent => !agent.eligible && (agent.planning || agent.execution || agent.unknown));
 
+  closeAgentStatsPopover();
   for (const host of hosts) {
+    const isBoard = host.id === "agent-stats-board";
     const mode = getAgentStatsMode(host.id);
-    const modeToggle = el("div", {class: "agent-stats-mode", role: "group", "aria-label": "额度展示模式"},
+    const modeToggle = isBoard ? null : el("div", {class: "agent-stats-mode", role: "group", "aria-label": "额度展示模式"},
       ...[["detailed", "详细"], ["compact", "缩略"]].map(([key, label]) => {
         const btn = button(label, () => setAgentStatsMode(host.id, key),
           mode === key ? "agent-stats-mode-btn is-active" : "agent-stats-mode-btn");
         btn.setAttribute("aria-pressed", String(mode === key));
         return btn;
       }));
-    const refresh = button(agentStatsBusy ? "查询中…" : "刷新额度", () => loadAgentStats(true), "link",
-      {disabled: agentStatsBusy});
+    const refresh = createRefreshIconButton();
     const header = el("header", {class: "agent-stats-head"},
       el("h2", {}, "Agent 运行与额度"),
       el("div", {class: "agent-stats-head-actions"}, modeToggle, refresh));
@@ -290,7 +383,9 @@ function drawAgentStats() {
     } else if (eligible.length) {
       parts.push(el("ul", {
         class: mode === "compact" ? "agent-stats-compact-list" : "agent-stats-card-list",
-      }, eligible.map(agent => mode === "compact" ? renderCompactPill(agent, nowMs) : renderDetailedCard(agent, nowMs))));
+      }, eligible.map(agent => mode === "compact"
+        ? renderCompactPill(agent, nowMs, {popover: isBoard})
+        : renderDetailedCard(agent, nowMs))));
     } else {
       parts.push(el("p", {class: "agent-stats-scope"}, "暂无活动且亮绿灯的 Agent"));
     }
@@ -349,3 +444,7 @@ setInterval(() => {
 setInterval(() => {
   if (!document.hidden && ["home", "board"].includes(view)) updateAgentStatsCountdowns();
 }, 1000);
+
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape") closeAgentStatsPopover();
+});

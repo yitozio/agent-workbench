@@ -1,88 +1,92 @@
 "use strict";
 
+const cliDispatchInFlight = new Set();
+
 function cliDispatchMenu(selected) {
   return [
-    {stage: "planning", label: "用 CLI 规划…", eligible: canPlanBoardItem},
-    {stage: "execution", label: "用 CLI 执行…",
-      eligible: ({kind, item}) => kind === "task" && ["approved", "queued"].includes(columnOf(item))},
+    {stage: "planning", label: "用 CLI 规划", eligible: canPlanBoardItem},
+    {stage: "execution", label: "用 CLI 执行",
+      eligible: ({kind, item}) => kind === "task" && ["approved", "queued"].includes(columnOf(item)) && !item.waiting_on?.length},
   ].map(({stage, label, eligible}) => {
     const entries = selected.filter(eligible);
     return {label, disabled: !entries.length,
-      title: entries.length ? "" : "选中的项目待办或任务状态不适用于该阶段",
-      run: () => action(null, () => openCLIDispatch(stage, entries, selected.length - entries.length))};
+      title: entries.length ? "" : "没有状态和依赖均符合该阶段的条目",
+      children: () => loadCLIDispatchChoices(stage, entries, selected.length - entries.length)};
   });
 }
 
-async function openCLIDispatch(stage, entries, skipped) {
-  const config = await api("/settings/agent-cli");
-  const agents = config.agents.map(agent => [agent.id, agent.enabled ? agent.name : agent.name + "（未开启）"]);
-  const defaultAgent = config[stage].agent;
-  const chooser = select([["", "请选择 Agent"], ...agents], defaultAgent, {"aria-label": "Agent"});
-  for (const option of chooser.options) {
-    const info = config.agents.find(agent => agent.id === option.value);
-    if (info && !info.enabled) option.disabled = true;
-  }
-  const preview = el("div", {"aria-live": "polite"});
+async function loadCLIDispatchChoices(stage, entries, skipped) {
   const groups = new Map();
   for (const {kind, item} of entries) {
     if (!groups.has(item.project_id)) groups.set(item.project_id, {project_id: item.project_id, stage, tasks: [], todos: []});
     groups.get(item.project_id)[kind === "task" ? "tasks" : "todos"].push(item.id);
   }
-  const copy = button("复制提示词…", () => stage === "planning" ? planBoardItems(entries, null)
-    : showTaskPrompt("executor", entries.map(({item}) => item)), "outline");
-  let sequence = 0;
-  let requests = [];
-  const start = button("确认派发", event => action(event.currentTarget, async () => {
-    chooser.disabled = copy.disabled = true;
-    const results = await Promise.allSettled(requests.map(body =>
-      api("/agent-dispatch", "POST", {...body, accept_directory: true})));
-    if ($("dialog").open && preview.isConnected) {
-      preview.replaceChildren(...results.map((result, index) =>
-        el("p", {}, result.status === "fulfilled"
-          ? "已请求启动，运行编号 " + result.value.run_id
-          : (entries.find(({item}) => item.project_id === requests[index].project_id)?.item.project_name || "项目") + " · " + result.reason.message)));
-      start.remove();
-      preview.append(button("查看运行结果", () => action(null, openCLIRuns)));
-    }
-    await refreshTasks();
-  }), "primary");
-  const validate = async () => {
-    const generation = ++sequence;
-    start.disabled = true;
-    const bodies = [...groups.values()].map(body => ({...body, agent: chooser.value}));
-    if (!chooser.value) {
-      preview.replaceChildren(el("p", {}, "选择 Agent 后检查项目目录和阶段参数。"));
-      return;
-    }
-    const chosen = config.agents.find(agent => agent.id === chooser.value);
-    if (chosen && !chosen.enabled) {
-      preview.replaceChildren(el("p", {class: "alert"}, chosen.name + " 未手动开启，请先在 Agent 配置页打开开关。"));
-      return;
-    }
-    preview.replaceChildren(el("p", {}, "正在检查 CLI 和项目目录…"));
-    const results = await Promise.allSettled(bodies.map(body => api("/agent-dispatch/preview", "POST", body)));
-    if (generation !== sequence || !preview.isConnected) return;
-    requests = [];
-    let directory = false;
-    preview.replaceChildren(...results.map((result, index) => {
-      if (result.status === "rejected") return el("p", {class: "alert"}, result.reason.message);
-      const info = result.value;
-      requests.push(bodies[index]);
-      directory ||= ["directory", "unverified"].includes(info.decision.mode);
-      return el("section", {class: "agent-dispatch-preview"},
-        el("h3", {}, info.project), el("code", {}, info.cwd),
-        el("p", {}, info.agent + " · 模型 " + (info.model || "CLI 默认") + " · 深度 " + (info.effort || "CLI 默认")),
-        el("p", {}, info.decision.reason),
-        el("ul", {}, info.tasks.map(task => el("li", {}, (task.todo ? "先转为任务 · " : task.id + " · ") + task.title))));
+  const copy = {label: "复制提示词…", run: () => stage === "planning" ? planBoardItems(entries, null)
+    : showTaskPrompt("executor", entries.map(({item}) => item))};
+  try {
+    const config = await api("/settings/agent-cli");
+    const options = [config[stage], ...config[stage + "_alternatives"]];
+    const order = new Set([...options.map(option => option.agent), ...config.agents.map(agent => agent.id)]);
+    const agents = new Map(config.agents.map(agent => [agent.id, agent]));
+    const children = await Promise.all([...order].filter(id => agents.has(id)).map(async id => {
+      const agent = agents.get(id);
+      const position = options.findIndex(option => option.agent === id);
+      const option = options[position] || {};
+      const role = position === 0 ? "默认" : position > 0 ? "备选 " + position : "其他";
+      const label = [agent.name, role, option.model || "CLI 默认模型", option.effort || "CLI 默认深度"].join(" · ");
+      const reason = !agent.enabled ? "未手动开启" : agent.probe?.state !== "available"
+        ? agent.probe?.reason || "CLI 不可用" : "";
+      if (reason) return {label: label + " · " + reason, title: reason, disabled: true};
+      const bodies = [...groups.values()].map(group => ({...group, agent: id}));
+      const preview = await Promise.allSettled(bodies.map(body => api("/agent-dispatch/preview", "POST", body)));
+      const requests = [];
+      const failures = [];
+      let count = 0;
+      const directories = [];
+      preview.forEach((result, index) => {
+        if (result.status === "rejected") {
+          failures.push(result.reason.message);
+          return;
+        }
+        const info = result.value;
+        const opensDirectory = ["directory", "unverified"].includes(info.decision.mode);
+        if (opensDirectory) directories.push(info.cwd);
+        count += info.tasks.length;
+        requests.push({body: {...bodies[index], accept_directory: opensDirectory, preview_token: info.preview_token},
+          name: info.project});
+      });
+      const details = failures.join("；");
+      const directoryLabel = directories.length ? " · 在项目目录新开 CLI：" + directories.join("、") : "";
+      return {
+        label: label + " · " + count + " 项" + directoryLabel + (details ? " · " + details : ""),
+        title: details,
+        disabled: !requests.length,
+        run: () => action(null, () => dispatchCLIProjects(requests, skipped + entries.length - count)),
+      };
     }));
-    start.textContent = directory ? "确认在项目目录新开 CLI" : "确认派发";
-    start.disabled = requests.length !== groups.size;
-  };
-  chooser.addEventListener("change", validate);
-  dialog(stage === "planning" ? "CLI 规划" : "CLI 执行",
-    field("Agent", chooser), skipped ? el("p", {}, "已跳过 " + skipped + " 项不适用条目") : null,
-    preview, el("div", {class: "form-actions"}, button("取消", () => $("dialog").close()), copy, start));
-  await validate();
+    return [...children, "-", copy];
+  } catch (error) {
+    return [{label: error.message, disabled: true}, "-", copy];
+  }
+}
+
+async function dispatchCLIProjects(requests, skipped) {
+  const keys = requests.map(({body}) => body.project_id + ":" + body.stage);
+  if (keys.some(key => cliDispatchInFlight.has(key))) {
+    toast("所选项目已有派发请求处理中", "warning");
+    return;
+  }
+  keys.forEach(key => cliDispatchInFlight.add(key));
+  try {
+    const results = await Promise.allSettled(requests.map(({body}) => api("/agent-dispatch", "POST", body)));
+    const failures = results.flatMap((result, index) => result.status === "rejected"
+      ? [requests[index].name + "：" + result.reason.message] : []);
+    toast("已启动 " + (results.length - failures.length) + " 个项目 · 跳过 " + skipped + " 项" +
+      (failures.length ? " · " + failures.join("；") : ""), failures.length ? "warning" : "info");
+    await refreshTasks();
+  } finally {
+    keys.forEach(key => cliDispatchInFlight.delete(key));
+  }
 }
 
 async function openCLIRuns() {

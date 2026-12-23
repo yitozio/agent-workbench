@@ -376,11 +376,13 @@ button.state-picker {
   background: rgba(248, 248, 250, .95); backdrop-filter: saturate(180%) blur(24px); -webkit-backdrop-filter: saturate(180%) blur(24px);
   box-shadow: 0 12px 36px rgba(0, 0, 0, .2), 0 0 0 .5px rgba(0, 0, 0, .12); display: grid; animation: menu-in .12s ease-out; }
 @keyframes menu-in { from { opacity: 0; transform: scale(.97); } to { opacity: 1; transform: none; } }
+.context-menu:focus { outline: none; }
 .context-menu button { display: flex; align-items: center; gap: 6px; width: 100%; border: 0; background: none; text-align: left; padding: 6px 10px; border-radius: 7px; font-size: 13.5px; color: var(--ink); cursor: default; }
-.context-menu button:not(:disabled):hover, .context-menu:not(:has(button:not(:disabled):hover)) button:focus-visible { background: var(--brand); color: #fff; }
+.context-menu button:not(:disabled):hover, .context-menu button:not(:disabled):focus-visible { background: var(--brand); color: #fff; }
 .context-menu button.submenu-open:not(:hover) { background: rgba(10, 132, 255, .14); color: var(--brand); }
 .context-submenu-arrow { margin-left: auto; padding-left: 10px; font-size: 14px; line-height: 1; opacity: .65; }
 .context-menu button:not(:disabled):hover .context-submenu-arrow { opacity: 1; }
+.context-submenu .context-menu-label { overflow-wrap: anywhere; min-width: 0; }
 .context-submenu { z-index: 201; max-width: min(320px, calc(100vw - 16px)); }
 .context-menu button:focus-visible { outline: 2px solid var(--brand); outline-offset: -2px; }
 .context-menu button:disabled { color: rgba(60, 60, 67, .35); opacity: 1; }
@@ -415,8 +417,9 @@ button.state-picker {
 .board-group.dragging { opacity: .45; }
 .board-group.drop-before { box-shadow: 0 -3px 0 0 var(--accent, #0a84ff); border-radius: 4px; }
 .board-group.drop-after { box-shadow: 0 3px 0 0 var(--accent, #0a84ff); border-radius: 4px; }
-h3.board-group-title { cursor: pointer; }
-h3.board-group-title .board-item-group-toggle { font-size: inherit; }
+h3.board-group-title { cursor: default; }
+h3.board-group-title .board-item-group-toggle { font-size: inherit; min-width: 22px; min-height: 22px; justify-content: center; border-radius: 6px; cursor: pointer; }
+h3.board-group-title .board-item-group-toggle:hover { background: rgba(10, 132, 255, .1); }
 .board-item-group.board-group-title { margin: 0; cursor: pointer; }
 .board-group-title .group-handle { padding-right: 2px; }
 .board-group-title:hover .group-handle { opacity: 1; }

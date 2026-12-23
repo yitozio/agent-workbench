@@ -22,8 +22,10 @@ def wait_run(client, run_id, result):
     pytest.fail("CLI did not exit")
 
 
-@pytest.mark.parametrize("git_project", [False, True])
-def test_dispatch_lifecycle(tmp_path, monkeypatch, git_project):
+@pytest.mark.parametrize(("git_project", "selected"), [
+    (False, ""), (True, ""), (False, "claude"), (False, "antigravity"),
+])
+def test_dispatch_lifecycle(tmp_path, monkeypatch, git_project, selected):
     home = tmp_path / "home"
     home.mkdir()
     directory = tmp_path / "projects" / "项目 测试"
@@ -33,7 +35,14 @@ def test_dispatch_lifecycle(tmp_path, monkeypatch, git_project):
     (home / "config.json").write_text(
         json.dumps({"project_sources": [{"path": str(directory.parent), "label": "fixture"}],
                     "agent_cli": {"planning": {"agent": "codex", "model": "gpt-5.4", "effort": "high"},
-                                  "execution": {"agent": "codex", "model": "gpt-5.4", "effort": "low"}}}),
+                                  "execution": {"agent": "codex", "model": "gpt-5.4", "effort": "low"},
+                                  "planning_alternatives": [
+                                      {"agent": "claude", "model": "sonnet", "effort": "medium"},
+                                      {"agent": "antigravity", "model": "gemini", "effort": "low"},
+                                  ],
+                                  "execution_alternatives": [
+                                      {"agent": "claude", "model": "haiku", "effort": "high"},
+                                  ]}}),
         encoding="utf-8",
     )
     mode = tmp_path / "mode"
@@ -48,7 +57,7 @@ def test_dispatch_lifecycle(tmp_path, monkeypatch, git_project):
         "if mode == 'failed': sys.exit(3)\n"
         "if mode != 'unknown':\n"
         "    print(json.dumps({'type':'thread.started','thread_id':'fixture-session'}))\n"
-        "    print(json.dumps({'type':'turn.completed'}))\n",
+        "    print(json.dumps({'type':'result' if '--print' in sys.argv else 'turn.completed','session_id':'fixture-session','event':'result','result':{'status':'SUCCESS','conversation_id':'fixture-session'}}))\n",
         encoding="utf-8",
     )
     command = agent_dispatch.CLIAdapter.command
@@ -64,21 +73,38 @@ def test_dispatch_lifecycle(tmp_path, monkeypatch, git_project):
         return [argv[0], str(script), str(mode), str(output), *argv[1:]], payload
 
     monkeypatch.setattr(agent_dispatch.CLIAdapter, "command", fake)
+    agent_id = selected or "codex"
     with TestClient(create_app(home=home)) as client:
-        assert client.post("/api/settings/agent-cli/codex/enable").json()["agent"]["enabled"] is True
+        loaded = client.get("/api/settings/agent-cli").json()
+        assert [choice["agent"] for choice in loaded["planning_alternatives"]] == ["claude", "antigravity"]
+        assert loaded["execution_alternatives"][0]["model"] == "haiku"
+        assert client.post(f"/api/settings/agent-cli/{agent_id}/enable").json()["agent"]["enabled"] is True
         project = client.get("/api/projects").json()["projects"][0]
         endpoint = "/api/projects/" + project["id"]
         task = client.post(endpoint + "/tasks", json={"title": "中文任务 $ &", "status": "todo"}).json()
         request = {"project_id": project["id"], "stage": "planning", "tasks": [task["id"]]}
+        if selected:
+            request["agent"] = selected
         card = Path(task["file"])
         original = card.read_bytes()
         preview = client.post("/api/agent-dispatch/preview", json=request)
         assert preview.status_code == 200, preview.text
+        model, effort = {"codex": ("gpt-5.4", "high"), "claude": ("sonnet", "medium"),
+                         "antigravity": ("gemini", "low")}[agent_id]
+        assert (preview.json()["model"], preview.json()["effort"]) == (model, effort)
         assert preview.json()["decision"]["mode"] == "directory"
         assert card.read_bytes() == original
         assert not output.exists()
         assert client.post("/api/agent-dispatch", json=request).status_code == 400
         request["accept_directory"] = True
+        token = preview.json()["preview_token"]
+        assert client.post("/api/agent-dispatch", json={**request, "preview_token": "stale"}).status_code == 400
+        assert client.post(f"/api/settings/agent-cli/{agent_id}/disable").status_code == 200
+        assert client.post("/api/agent-dispatch", json={**request, "preview_token": token}).status_code == 400
+        assert card.read_bytes() == original
+        assert not output.exists()
+        assert client.post(f"/api/settings/agent-cli/{agent_id}/enable").status_code == 200
+        request["preview_token"] = token
 
         launch = agent_dispatch.CLIAdapter.launch
 
@@ -101,14 +127,21 @@ def test_dispatch_lifecycle(tmp_path, monkeypatch, git_project):
         duplicate = client.post("/api/agent-dispatch", json=request)
         assert duplicate.status_code == 400
         completed = wait_run(client, run_id, "completed")
+        assert completed["agent"] == agent_id
         assert completed["session"] == "fixture-session"
         assert b"status: planning" in card.read_bytes()
         cwd, args, prompt = json.loads(output.read_text(encoding="utf-8"))
         assert agent_dispatch.canonical(cwd) == agent_dispatch.canonical(directory)
-        assert args == ["exec", "--json", "--skip-git-repo-check", "-c",
-                        'model_reasoning_effort="high"', "--model", "gpt-5.4", "-"]
+        assert args[args.index("--model") + 1] == model
+        if not selected:
+            assert args == ["exec", "--json", "--skip-git-repo-check", "-c",
+                            'model_reasoning_effort="high"', "--model", "gpt-5.4", "-"]
+        else:
+            assert args[args.index("--effort") + 1] == effort
+            return
         assert task["id"] in prompt and "中文任务 $ &" in prompt and "\n\n" in prompt
 
+        request["preview_token"] = client.post("/api/agent-dispatch/preview", json=request).json()["preview_token"]
         mode.write_text("wait", encoding="utf-8")
         stopped = client.post("/api/agent-dispatch", json=request).json()["run_id"]
         assert client.post("/api/settings/agent-cli/codex/disable").json()["agent"]["enabled"] is False

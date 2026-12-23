@@ -81,6 +81,13 @@ def test_settings_persist_and_reject_invalid_input(tmp_path):
         "planning": {"agent": "claude", "model": "sonnet", "effort": "low"},
         "execution": {"agent": "codex", "model": "gpt-5.4", "effort": "high"},
     }
+    payload["planning_alternatives"] = [
+        {"agent": "codex", "model": "gpt-5.4", "effort": "medium"},
+        {"agent": "antigravity", "model": "gemini", "effort": "low"},
+    ]
+    payload["execution_alternatives"] = [
+        {"agent": "claude", "model": "haiku", "effort": "high"},
+    ]
     with TestClient(create_app(home=home)) as client:
         assert client.put(endpoint, json=payload).status_code == 200
         for invalid in (
@@ -97,6 +104,8 @@ def test_settings_persist_and_reject_invalid_input(tmp_path):
         saved = response.json()
         assert saved["planning"] == payload["planning"]
         assert saved["execution"] == payload["execution"]
+        assert saved["planning_alternatives"] == payload["planning_alternatives"]
+        assert saved["execution_alternatives"] == payload["execution_alternatives"]
         assert "custom-test" in saved["missing"]
         assert {item["id"] for item in saved["agents"]} == {*agent_cli.BUILTINS, "custom-test"}
         assert all(item["enabled"] is False and item["probe"]["state"] == "off" for item in saved["agents"])

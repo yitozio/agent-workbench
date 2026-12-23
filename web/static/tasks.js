@@ -929,7 +929,9 @@ function showContextMenu(event, items, host = document.body) {
       if (hasSubmenu && !item.disabled) {
         const openSub = ({focusFirst = false} = {}) => {
           if (activeTrigger === btn && activeSubmenu) {
-            if (focusFirst) activeSubmenu.querySelector("button:not([disabled])")?.focus({preventScroll: true});
+            if (focusFirst) {
+              (activeSubmenu.querySelector("button:not([disabled])") || activeSubmenu).focus();
+            }
             return;
           }
           closeSubmenu();
@@ -938,16 +940,21 @@ function showContextMenu(event, items, host = document.body) {
           btn.classList.add("submenu-open");
           const resolved = typeof item.children === "function" ? item.children() : item.children;
           if (resolved && typeof resolved.then === "function") {
-            const sub = buildMenu([{label: "正在读取项目…", disabled: true}], menu, btn);
+            const sub = buildMenu([{label: "正在读取…", disabled: true}], menu, btn);
             activeSubmenu = sub;
             host.append(sub);
             positionSubmenu(sub, btn.getBoundingClientRect());
-            resolved.then(loaded => {
+            if (focusFirst) sub.focus({preventScroll: true});
+            const renderLoaded = loaded => {
               if (activeSubmenu !== sub || !sub.isConnected) return;
-              sub.replaceChildren(...buildMenu(loaded, menu, btn).children);
-              positionSubmenu(sub, btn.getBoundingClientRect());
-              if (focusFirst) sub.querySelector("button:not([disabled])")?.focus({preventScroll: true});
-            });
+              const ownsFocus = sub.contains(document.activeElement);
+              const replacement = buildMenu(loaded, menu, btn);
+              sub.replaceWith(replacement);
+              activeSubmenu = replacement;
+              positionSubmenu(replacement, btn.getBoundingClientRect());
+              if (ownsFocus) (replacement.querySelector("button:not([disabled])") || replacement).focus();
+            };
+            resolved.then(renderLoaded, error => renderLoaded([{label: error.message, disabled: true}]));
             return;
           }
           const sub = buildMenu(resolved, menu, btn);
@@ -956,24 +963,37 @@ function showContextMenu(event, items, host = document.body) {
           positionSubmenu(sub, btn.getBoundingClientRect());
           if (focusFirst) sub.querySelector("button:not([disabled])")?.focus({preventScroll: true});
         };
-        btn.addEventListener("pointerenter", e => { if (e.pointerType !== "touch") openSub(); });
+        btn.addEventListener("pointerenter", e => {
+          if (e.pointerType === "touch") return;
+          if (document.activeElement !== menu && menu.contains(document.activeElement)) menu.focus({preventScroll: true});
+          openSub();
+        });
         btn.addEventListener("click", e => { e.stopPropagation(); openSub({focusFirst: e.detail === 0}); });
       } else {
-        btn.addEventListener("pointerenter", e => { if (e.pointerType !== "touch") closeSubmenu(); });
+        btn.addEventListener("pointerenter", e => {
+          if (e.pointerType === "touch") return;
+          if (document.activeElement !== menu && menu.contains(document.activeElement)) menu.focus({preventScroll: true});
+          closeSubmenu();
+        });
         btn.addEventListener("click", () => { if (!item.disabled && item.run) { closeContextMenu(); item.run(); } });
       }
       return btn;
     });
     menu.append(...renderItems(entries));
+    menu.addEventListener("pointermove", e => {
+      if (e.pointerType !== "touch" && document.activeElement !== menu && menu.contains(document.activeElement)) {
+        menu.focus({preventScroll: true});
+      }
+    });
     menu.addEventListener("keydown", e => {
       const enabled = [...menu.querySelectorAll("button:not([disabled])")];
       const idx = enabled.indexOf(document.activeElement);
       if (e.key === "ArrowDown") {
         e.preventDefault();
-        enabled[(idx + 1) % enabled.length]?.focus({preventScroll: true});
+        enabled[(idx + 1) % enabled.length]?.focus();
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
-        enabled[(idx - 1 + enabled.length) % enabled.length]?.focus({preventScroll: true});
+        enabled[idx < 0 ? enabled.length - 1 : (idx - 1 + enabled.length) % enabled.length]?.focus();
       } else if (e.key === "ArrowRight") {
         const focused = document.activeElement;
         if (focused?.getAttribute("aria-haspopup") === "menu") {
@@ -1003,7 +1023,7 @@ function showContextMenu(event, items, host = document.body) {
   const {width, height} = menu.getBoundingClientRect();
   menu.style.left = Math.max(8, Math.min(event.clientX, innerWidth - width - 8)) + "px";
   menu.style.top = Math.max(8, Math.min(event.clientY, innerHeight - height - 8)) + "px";
-  menu.querySelector("button:not([disabled])")?.focus({preventScroll: true});
+  menu.focus({preventScroll: true});
 }
 addEventListener("pointerdown", event => { if (!event.target.closest(".context-menu")) closeContextMenu(); }, true);
 addEventListener("keydown", event => { if (event.key === "Escape") closeContextMenu(); });

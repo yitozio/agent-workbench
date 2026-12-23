@@ -16,7 +16,7 @@
 .agent-cli-stages { display: grid; gap: 10px; padding: 8px 12px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); align-items: start; }
 .agent-cli-head, .agent-cli-row {
   display: grid;
-  grid-template-columns: 36px minmax(110px, 0.9fr) minmax(180px, 2fr) 170px;
+  grid-template-columns: 36px minmax(110px, 0.9fr) minmax(180px, 2fr) 196px;
   gap: 10px;
   align-items: center;
 }
@@ -93,12 +93,18 @@
 }
 .agent-cli-row-actions { display: flex; gap: 6px; align-items: center; justify-content: flex-end; }
 .agent-cli-row-actions button:not(.agent-cli-switch) { padding: 4px 10px; font-size: 12px; border-radius: 999px; }
-.agent-cli-active-btn {
+.agent-cli-settings .agent-cli-active-select {
+  width: auto;
+  min-width: 76px;
+  padding: 3px 8px;
+  font-size: 12px;
+  border-radius: 999px;
   border: 1px solid var(--line);
   background: var(--surface, #f2f2f7);
   color: var(--muted);
+  cursor: pointer;
 }
-.agent-cli-active-btn.is-active {
+.agent-cli-settings .agent-cli-active-select.is-active {
   background: rgba(34, 131, 69, 0.08);
   color: #228345;
   border-color: rgba(34, 131, 69, 0.35);
@@ -149,3 +155,29 @@
   .agent-cli-path { grid-column: 1 / -1; }
   .agent-cli-stage-grid { grid-template-columns: 1fr; }
 }
+
+.agent-cli-stage-buttons { display: flex; flex-wrap: wrap; gap: 6px; }
+.agent-cli-stage-option { min-width: 0; max-width: 100%; }
+.agent-cli-stage-trigger { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.agent-cli-stage-trigger[aria-expanded="true"] { border-color: var(--brand); }
+.agent-cli-stage-popup {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  box-sizing: border-box;
+  width: min(420px, calc(100vw - 16px));
+  max-height: calc(100dvh - 16px);
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 12px;
+  background: var(--surface, white);
+  color: var(--ink);
+  box-shadow: 0 12px 36px rgba(0, 0, 0, .2);
+  overflow-wrap: anywhere;
+}
+.agent-cli-stage-popup:popover-open { display: grid; gap: 10px; }
+.agent-cli-stage-popup .agent-cli-stage-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.agent-cli-stage-popup .agent-cli-stage-check { display: flex; align-items: center; gap: 6px; }
+.agent-cli-stage-check input { width: auto; }
+.agent-cli-stage-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }

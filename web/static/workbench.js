@@ -2155,17 +2155,16 @@ function renderBoard() {
     if (grouping !== "source") return list;
     const toggle = () => setProjectGroupsCollapsed("source", [key], !collapsed);
     const section = el("section", {class: "board-group"},
-      el("h3", {class: "board-group-title", onclick: event => {
-        if (!event.target.closest("button, .group-handle")) toggle();
-      }, oncontextmenu: event => showContextMenu(event, [
+      el("h3", {class: "board-group-title", oncontextmenu: event => showContextMenu(event, [
         ...groupCollapseMenu("source", collapseKeys),
         ...(!group.path || group === groups[0] ? [] : [{label: "上移这一组", run: () => moveGroup(groups, group, -1)}]),
         ...(!group.path || group === groups.at(-1) ? [] : [{label: "下移这一组", run: () => moveGroup(groups, group, 1)}]),
         ...(layout.group_order?.length ? [{label: "恢复默认分组顺序", run: () => saveLayout({group_order: []})}] : []),
       ])},
         group.path ? projectGroupHandle() : null,
-        button([collapsed ? "▸" : "▾", group.label], toggle, "board-item-group-toggle",
-          {"aria-expanded": String(!collapsed)}),
+        button(collapsed ? "▸" : "▾", toggle, "board-item-group-toggle",
+          {"aria-expanded": String(!collapsed), "aria-label": (collapsed ? "展开 " : "折叠 ") + group.label}),
+        el("span", {class: "board-group-label"}, group.label),
         el("span", {class: "board-group-path"}, group.path),
         el("span", {class: "board-group-count"}, group.cards.length + " 个")), list);
     if (group.path) bindGroupDrag(section, group, groups, entry => entry.path,

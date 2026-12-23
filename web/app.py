@@ -467,6 +467,7 @@ class CLIDispatch(BaseModel, extra="forbid"):
     tasks: list[str] = Field(default_factory=list, max_length=50)
     todos: list[int] = Field(default_factory=list, max_length=50)
     accept_directory: bool = False
+    preview_token: str = Field(default="", max_length=64)
 
 
 class ProjectOpen(BaseModel, extra="forbid"):
@@ -1331,9 +1332,12 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
     def put_agent_cli_settings(body: dict):
         try:
             checked = agent_cli.Settings.model_validate(body)
+            checked.validate_references()
         except ValidationError as error:
             messages = [issue["msg"] for issue in error.errors(include_input=False)]
             raise HTTPException(status_code=422, detail="；".join(messages)) from None
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from None
         old_agents = cli_settings().catalog()
         registry.write_config("agent_cli", checked.model_dump())
         cli_runtime.sync_settings(old_agents, checked.catalog())
@@ -1937,7 +1941,7 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
             raise ValueError("请选择可用的 Agent")
         if not cli_runtime.is_enabled(agent.id):
             raise ValueError(f"{agent.name} 未手动开启，请先在 Agent 配置页打开开关")
-        stage = defaults if defaults.agent == agent.id else agent_cli.Stage(agent=agent.id)
+        stage = config.stage_choice(body.stage, agent.id)
         ids = list(dict.fromkeys(body.tasks))
         todos = list(dict.fromkeys(body.todos))
         if not (ids or todos) or (todos and body.stage != "planning"):
@@ -1968,6 +1972,11 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
                 "model": stage.model, "effort": stage.effort, "decision": decision,
                 "tasks": [{"id": task["id"], "title": task["title"]} for task in tasks] +
                          [{"id": key, "title": pending[key]["title"], "todo": True} for key in todos]}
+        snapshot = [cwd, agent.id, agent.executable, stage.model, stage.effort, decision["mode"],
+                    decision.get("workspace"), decision.get("session"),
+                    [(task["id"], task["status"], task.get("updated")) for task in tasks],
+                    [(key, pending[key]["title"], pending[key].get("notes")) for key in todos]]
+        info["preview_token"] = hashlib.sha256(json.dumps(snapshot, ensure_ascii=False).encode()).hexdigest()
         return info, project, adapter, ids, todos, pending, builder, prompt_body
 
     def cli_resume_instruction(project, ids, stage):
@@ -1986,6 +1995,8 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
     def start_agent_dispatch(body: CLIDispatch):
         with lock, TASK_CHANGES:
             info, project, adapter, ids, todos, pending, builder, prompt_body = cli_dispatch_preview(body)
+            if body.preview_token and body.preview_token != info["preview_token"]:
+                raise ValueError("项目目录、CLI 配置或任务已变化，请重新打开派发菜单")
             decision = info["decision"]
             if decision["mode"] in {"directory", "unverified"} and not body.accept_directory:
                 raise ValueError("请确认在正确目录新开 CLI")
