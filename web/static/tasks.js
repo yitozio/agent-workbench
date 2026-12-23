@@ -649,10 +649,45 @@ function openTaskFeedbackEditor(task, entry = null) {
   editor.focus();
 }
 
-function taskFeedbackSection(task) {
+function formatTaskStamp(raw) {
+  if (!raw) return "";
+  const text = String(raw).trim();
+  const match = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})/.exec(text);
+  return match ? match[1] + " " + match[2] : text.replace("T", " ");
+}
+function formatShortStamp(raw) {
+  const full = formatTaskStamp(raw);
+  if (!full) return "";
+  const match = /^\d{4}-(\d{2}-\d{2}) (\d{2}:\d{2})/.exec(full);
+  return match ? match[2] : full;
+}
+function taskDomPrefix(task) {
+  return "tp-" + (task.project_id + "-" + task.id).replace(/[^a-zA-Z0-9_-]/g, "_");
+}
+function parseBlockMeta(text) {
+  if (!text) return {time: "", actor: ""};
+  const timeMatch = /(?:^|\n)[-*+ ]*(?:时间[：:]\s*)?(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})?)/.exec(text);
+  const actorMatch = /(?:[（(]|\s|^)(?:操作者|执行者|规划者)[：:]\s*([^）)\n]+)/.exec(text);
+  return {time: timeMatch ? timeMatch[1] : "", actor: actorMatch ? actorMatch[1].trim() : ""};
+}
+
+function taskFeedbackSection(task, idPrefix = taskDomPrefix(task)) {
   const entries = task.feedback_entries || [];
   const legacy = task.feedback_unparsed ?? (entries.length ? "" : task.sections["审核意见"]);
-  if (!entries.length && !legacy && !task.feedback_editable) return null;
+  const hasContent = entries.length > 0 || Boolean(legacy);
+  if (!hasContent && !task.feedback_editable) return null;
+
+  const sectionId = idPrefix + "-feedback";
+  if (!hasContent && task.feedback_editable) {
+    return el("section", {id: sectionId, class: "task-section task-feedback task-feedback-empty scroll-target user-surface"},
+      el("div", {class: "task-feedback-bar"},
+        el("span", {class: "task-role-label user-text"},
+          el("i", {class: "task-role-dot user-dot", "aria-hidden": "true"}),
+          "审核意见"),
+        el("span", {class: "task-feedback-none muted"}, "暂无")),
+      button("编辑", () => openTaskFeedbackEditor(task, null), "plain task-feedback-edit-btn"));
+  }
+
   const rows = entries.map(entry => {
     const edit = () => openTaskFeedbackEditor(task, entry);
     const content = taskMarkdown(entry.text, task);
@@ -660,7 +695,7 @@ function taskFeedbackSection(task) {
       button("编辑", edit, "plain"),
       button("删除", event => deleteTaskFeedback(task, entry, event.currentTarget), "plain task-feedback-delete")) : null;
     const header = el("div", {class: "task-feedback-header"},
-      el("span", {class: "todo-meta"}, entry.prefix), controls);
+      el("span", {class: "todo-meta task-mono"}, entry.prefix), controls);
     const row = el("li", {class: "task-feedback-entry"}, header, content);
     if (task.feedback_editable) {
       content.addEventListener("dblclick", event => {
@@ -676,9 +711,41 @@ function taskFeedbackSection(task) {
     }
     return row;
   });
-  return el("section", {class: "task-section task-feedback"}, el("h3", {}, "审核意见"),
-    legacy ? taskMarkdown(legacy, task) : null, rows.length ? el("ul", {}, rows) : null,
-    task.feedback_editable ? button("补充审核意见", () => openTaskFeedbackEditor(task), "outline") : null);
+  return el("section", {id: sectionId, class: "task-section task-feedback scroll-target user-surface"},
+    el("div", {class: "task-feedback-head"},
+      el("span", {class: "task-role-label user-text"},
+        el("i", {class: "task-role-dot user-dot", "aria-hidden": "true"}),
+        "审核意见"),
+      !entries.length && task.feedback_editable
+        ? button("编辑", () => openTaskFeedbackEditor(task, null), "plain task-feedback-edit-btn") : null),
+    legacy ? taskMarkdown(legacy, task) : null,
+    rows.length ? el("ul", {}, rows) : null);
+}
+
+function taskBlockCard(text, {title, time = "", actor = "", id = "", task}) {
+  if (!text) return null;
+  const parsed = parseBlockMeta(text);
+  const stamp = time || parsed.time;
+  const who = actor || parsed.actor;
+  const metaText = [formatTaskStamp(stamp), who].filter(Boolean).join(" · ");
+  return el("section", {id: id || null, class: "task-section task-block-card scroll-target error-surface"},
+    el("div", {class: "task-role-head"},
+      el("span", {class: "task-role-label error-text"},
+        el("i", {class: "task-role-dot error-dot", "aria-hidden": "true"}),
+        title),
+      metaText ? el("time", {class: "task-role-time task-mono", datetime: stamp || null, title: stamp || null}, metaText) : null),
+    el("div", {class: "task-block-body"}, taskMarkdown(text, task)));
+}
+
+function taskPinnedBlockSection(task, idPrefix = taskDomPrefix(task)) {
+  if (task.status !== "blocked") return null;
+  const text = task.sections["阻塞"];
+  if (!text) return null;
+  return taskBlockCard(text, {
+    title: "当前阻塞 · 需人工介入",
+    id: idPrefix + "-block",
+    task,
+  });
 }
 
 function copyTaskNumber(task) {
@@ -729,141 +796,446 @@ function taskRoundDelivery(text) {
   return Object.fromEntries(Object.entries(sections).map(([key, lines]) => [key, lines.join("\n").trim()]));
 }
 
-function taskRounds(task) {
-  if (!task.rounds?.length) return null;
-  const part = (label, text, empty) => el("section", {}, el("h4", {}, label),
-    text ? taskMarkdown(text, task) : el("p", {class: "task-empty"}, empty));
-  return el("section", {class: "task-section task-rounds", "aria-label": "任务轮次"},
-    task.rounds.map((round, index) => {
-      const delivery = taskRoundDelivery(round.result);
-      const criteria = round.criteria ? el("details", {}, el("summary", {}, "计划验收标准"),
-        taskMarkdown(round.criteria, task)) : null;
-      return el("details", {open: index === 0, class: "task-section task-round"},
-        el("summary", {}, "第 " + round.index + " 轮 · " + (round.time?.replace("T", " ") || "时间未记录")),
-        part(round.index === 1 ? "用户原话" : "用户退回", round.request, "未留下可确认的原话"),
-        round.background ? part("补充说明", round.background) : null,
-        part("理解", round.plan, "本轮尚无规划回应"),
-        part("目标", round.goal, "本轮没有新增目标"),
-        part("执行", delivery.execution || (!round.result ? round.execution : ""), "本轮尚无明确执行记录"),
-        part("执行结果", [delivery.outcome, round.block].filter(Boolean).join("\n\n"), "本轮尚无交付结果"),
-        part("如何验收", delivery.acceptance, round.criteria ? "本轮尚无实际验收指引，见计划标准" : "待补充"),
-        criteria);
-    }));
+function taskRounds(task, idPrefix = taskDomPrefix(task)) {
+  if (!task.rounds?.length) return {node: null, groups: []};
+  const groups = [];
+  const subSection = (label, content) => el("div", {class: "task-ai-sub"},
+    el("h4", {class: "task-ai-sub-title"}, label),
+    typeof content === "string" ? taskMarkdown(content, task) : content);
+
+  const roundNodes = task.rounds.map((round, idx) => {
+    const isLatest = idx === 0;
+    const rid = idPrefix + "-r" + round.index;
+    const navItems = [];
+    const delivery = taskRoundDelivery(round.result);
+    const execText = delivery.execution || (!round.result ? round.execution : "");
+    const outcomeText = delivery.outcome;
+    const acceptanceText = delivery.acceptance;
+    const hasPlanContent = Boolean(round.goal || round.criteria || round.plan);
+    const hasExecContent = Boolean(execText || outcomeText || acceptanceText);
+
+    const divider = el("div", {id: rid, class: "task-round-divider scroll-target"},
+      el("span", {class: "task-round-divider-line", "aria-hidden": "true"}),
+      el("span", {class: "task-round-divider-pill"},
+        "第 " + round.index + " 轮" + (round.time ? " · " + formatTaskStamp(round.time) : "")),
+      el("span", {class: "task-round-divider-line", "aria-hidden": "true"}));
+
+    const parts = [];
+
+    // User bubble (Blue theme, right-aligned)
+    if (round.request || round.background) {
+      const userId = rid + "-user";
+      const label = round.index === 1 ? "我 · 需求说明" : "我 · 退回意见";
+      navItems.push({id: userId, label: round.index === 1 ? "需求说明" : "退回意见", dot: "user-dot"});
+      const bubble = el("div", {class: "task-user-bubble user-surface"},
+        el("div", {class: "task-role-head"},
+          el("span", {class: "task-user-badge"}, label),
+          round.time ? el("time", {class: "task-role-time user-time task-mono", datetime: round.time, title: round.time},
+            formatTaskStamp(round.time)) : null),
+        round.request ? taskMarkdown(round.request, task) : null,
+        round.background ? el("div", {class: "task-user-extra"},
+          el("span", {class: "task-user-extra-label"}, "补充说明："),
+          taskMarkdown(round.background, task)) : null);
+      parts.push(el("section", {id: userId, class: "task-section task-user-bubble-wrap scroll-target"}, bubble));
+    }
+
+    // Planner card (Neutral gray/white)
+    if (hasPlanContent) {
+      const planId = rid + "-plan";
+      navItems.push({id: planId, label: "规划方案", dot: "ai-dot"});
+      const subs = [];
+      if (round.plan) subs.push(subSection("规划回应", round.plan));
+      if (round.goal) subs.push(subSection("目标", round.goal));
+      if (round.criteria) subs.push(subSection("计划验收标准", round.criteria));
+      parts.push(el("section", {id: planId, class: "task-section task-ai-card scroll-target"},
+        el("div", {class: "task-ai-head"},
+          el("span", {class: "task-role-label"},
+            el("i", {class: "task-role-dot ai-dot", "aria-hidden": "true"}),
+            "规划方案",
+            task.author ? el("span", {class: "muted"}, " · " + task.author) : null),
+          round.plan_time ? el("time", {class: "task-role-time task-mono", datetime: round.plan_time, title: round.plan_time},
+            formatTaskStamp(round.plan_time)) : null),
+        el("div", {class: "task-ai-body"}, subs)));
+    } else if (isLatest && ["todo", "planning"].includes(task.status)) {
+      const waitId = rid + "-plan";
+      navItems.push({id: waitId, label: "规划回应", dot: "ai-dot"});
+      parts.push(el("section", {id: waitId, class: "task-section task-ai-wait scroll-target"},
+        el("span", {class: "task-role-label muted"},
+          el("i", {class: "task-role-dot ai-dot", "aria-hidden": "true"}),
+          task.status === "planning" ? "规划者正在处理本轮修改…" : "等待规划者回应…"),
+        el("span", {class: "task-mono muted"}, taskLabels[task.status] || "")));
+    }
+
+    // Executor card (Neutral gray/white)
+    if (hasExecContent) {
+      const execId = rid + "-exec";
+      navItems.push({id: execId, label: "执行与结果", dot: "ai-dot-exec"});
+      const subs = [];
+      if (execText) subs.push(subSection("做了什么", execText));
+      if (outcomeText) subs.push(subSection("执行结果", outcomeText));
+      if (acceptanceText) subs.push(subSection("如何验收", acceptanceText));
+      parts.push(el("section", {id: execId, class: "task-section task-ai-card scroll-target"},
+        el("div", {class: "task-ai-head"},
+          el("span", {class: "task-role-label"},
+            el("i", {class: "task-role-dot ai-dot-exec", "aria-hidden": "true"}),
+            "执行与结果",
+            task.executor ? el("span", {class: "muted"}, " · " + task.executor) : null),
+          round.exec_time ? el("time", {class: "task-role-time task-mono", datetime: round.exec_time, title: round.exec_time},
+            formatTaskStamp(round.exec_time)) : null),
+        el("div", {class: "task-ai-body"}, subs)));
+    }
+
+    // Historical block card inside this round (only if not duplicated as pinned current block)
+    const isCurrentPinnedBlock = isLatest && task.status === "blocked" && Boolean(task.sections["阻塞"]) && round.block === task.sections["阻塞"];
+    if (round.block && !isCurrentPinnedBlock) {
+      const blockId = rid + "-block";
+      navItems.push({id: blockId, label: "阻塞原因", dot: "error-dot"});
+      parts.push(taskBlockCard(round.block, {
+        title: "阻塞原因",
+        time: round.block_time || "",
+        actor: round.block_actor || "",
+        id: blockId,
+        task,
+      }));
+    }
+
+    const shortTime = formatShortStamp(round.time);
+    groups.push({
+      title: "第 " + round.index + " 轮" + (shortTime ? " · " + shortTime : ""),
+      titleId: rid,
+      items: navItems,
+    });
+    return el("div", {class: "task-round"}, divider, ...parts);
+  });
+
+  return {
+    node: el("div", {class: "task-rounds", "aria-label": "任务轮次"}, roundNodes),
+    groups,
+  };
 }
 
-function taskTimeline(task) {
+function taskTimeline(task, idPrefix = taskDomPrefix(task)) {
   const items = task.timeline?.dated.filter(entry => entry.source === "工作台");
-  return items?.length ? el("details", {class: "task-section task-timeline"},
-    el("summary", {}, "状态操作"), el("ol", {}, items.map(entry => el("li", {},
-      el("time", {datetime: entry.time}, entry.time.replace("T", " ")), " · ", entry.title)))) : null;
+  return items?.length ? el("section", {id: idPrefix + "-timeline", class: "task-section task-timeline task-appendix-card scroll-target"},
+    el("h3", {class: "task-appendix-title"}, "状态操作"),
+    el("ol", {}, items.map(entry => el("li", {},
+      el("time", {class: "task-mono muted", datetime: entry.time, title: entry.time}, formatTaskStamp(entry.time)),
+      " · ", entry.title)))) : null;
+}
+
+function splitTaskActions(task) {
+  const all = taskNextActions(task);
+  const danger = all.filter(item => item.kind === "danger");
+  const nonDanger = all.filter(item => item.kind !== "danger");
+  const preferredByStatus = {
+    blocked: ["approve", "approveCopy", "reject", "edit"],
+    draft: ["approve", "approveCopy", "reject", "edit"],
+    todo: ["unreject", "plan", "edit", "approve"],
+  };
+  const preferred = preferredByStatus[task.status];
+  let primary, secondary;
+  if (preferred) {
+    primary = preferred.map(name => nonDanger.find(item => item.name === name)).filter(Boolean);
+    const primaryNames = new Set(primary.map(item => item.name));
+    secondary = nonDanger.filter(item => !primaryNames.has(item.name));
+  } else {
+    primary = nonDanger.slice(0, 4);
+    secondary = nonDanger.slice(4);
+  }
+  return {primary, secondary, danger};
+}
+
+function makeTaskActionButton(task, item, extraClass = "") {
+  const styleClass = item.name === "repeatPlan" && planningFeedbackChanged.has(taskKey(task))
+    ? "primary task-feedback-recopy"
+    : item.kind === "primary" ? "primary" : item.kind === "danger" ? "outline task-danger-action" : "outline";
+  return button(item.label, event => {
+    event.stopPropagation();
+    runNextTaskAction(task, item, event.currentTarget);
+  }, ("task-btn-xs " + styleClass + " " + extraClass).trim(), {title: item.title});
+}
+
+function jumpToTaskSection(panel, id) {
+  const target = panel.querySelector("#" + CSS.escape(id));
+  if (!target) return;
+  target.scrollIntoView({behavior: "smooth", block: "start"});
+  target.classList.remove("flash-highlight");
+  void target.offsetWidth;
+  target.classList.add("flash-highlight");
+  setActiveTaskNav(panel, id);
+}
+
+function setActiveTaskNav(panel, id) {
+  panel.querySelectorAll("[data-nav-target]").forEach(btn => {
+    btn.classList.toggle("active", btn.dataset.navTarget === id);
+  });
+}
+
+function renderTaskNav(groups, panel) {
+  const flat = groups.flatMap(g => g.items.map(it => ({
+    ...it,
+    short: g.title && g.title.startsWith("第 ") ? g.title.split(" · ")[0] + "·" + it.label : it.label,
+  })));
+  const desktopGroups = groups.map(g => el("div", {class: "task-toc-group"},
+    g.title ? (g.titleId
+      ? el("button", {type: "button", class: "task-toc-group-label task-toc-group-btn",
+        onclick: event => { event.stopPropagation(); jumpToTaskSection(panel, g.titleId); }}, g.title)
+      : el("div", {class: "task-toc-group-label"}, g.title)) : null,
+    el("div", {class: "task-toc-items"}, g.items.map((it, i) =>
+      el("button", {type: "button", class: "task-toc-item" + (flat[0]?.id === it.id ? " active" : ""),
+        "data-nav-target": it.id,
+        onclick: event => { event.stopPropagation(); jumpToTaskSection(panel, it.id); }},
+      el("i", {class: "task-role-dot " + it.dot, "aria-hidden": "true"}),
+      el("span", {}, it.label))))));
+
+  const rail = el("aside", {class: "task-nav-rail", "aria-label": "内容导航"},
+    el("div", {class: "task-nav-inner"},
+      el("div", {class: "task-toc-title"}, "内容导航"),
+      el("nav", {class: "task-toc-nav"}, desktopGroups)));
+
+  const mobileBar = el("div", {class: "task-mobile-toc", "aria-label": "快速跳转"},
+    flat.map(it => el("button", {type: "button",
+      class: "task-mobile-toc-btn" + (flat[0]?.id === it.id ? " active" : ""),
+      "data-nav-target": it.id,
+      onclick: event => { event.stopPropagation(); jumpToTaskSection(panel, it.id); }},
+    el("i", {class: "task-role-dot " + it.dot, "aria-hidden": "true"}),
+    el("span", {}, it.short))));
+
+  return {rail, mobileBar};
+}
+
+function attachTaskScrollSpy(panel) {
+  if (panel._tocObserver) {
+    panel._tocObserver.disconnect();
+    panel._tocObserver = null;
+  }
+  const setup = () => {
+    if (!panel.isConnected || typeof IntersectionObserver === "undefined") return;
+    const targets = panel.querySelectorAll(".task-main-content section[id]");
+    if (!targets.length) return;
+    const observer = new IntersectionObserver(entries => {
+      const visible = entries.filter(e => e.isIntersecting)
+        .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
+      if (visible.length) setActiveTaskNav(panel, visible[0].target.id);
+    }, {rootMargin: "-18% 0px -65% 0px", threshold: 0.01});
+    targets.forEach(t => observer.observe(t));
+    panel._tocObserver = observer;
+  };
+  queueMicrotask(setup);
 }
 
 function taskPanel(task, redraw, {withTitle = false} = {}) {
   const editing = wb.editing;
   const editMode = editing.mode === "edit" && task.editable && !task.archived;
+  const active = editMode || Boolean(editing.feedback);
+  const idPrefix = taskDomPrefix(task);
   const uploads = editMode ? (editing.imageUploads ??= new Set()) : null;
-  const heading = withTitle ? el("header", {class: "task-panel-head"}, taskPill(task.status),
-    task.archived ? taskPill("archived") : null,
-    editMode ? inlineTitleInput("任务标题") : el("h3", {}, task.title), el("span", {class: "todo-meta"}, taskDispatchMarker(task))) : null;
-  const depends = editMode ? el("label", {class: "task-depends-input"}, "依赖",
-    editorInput("depends", {placeholder: "任务编号（可选）", "aria-label": "依赖"})) : null;
-  const simpleEdit = editMode && task.status === "todo";
-  const meta = el("div", {class: "task-meta"}, el("span", {class: "task-number-group"}, taskNumber(task, true)), withTitle ? el("span", {}, task.project_name) : null,
-    task.author ? el("span", {}, "规划：" + task.author) : null,
-    task.executor ? el("span", {}, "执行：" + task.executor) : null,
-    editMode ? (simpleEdit ? null : depends) : task.depends ? el("span", {}, "依赖：" + task.depends) : null);
-  const record = task.sections["执行记录"];
-  const recordSection = record ? el("details", {class: "task-section task-execution-record"},
-    el("summary", {}, "执行记录"), taskMarkdown(record, task)) : null;
-  const core = new Map([["目标", "goal"], ["完成标准", "criteria"], ["说明", "notes"]]);
-  const shown = [...[...core.keys()].map(name => [name, task.sections[name] || ""]),
-    ...Object.entries(task.sections).filter(([name, text]) => text && !["执行总结", "阻塞", "执行记录", "审核意见"].includes(name) && !core.has(name))];
-  const sections = editMode ? shown.map(([name, text]) => {
-    const content = editMode && core.has(name)
-      ? editorInput(core.get(name), {class: "task-section-input", "aria-label": name}, true)
-      : text ? taskMarkdown(text, task) : el("p", {class: "task-empty"}, task.editable ? "未填写，双击这里或点「编辑」补充" : "未填写");
-    if (content.matches("textarea")) {
-      content.rows = 1;
-      attachImageInput(content, {kind: "task", projectId: task.project_id, id: task.id, uploads, currentControl: () => {
-        if (wb.editing !== editing || editing.mode !== "edit") return null;
-        return content.isConnected ? content : document.querySelector('.task-section-input[aria-label="' + name + '"]');
-      }});
-    }
-    return el("section", {class: "task-section"}, el("h3", {}, name === "说明" ? "描述" : name),
-      content, editMode && name === "说明" ? el("small", {}, "可用三级标题「用户原话」「规划回应」区分内容。") : null);
-  }) : [];
-  const body = simpleEdit ? [sections[2], taskPlanningFields([sections[0], sections[1], depends],
-    Boolean(editing.values.goal || editing.values.criteria || editing.values.depends)), ...sections.slice(3)] :
-    [sections[2], ...sections.slice(0, 2), ...sections.slice(3)];
-  const dismissFeedback = () => {
-    Object.assign(editing, {feedback: null, dirty: false});
-    editing.values.feedback = "";
-    redraw();
-  };
-  let actions;
-  if (editing.feedback) {
-    const feedback = editing.feedback;
-    const {name, label} = feedback;
-    const feedbackUploads = feedback.imageUploads ??= new Set();
-    const text = editorInput("feedback", {class: "task-feedback-input", "data-focus": "", placeholder: name === "reject" ? "写给规划者的修改意见（可选）" : "请填写重新打开的原因",
-      "aria-label": name === "reject" ? "退回意见" : "重新打开意见"}, true);
-    attachFeedbackImages(text, [{task, name}], feedbackUploads, () => {
-      if (wb.editing !== editing || editing.feedback !== feedback) return null;
-      return text.isConnected ? text : document.querySelector(".task-feedback-input");
-    });
-    const confirm = button("确认" + label, event => {
-      if (feedbackUploads.size) return toast("请等图片上传完成后再提交", "warning");
-      if (name === "reopen" && !editing.values.feedback?.trim()) return toast("请写明重新打开的原因", "warning");
-      action(event.currentTarget, async () => {
-        const saved = await changeTask(task, name, () => api("/tasks/action", "POST", {project_id: task.project_id,
-          task_id: task.id, action: name, feedback: editing.values.feedback}));
-        if (wb.editing === editing && editing.feedback === feedback) {
-          Object.assign(editing, {feedback: null, dirty: false, mode: "view"});
-          editing.values.feedback = "";
-          renderWorkbench();
-        }
-        returnToast(task.id + (name === "reject" ? " 已回到待规划" : " 已回到待确认"), [{...task, ...saved}]);
+
+  // Edit mode & feedback-input mode preserve single-column form interaction
+  if (active) {
+    const heading = withTitle ? el("header", {class: "task-panel-head"}, taskPill(task.status),
+      task.archived ? taskPill("archived") : null,
+      editMode ? inlineTitleInput("任务标题") : el("h3", {}, task.title),
+      el("span", {class: "todo-meta"}, taskDispatchMarker(task))) : null;
+    const depends = editMode ? el("label", {class: "task-depends-input"}, "依赖",
+      editorInput("depends", {placeholder: "任务编号（可选）", "aria-label": "依赖"})) : null;
+    const simpleEdit = editMode && task.status === "todo";
+    const meta = el("div", {class: "task-meta"}, el("span", {class: "task-number-group"}, taskNumber(task, true)),
+      withTitle ? el("span", {}, task.project_name) : null,
+      task.author ? el("span", {}, "规划：" + task.author) : null,
+      task.executor ? el("span", {}, "执行：" + task.executor) : null,
+      editMode ? (simpleEdit ? null : depends) : task.depends ? el("span", {}, "依赖：" + task.depends) : null);
+    const core = new Map([["目标", "goal"], ["完成标准", "criteria"], ["说明", "notes"]]);
+    const shown = [...[...core.keys()].map(name => [name, task.sections[name] || ""]),
+      ...Object.entries(task.sections).filter(([name, text]) => text && !["执行总结", "阻塞", "执行记录", "审核意见"].includes(name) && !core.has(name))];
+    const sections = editMode ? shown.map(([name, text]) => {
+      const content = editMode && core.has(name)
+        ? editorInput(core.get(name), {class: "task-section-input", "aria-label": name}, true)
+        : text ? taskMarkdown(text, task) : el("p", {class: "task-empty"}, task.editable ? "未填写，双击这里或点「编辑」补充" : "未填写");
+      if (content.matches("textarea")) {
+        content.rows = 1;
+        attachImageInput(content, {kind: "task", projectId: task.project_id, id: task.id, uploads, currentControl: () => {
+          if (wb.editing !== editing || editing.mode !== "edit") return null;
+          return content.isConnected ? content : document.querySelector('.task-section-input[aria-label="' + name + '"]');
+        }});
+      }
+      return el("section", {class: "task-section"}, el("h3", {}, name === "说明" ? "描述" : name),
+        content, editMode && name === "说明" ? el("small", {}, "可用三级标题「用户原话」「规划回应」区分内容。") : null);
+    }) : [];
+    const body = simpleEdit ? [sections[2], taskPlanningFields([sections[0], sections[1], depends],
+      Boolean(editing.values.goal || editing.values.criteria || editing.values.depends)), ...sections.slice(3)] :
+      [sections[2], ...sections.slice(0, 2), ...sections.slice(3)];
+    const dismissFeedback = () => {
+      Object.assign(editing, {feedback: null, dirty: false});
+      editing.values.feedback = "";
+      redraw();
+    };
+    let actions;
+    if (editing.feedback) {
+      const feedback = editing.feedback;
+      const {name, label} = feedback;
+      const feedbackUploads = feedback.imageUploads ??= new Set();
+      const text = editorInput("feedback", {class: "task-feedback-input", "data-focus": "",
+        placeholder: name === "reject" ? "写给规划者的修改意见（可选）" : "请填写重新打开的原因",
+        "aria-label": name === "reject" ? "退回意见" : "重新打开意见"}, true);
+      attachFeedbackImages(text, [{task, name}], feedbackUploads, () => {
+        if (wb.editing !== editing || editing.feedback !== feedback) return null;
+        return text.isConnected ? text : document.querySelector(".task-feedback-input");
       });
-    }, "primary", {"data-save": "", title: saveHint("确认" + label)});
-    actions = [field(name === "reject" ? "退回意见（可选）" : "重新打开意见", text), el("div", {class: "form-actions"},
-      button("取消" + label, dismissFeedback, "outline", {"data-cancel": ""}),
-      confirm)];
-  } else if (editMode) {
-    const save = button("保存", event => action(event.currentTarget, async () => {
-      if (uploads.size) return toast("请等图片上传完成后再保存", "warning");
-      const {title, goal, criteria, notes, depends} = wb.editing.values;
-      const saved = await api("/tasks/edit", "POST", {project_id: task.project_id, task_id: task.id, title, goal, criteria, notes, depends});
-      await showSavedBoardItem(taskEditorValues(saved));
-    }), "primary", {"data-save": "", title: saveHint()});
-    actions = el("div", {class: "form-actions task-panel-actions"},
-      button("取消", () => leaveEditMode(), "outline", {"data-cancel": ""}), save);
-  } else {
-    const controls = taskActions(task);
-    const calendarActions = task.status === "done" ? calendarRecordMenu(calendarSourceKey(task, "task")) : [];
-    actions = el("div", {class: "form-actions task-panel-actions"},
-      ...calendarActions.map(entry => button(entry.label, entry.run, "outline")),
-      controls.filter(control => !control.classList.contains("task-danger-action")),
-      el("span", {class: "spacer"}),
-      button("收起", () => closeEditor(), "outline", {"data-cancel": "", title: "也可以再次单击或按 Esc"}),
-      controls.filter(control => control.classList.contains("task-danger-action")));
+      const confirm = button("确认" + label, event => {
+        if (feedbackUploads.size) return toast("请等图片上传完成后再提交", "warning");
+        if (name === "reopen" && !editing.values.feedback?.trim()) return toast("请写明重新打开的原因", "warning");
+        action(event.currentTarget, async () => {
+          const saved = await changeTask(task, name, () => api("/tasks/action", "POST", {project_id: task.project_id,
+            task_id: task.id, action: name, feedback: editing.values.feedback}));
+          if (wb.editing === editing && editing.feedback === feedback) {
+            Object.assign(editing, {feedback: null, dirty: false, mode: "view"});
+            editing.values.feedback = "";
+            renderWorkbench();
+          }
+          returnToast(task.id + (name === "reject" ? " 已回到待规划" : " 已回到待确认"), [{...task, ...saved}]);
+        });
+      }, "primary", {"data-save": "", title: saveHint("确认" + label)});
+      actions = [field(name === "reject" ? "退回意见（可选）" : "重新打开意见", text), el("div", {class: "form-actions"},
+        button("取消" + label, dismissFeedback, "outline", {"data-cancel": ""}),
+        confirm)];
+    } else {
+      const save = button("保存", event => action(event.currentTarget, async () => {
+        if (uploads.size) return toast("请等图片上传完成后再保存", "warning");
+        const {title, goal, criteria, notes, depends} = wb.editing.values;
+        const saved = await api("/tasks/edit", "POST", {project_id: task.project_id, task_id: task.id, title, goal, criteria, notes, depends});
+        await showSavedBoardItem(taskEditorValues(saved));
+      }), "primary", {"data-save": "", title: saveHint()});
+      actions = el("div", {class: "form-actions task-panel-actions"},
+        button("取消", () => leaveEditMode(), "outline", {"data-cancel": ""}), save);
+    }
+    const panel = el("div", {class: "board-editor task-panel editing", "data-editor": "", tabindex: "-1"},
+      heading, actions, meta, editMode ? body : taskRounds(task, idPrefix).node,
+      el("p", {class: "open-path"}, task.file));
+    panel.addEventListener("keydown", async event => {
+      if (event.key !== "Escape" || event.isComposing) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!editing.feedback) return closeEditor();
+      if (!editing.dirty || await confirmDiscard()) dismissFeedback();
+    });
+    panel.addEventListener("contextmenu", event => event.stopPropagation());
+    panel.addEventListener("dblclick", event => event.stopPropagation());
+    return panel;
   }
-  const active = editMode || editing.feedback;
-  const panel = el("div", {class: "board-editor task-panel" + (active ? " editing" : ""), ...(active ? {"data-editor": ""} : {}),
-    tabindex: "-1"}, heading, actions, meta, editMode ? body : taskRounds(task),
-    editMode ? null : taskTimeline(task),
-    el("details", {class: "task-section task-original-records"}, el("summary", {}, "原始记录与审核意见"),
-      taskFeedbackSection(task), recordSection),
-    el("p", {class: "open-path"}, task.file));
-  panel.addEventListener("keydown", async event => {
+
+  // View mode: Scheme C (Compact sticky header, full-height sticky left nav, 3-tone role cards, zero collapse)
+  const {primary, secondary, danger} = splitTaskActions(task);
+  const repository = reviewRepositoryAction(task);
+  const calendarActions = task.status === "done" ? calendarRecordMenu(calendarSourceKey(task, "task")) : [];
+  const moreMenuItems = [
+    ...secondary.map(item => ({
+      label: item.label,
+      icon: item.icon || null,
+      title: item.title || null,
+      run: () => runNextTaskAction(task, item),
+    })),
+    ...(repository ? [{label: repository.label, title: repository.title, run: () => repository.run(null)}] : []),
+    ...calendarActions.map(entry => ({label: entry.label, run: () => entry.run()})),
+    ...(canRemoveDependencies(task) ? [{label: "解除依赖", run: () => removeDependencies(task)}] : []),
+  ];
+  const moreBtn = moreMenuItems.length ? button("更多 ▾", event => {
+    event.stopPropagation();
+    const rect = event.currentTarget.getBoundingClientRect();
+    showContextMenu({clientX: rect.left, clientY: rect.bottom + 4, preventDefault() {}}, moreMenuItems);
+  }, "task-btn-xs outline task-more-btn", {"aria-haspopup": "menu"}) : null;
+
+  const stickyHead = el("header", {class: "task-sticky-head", title: "右键打开任务菜单"},
+    el("div", {class: "task-sticky-top"},
+      el("div", {class: "task-sticky-title-group"},
+        taskPill(task.status),
+        task.archived ? taskPill("archived") : null,
+        el("h3", {class: "task-sticky-title"}, task.title),
+        el("span", {class: "task-number-group task-sticky-id"}, taskNumber(task, true))),
+      el("div", {class: "task-sticky-right"},
+        el("span", {class: "task-sticky-hint muted"}, "右键标题栏可打开菜单"),
+        button("收起", event => { event.stopPropagation(); closeEditor(); }, "task-btn-xs outline task-close-btn",
+          {"data-cancel": "", title: "也可以再次单击或按 Esc"}),
+        ...danger.map(item => makeTaskActionButton(task, item)))),
+    el("div", {class: "form-actions task-panel-actions task-sticky-actions"},
+      task.status === "in-progress" ? el("span", {class: "task-status-note muted"}, "AI 正在处理") : null,
+      task.review_delivery && task.status === "review" && !task.archived
+        ? el("span", {class: "task-status-note task-mono muted"}, "交付：" + task.review_delivery.branch + "@" + task.review_delivery.commit) : null,
+      repository ? button(repository.label, event => { event.stopPropagation(); repository.run(event.currentTarget); },
+        "task-btn-xs outline", {title: repository.title}) : null,
+      ...primary.map(item => makeTaskActionButton(task, item)),
+      moreBtn));
+  stickyHead.addEventListener("contextmenu", event => {
+    if (event.target.closest(".task-number")) return;
+    event.stopPropagation();
+    taskMenu(event, task);
+  });
+
+  // Top-pinned feedback & current block
+  const feedbackNode = taskFeedbackSection(task, idPrefix);
+  const blockNode = taskPinnedBlockSection(task, idPrefix);
+  const roundsResult = taskRounds(task, idPrefix);
+  const timelineNode = taskTimeline(task, idPrefix);
+  const recordText = task.sections["执行记录"];
+  const recordNode = recordText ? el("section", {id: idPrefix + "-records", class: "task-section task-execution-record task-appendix-card scroll-target"},
+    el("h3", {class: "task-appendix-title"}, "执行记录"),
+    taskMarkdown(recordText, task),
+    el("p", {class: "open-path task-mono"}, task.file))
+    : el("p", {class: "open-path task-mono"}, task.file);
+
+  const appendixItems = [];
+  if (timelineNode) appendixItems.push({id: idPrefix + "-timeline", label: "状态操作", dot: "ai-dot"});
+  if (recordText) appendixItems.push({id: idPrefix + "-records", label: "执行记录", dot: "ai-dot"});
+
+  const topItems = [];
+  if (feedbackNode) topItems.push({id: idPrefix + "-feedback", label: "审核意见", dot: "user-dot"});
+  if (blockNode) topItems.push({id: idPrefix + "-block", label: "当前阻塞", dot: "error-dot"});
+
+  const navGroups = [
+    ...(topItems.length ? [{title: null, items: topItems}] : []),
+    ...roundsResult.groups,
+    ...(appendixItems.length ? [{title: "记录与附录", items: appendixItems}] : []),
+  ];
+
+  const metaStrip = el("div", {class: "task-meta task-meta-strip"},
+    withTitle ? el("span", {}, task.project_name) : null,
+    task.author ? el("span", {}, "规划：", el("strong", {}, task.author)) : null,
+    task.executor ? el("span", {}, "执行：", el("strong", {}, task.executor)) : null,
+    task.depends ? el("span", {}, "依赖：", el("strong", {}, task.depends)) : null,
+    taskDispatchMarker(task) ? el("span", {class: "muted"}, taskDispatchMarker(task)) : null,
+    task.created ? el("span", {class: "task-meta-created task-mono muted"}, "创建于 " + formatTaskStamp(task.created)) : null);
+
+  const appendixWrap = el("div", {class: "task-appendix"},
+    appendixItems.length ? el("div", {class: "task-round-divider"},
+      el("span", {class: "task-round-divider-line", "aria-hidden": "true"}),
+      el("span", {class: "task-round-divider-pill"}, "记录与附录"),
+      el("span", {class: "task-round-divider-line", "aria-hidden": "true"})) : null,
+    timelineNode,
+    recordNode);
+
+  const panel = el("div", {class: "board-editor task-panel task-panel-v2" + (withTitle ? " task-panel-standalone" : ""), tabindex: "-1"});
+  const {rail, mobileBar} = renderTaskNav(navGroups, panel);
+
+  const mainContent = el("div", {class: "task-main-content"},
+    feedbackNode,
+    blockNode,
+    roundsResult.node,
+    appendixWrap);
+
+  const contentCol = el("div", {class: "task-content-col"}, metaStrip, mainContent);
+  const twoCol = el("div", {class: "task-two-col"}, navGroups.length ? rail : null, contentCol);
+
+  panel.append(stickyHead, navGroups.length ? mobileBar : "", twoCol);
+  panel.addEventListener("keydown", event => {
     if (event.key !== "Escape" || event.isComposing) return;
     event.preventDefault();
     event.stopPropagation();
-    if (!editing.feedback) return closeEditor();
-    if (!editing.dirty || await confirmDiscard()) dismissFeedback();
+    closeEditor();
   });
   panel.addEventListener("contextmenu", event => event.stopPropagation());
-  if (!active && task.editable && !task.archived) editOnDouble(panel, () => editTask(task));
+  if (task.editable && !task.archived) editOnDouble(panel, () => editTask(task));
   else panel.addEventListener("dblclick", event => event.stopPropagation());
+  attachTaskScrollSpy(panel);
   return panel;
 }
 function taskEditorValues(task) {

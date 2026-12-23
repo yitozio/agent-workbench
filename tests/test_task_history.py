@@ -127,3 +127,53 @@ def test_legacy_quoted_return_is_not_the_initial_request():
                 + round_snapshot("2026-12-19T17:44+08:00", second, snapshot)}
     rounds = round_history({}, repeated)
     assert [row["request"] for row in rounds[:2]] == [second, second]
+
+
+def test_round_history_extracts_role_times_and_block_actor(tmp_path, monkeypatch):
+    project = {"path": str(tmp_path), "name": "测试"}
+    minute = 0
+
+    def stamp():
+        return f"2026-12-19T10:{minute:02}+08:00"
+
+    monkeypatch.setattr(tasks, "stamp", stamp)
+    monkeypatch.setattr(tasks, "after_review_switch", lambda *args: None)
+    task = tasks.create_task(project, "时间测试", notes="### 用户原话\n\n需求说明", status="todo")
+    path = Path(task["file"])
+
+    def edit(status, section, value):
+        raw = tasks.set_field(path.read_text(encoding="utf-8"), "status", status)
+        raw = tasks.replace_section(raw, section, value)
+        tasks.write_atomic(path, raw)
+
+    def change(action, next_minute, feedback=""):
+        nonlocal minute
+        minute = next_minute
+        return tasks.change_status(project, task["id"], action, feedback)
+
+    change("plan", 5)
+    edit("draft", "说明", "### 用户原话\n\n需求说明\n\n### 规划回应\n\n第一轮方案")
+    change("approve", 10)
+    change("dispatch", 12)
+    edit("blocked", "执行总结", "- 做了什么：尝试执行")
+    edit("blocked", "执行记录", "- 2026-12-19T10:15+08:00（执行者：codex）：记录进度")
+    edit("blocked", "阻塞", "- 时间：2026-12-19T10:20+08:00（执行者：codex）\n- 原因：缺少环境")
+
+    latest = tasks.read_task(path)
+    r1 = latest["rounds"][0]
+    assert r1["plan_time"] == "2026-12-19T10:10+08:00"
+    assert r1["exec_time"] == "2026-12-19T10:20+08:00"
+    assert r1["block_time"] == "2026-12-19T10:20+08:00"
+    assert r1["block_actor"] == "codex"
+
+    # Reject into round 2 and verify empty times on the brand-new round.
+    change("reject", 30, "退回补做")
+    after_reject = tasks.read_task(path)
+    r2, prev_r1 = after_reject["rounds"]
+    assert r2["plan_time"] == ""
+    assert r2["exec_time"] == ""
+    assert r2["block_time"] == ""
+    assert r2["block_actor"] == ""
+    assert prev_r1["plan_time"] == "2026-12-19T10:10+08:00"
+    assert prev_r1["block_time"] == "2026-12-19T10:20+08:00"
+    assert prev_r1["block_actor"] == "codex"

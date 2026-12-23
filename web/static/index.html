@@ -229,7 +229,6 @@
         <section id="todo-view" aria-label="待办清单" hidden>
           <p class="outlook-missing" hidden>未配置 Outlook，见 README『连接 Outlook』。本地日程和待办照常可用。</p>
           <p class="todo-selection-hint">单击查看，Ctrl/⌘ 点选、Shift 连选，拖动可框选，Alt 拖动选择文字。</p>
-          <div id="todo-selection" class="board-selection" hidden></div>
           <ul id="todo-items" class="todo-items">
             <li id="todo-pager" class="todo-pager" hidden></li>
           </ul>
@@ -273,6 +272,7 @@
     </footer>
   </main>
   <div id="board-selection" class="board-selection" role="toolbar" aria-label="所选事项的批量操作" hidden></div>
+  <div id="todo-selection" class="board-selection" role="toolbar" aria-label="所选待办的批量操作" hidden></div>
 
   <dialog id="dialog" aria-labelledby="dialog-title">
     <div class="dialog-head"><h2 id="dialog-title"></h2><button id="close-dialog" aria-label="关闭" class="icon-btn">×</button></div>

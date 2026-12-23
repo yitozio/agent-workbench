@@ -579,8 +579,12 @@ function taskRow(item, listColors, categoryColors, selectable = false) {
       categories, calendarRecordMark(recordKey),
       item.due_date ? el("time", {datetime: item.due_date, class: overdue ? "late" : ""}, due) : el("span", {}, due)));
   const inline = outlookInline(item, row, title);
+  const useModal = view === "home";
+  const openModal = () => openItem(item, state.today, {rejectImagePaste: true});
+  const expandItem = useModal ? openModal : inline.expand;
+  const editItem = useModal ? openModal : inline.edit;
   if (selectable) row.addEventListener("click", event => pickTodo(event, item.local_id));
-  onRowClick(row, inline.expand, inline.edit, view);
+  onRowClick(row, expandItem, editItem, view);
   row.addEventListener("contextmenu", event => {
     if (event.target.closest(".outlook-todo-detail, .inline-title-input")) return;
     if (selectable && view === "home" && !todoPicked.has(item.local_id)) {
@@ -592,8 +596,8 @@ function taskRow(item, listColors, categoryColors, selectable = false) {
         ({...entry, run: () => entry.managesAction ? entry.run() : action(null, entry.run)})));
     }
     showContextMenu(event, [
-      {label: "展开", run: inline.show},
-      {label: "编辑", run: inline.edit, disabled: inline.readOnly},
+      ...(useModal ? [] : [{label: "展开", run: inline.show}]),
+      {label: "编辑", run: editItem, disabled: !useModal && inline.readOnly},
       {label: "复制标题", run: () => navigator.clipboard.writeText(item.title)},
       {label: complete ? "重新打开" : "标记完成", run: () => box.click(), disabled: inline.readOnly},
       ...(!calendarRecord(recordKey) ? [{label: "安排到日历…", run: () => openScheduleTodos([item])}] : []),
@@ -612,6 +616,7 @@ function taskRow(item, listColors, categoryColors, selectable = false) {
 
 
 let todoPicked = new Set();
+let homeTodoSelectionBound = false;
 let todoAnchor;
 let todoFilteredRows = [];
 let todoVisibleRows = new Map();
@@ -660,13 +665,12 @@ function clearTodoSelection() {
 function setTodoSelection(selection) {
   todoPicked = selection;
   for (const [id, row] of todoVisibleRows) row.classList.toggle("picked", selection.has(id));
-  if (view === "home") {
-    if (selection.size) clearPicked();
-    return;
-  }
+  if (view === "home" && selection.size) clearPicked();
   const toolbar = $("todo-selection");
-  toolbar.hidden = !selection.size;
-  toolbar.replaceChildren(...(selection.size ? [
+  if (!toolbar) return;
+  const show = selection.size > 0 && (view === "todo" || (view === "home" && selection.size > 1));
+  toolbar.hidden = !show;
+  toolbar.replaceChildren(...(show ? [
     el("span", {role: "status"}, "已选 " + selection.size + " 条"),
     ...todoBatchActions().map(({label, run, disabled, managesAction}) =>
       button(label, event => managesAction ? run() : action(event.currentTarget, run), "outline", {disabled: Boolean(disabled)})),
@@ -743,7 +747,22 @@ function bindTodoSelection(list, {home = false} = {}) {
     window.addEventListener("pointerup", end);
     window.addEventListener("pointercancel", end);
   });
-  if (home) return;
+  if (home) {
+    if (!homeTodoSelectionBound) {
+      homeTodoSelectionBound = true;
+      document.addEventListener("click", event => {
+        if (view !== "home" || !todoPicked.size || $("dialog").open || $("item-dialog").open || event.defaultPrevented ||
+            event.target.closest(".home-outlook-todos, #todo-selection, button, input, select, textarea, a, label, [role=menu]")) return;
+        clearTodoSelection();
+      });
+      document.addEventListener("keydown", event => {
+        if (event.key === "Escape" && view === "home" && todoPicked.size && !$("dialog").open && !$("item-dialog").open && !event.defaultPrevented) {
+          clearTodoSelection();
+        }
+      });
+    }
+    return;
+  }
   document.addEventListener("click", event => {
     if (view !== "todo" || !todoPicked.size || $("dialog").open || event.defaultPrevented ||
         event.target.closest("#todo-items, #todo-pager, #todo-selection, button, input, select, textarea, a, label, [role=menu]")) return;

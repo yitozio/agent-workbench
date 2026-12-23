@@ -187,6 +187,30 @@ def round_history(meta, sections):
     first_request = note_parts(first_fields.get("说明", "")).get("用户原话", "")
     if legacy := legacy_return(sections, first_request, snapshots):
         snapshots.insert(0, legacy)
+    transitions = []
+    for raw in records(sections.get(HISTORY_SECTION, "")):
+        if match := TRANSITION.fullmatch(raw):
+            at, action, before, after = match.groups()
+            order = date_order(at)
+            if order is not None:
+                transitions.append((order, len(transitions), at, action, before, after))
+    transitions.sort(key=lambda item: (item[0], item[1]))
+
+    def in_window(order, start, end, exclude_reject_at_end=True):
+        if start is not None and order < start:
+            return False
+        if end is not None and (order > end if not exclude_reject_at_end else order >= end):
+            return False
+        return True
+
+    def extract_stamp_actor(text):
+        if not text:
+            return "", ""
+        stamp_match = LEADING_STAMP.search(text)
+        actor_match = ACTOR.search(text)
+        return (stamp_match[1] if stamp_match else ""), (actor_match[1].strip() if actor_match else "")
+
+    total_rounds = len(snapshots) + 1
     previous = None
     for index, current in enumerate([*(item["fields"] for item in snapshots), sections]):
         def changed(key):
@@ -209,18 +233,85 @@ def round_history(meta, sections):
         if same_request(background, earlier.get("说明", "")) or any(
                 same_request(background, item["feedback"]) for item in snapshots):
             background = ""
+        goal = changed("目标")
+        criteria = changed("完成标准")
+        result = changed("执行总结")
+        raw_exec = changed("执行记录")
+        exec_items = [item for item in records(raw_exec) if "已解除阻塞" not in item.splitlines()[0]]
+        block_text = changed("阻塞")
+
+        win_start = date_order(snapshots[index - 1]["time"]) if index else None
+        win_end = date_order(snapshots[index]["time"]) if index < len(snapshots) else None
+        win_trans = [t for t in transitions if in_window(t[0], win_start, win_end, exclude_reject_at_end=True)]
+
+        # plan_time: when planning finished (approve) or started (plan) in this round
+        plan_time = ""
+        if plan_text or goal or criteria:
+            approve_ts = [t for t in win_trans if t[3] == "approve"]
+            plan_ts = [t for t in win_trans if t[3] == "plan"]
+            if approve_ts:
+                plan_time = approve_ts[0][2]
+            elif plan_ts:
+                plan_time = plan_ts[0][2]
+
+        # block_time & block_actor
+        block_time, block_actor = "", ""
+        if block_text:
+            block_time, block_actor = extract_stamp_actor(block_text)
+            if not block_time:
+                for item in records(raw_exec):
+                    if "已解除阻塞" in item.splitlines()[0] and (restored := ARCHIVED_BLOCK.search(item)):
+                        bt, ba = extract_stamp_actor(dedent(restored["block"]))
+                        if bt:
+                            block_time = bt
+                        if not block_actor and ba:
+                            block_actor = ba
+                if not block_time:
+                    blocked_ts = [t for t in win_trans if t[5] == "blocked"]
+                    if blocked_ts:
+                        block_time = blocked_ts[-1][2]
+        elif total_rounds > 1 and index == len(snapshots) and meta.get("status") == "blocked":
+            pass
+
+        # exec_time: latest execution timestamp from records or completion/block transitions
+        exec_time = ""
+        if result or exec_items or block_text:
+            candidates = []
+            for item in exec_items:
+                first = item.splitlines()[0]
+                if m := LEADING_STAMP.match(first):
+                    if (order := date_order(m[1])) is not None:
+                        candidates.append((order, 2, m[1]))
+            for t in win_trans:
+                if t[3] in ("accept", "mark_review", "mark_done"):
+                    candidates.append((t[0], 3, t[2]))
+                elif t[3] in ("halt", "redispatch"):
+                    candidates.append((t[0], 1, t[2]))
+            if block_time and (order := date_order(block_time)) is not None:
+                candidates.append((order, 1, block_time))
+            if not candidates:
+                for t in win_trans:
+                    if t[3] == "dispatch":
+                        candidates.append((t[0], 0, t[2]))
+            if candidates:
+                candidates.sort(key=lambda c: (c[0], c[1]))
+                exec_time = candidates[-1][2]
+
         rounds.append({
             "index": index + 1,
             "time": snapshots[index - 1]["time"] if index else meta.get("created", ""),
             "request": request,
             "background": background,
-            "goal": changed("目标"),
-            "criteria": changed("完成标准"),
+            "goal": goal,
+            "criteria": criteria,
             "plan": plan_text,
-            "result": changed("执行总结"),
-            "execution": "\n".join(item for item in records(changed("执行记录"))
-                                   if "已解除阻塞" not in item.splitlines()[0]),
-            "block": changed("阻塞"),
+            "plan_time": plan_time,
+            "result": result,
+            "execution": "\n".join(exec_items),
+            "exec_time": exec_time,
+            "block": block_text,
+            "block_time": block_time,
+            "block_actor": block_actor,
         })
         previous = current
     return list(reversed(rounds))
