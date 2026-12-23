@@ -1,0 +1,32 @@
+.agent-cli-settings { max-width: 1000px; }
+.agent-cli-settings fieldset { min-width: 0; }
+.agent-cli-fields { border: 0; margin: 0; padding: 0; }
+.agent-cli-list, .agent-cli-actions, .agent-cli-stages { display: grid; gap: 12px; }
+.agent-cli-actions { display: flex; flex-wrap: wrap; }
+.agent-cli-list, .agent-cli-stages { padding: 12px; }
+.agent-cli-stages { grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); }
+.agent-cli-row {
+  display: grid;
+  grid-template-columns: minmax(100px, 1fr) minmax(180px, 2fr) minmax(160px, 1fr) auto;
+  gap: 12px;
+  align-items: center;
+}
+.agent-cli-settings label, .agent-cli-stage { display: grid; gap: 6px; }
+.agent-cli-settings input, .agent-cli-settings select { width: 100%; }
+.agent-cli-stage { border: 1px solid var(--line); border-radius: 8px; padding: 12px; }
+.agent-cli-state::before {
+  content: "";
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-inline-end: 7px;
+  border-radius: 50%;
+  background: #a17323;
+}
+.agent-cli-state[data-state="available"]::before { background: #228345; }
+.agent-cli-state:is([data-state="missing"], [data-state="signed_out"], [data-state="timeout"])::before {
+  background: #b43d38;
+}
+@media (max-width: 680px) {
+  .agent-cli-row { grid-template-columns: 1fr; padding-block: 8px; }
+}

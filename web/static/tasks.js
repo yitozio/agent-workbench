@@ -854,6 +854,7 @@ async function copyBoardTitles(selected, includeId) {
 }
 function boardTitleMenu(selected) {
   return [
+    ...cliDispatchMenu(selected),
     {label: "复制标题", run: () => copyBoardTitles(selected, false)},
     {label: "复制编号和标题", run: () => copyBoardTitles(selected, true)},
   ];

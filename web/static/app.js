@@ -5,7 +5,7 @@ const tags = {event: "日程", todo: "待办", contact: "联系人", notStarted:
   synced: "已同步", new: "新增", modified: "待推送", deleted: "待删除", conflict: "冲突",
   duplicate: "重复", error: "错误"};
 let state;
-const allViews = ["home", "board", "projects", "calendar", "todo", "contacts", "workload"];
+const allViews = ["home", "board", "projects", "calendar", "todo", "contacts", "workload", "agent-config"];
 // "#tasks" was the old Agent 任务 page; it now lives on the project board.
 if (typeof bindTableActions === "function") allViews.push("table");
 // The top tabs can be dragged into any order (saved in this browser); a page opened without
@@ -412,6 +412,7 @@ function render() {
   $("calendar-completions-panel").hidden = view !== "calendar" || ["month", "expiries"].includes(calendarMode);
   $("todo-sidebar").hidden = view !== "todo";
   $("board-sidebar").hidden = view !== "board";
+  $("agent-stats-home").hidden = view !== "home";
   $("projects-sidebar").hidden = view !== "projects";
   $("filters").hidden = workbench;
   renderQuick();

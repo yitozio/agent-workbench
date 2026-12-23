@@ -1,7 +1,7 @@
 "use strict";
 
 // Agent workbench views: today (merged agenda), project board and project registry.
-const workbenchViews = new Set(["home", "board", "projects", "workload"]);
+const workbenchViews = new Set(["home", "board", "projects", "workload", "agent-config"]);
 // key -> label, in display order; refilled from the server's configurable state list by applyStates.
 const projectStates = {active: "活动", dormant: "休眠", archived: "存档"};
 function applyStates(states) {
@@ -120,9 +120,11 @@ function activity(card) {
 }
 
 async function loadWorkbench({background = false, refresh = false} = {}) {
+  if (view === "agent-config") return loadAgentCLI();
   if (view === "workload") return loadWorkload();
   if (!workbenchViews.has(view)) return;
   const current = view;
+  if (current === "home" || current === "board") loadAgentStats();
   const tasks = [];
   if (current === "home" || current === "board") {
     tasks.push(api("/task-display-order").then(({order}) => {
@@ -205,10 +207,14 @@ async function loadWorkbench({background = false, refresh = false} = {}) {
 }
 
 function renderWorkbench() {
-  const titles = {home: "今天", board: "项目看板", projects: "项目管理", workload: "工作量"};
+  const titles = {home: "今天", board: "项目看板", projects: "项目管理", workload: "工作量", "agent-config": "Agent 配置"};
   document.title = titles[view] + " · AI Agent 工作台";
   if (view === "home") renderHome();
   else if (view === "board") renderBoard();
+  else if (view === "agent-config") {
+    $("view-summary").textContent = "";
+    renderAgentCLI();
+  }
   else if (view === "workload") {
     $("view-summary").textContent = "";
     renderWorkload();

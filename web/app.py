@@ -5,7 +5,7 @@ import re
 import traceback
 from datetime import datetime
 from os import getpid
-from workbench import calendar_records, calendar_suggest, expiries
+from workbench import agent_cli, agent_dispatch, agent_usage, calendar_records, calendar_suggest, expiries
 from workbench.workload import workload_entries, workload_range
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
@@ -22,7 +22,7 @@ from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, 
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from openpyxl.utils.exceptions import InvalidFileException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from connectors.base import ConnectorError
@@ -442,6 +442,15 @@ class ExecutorPrompt(BaseModel, extra="forbid"):
     tasks: list[TaskRef] = []
 
 
+class CLIDispatch(BaseModel, extra="forbid"):
+    project_id: str
+    stage: Literal["planning", "execution"]
+    agent: str = ""
+    tasks: list[str] = Field(default_factory=list, max_length=50)
+    todos: list[int] = Field(default_factory=list, max_length=50)
+    accept_directory: bool = False
+
+
 class ProjectOpen(BaseModel, extra="forbid"):
     app: Literal["code", "explorer"]
 
@@ -663,6 +672,8 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
         finally:
             version.stop()
 
+    cli_runs = agent_dispatch.RunStore(home / "data" / "agent-cli.sqlite3")
+    agent_quotas = agent_usage.QuotaCache()
     app = FastAPI(title="AI Agent 工作台", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(HOSTS))
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
@@ -1263,6 +1274,37 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
             return registry.rename_plan(identifier, body.name, protected=[ROOT])
         return registry.rename(identifier, body.name, protected=[ROOT])
 
+    def cli_settings():
+        return agent_cli.Settings.model_validate(registry.config().get("agent_cli", {}))
+
+    def cli_settings_response(settings):
+        agents = settings.catalog()
+        return {
+            **settings.model_dump(),
+            "agents": [agent.model_dump() for agent in agents],
+            "commands": {key: command for key, (_, command) in agent_cli.BUILTINS.items()},
+            "efforts": agent_cli.EFFORTS,
+            "missing": [agent.id for agent in agents if not agent_cli.resolve(agent)],
+        }
+
+    @app.get("/api/settings/agent-cli")
+    def get_agent_cli_settings():
+        return cli_settings_response(cli_settings())
+
+    @app.put("/api/settings/agent-cli")
+    def put_agent_cli_settings(body: dict):
+        try:
+            checked = agent_cli.Settings.model_validate(body)
+        except ValidationError as error:
+            messages = [issue["msg"] for issue in error.errors(include_input=False)]
+            raise HTTPException(status_code=422, detail="；".join(messages)) from None
+        registry.write_config("agent_cli", checked.model_dump())
+        return cli_settings_response(checked)
+
+    @app.post("/api/settings/agent-cli/probe")
+    def probe_agent_cli_settings():
+        return {"agents": [agent_cli.probe(agent, home) for agent in cli_settings().catalog()]}
+
     @app.get("/api/settings/file-manager")
     def get_file_manager():
         return {**registry.file_manager(), "candidates": file_manager_candidates()}
@@ -1728,6 +1770,9 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
 
     @app.post("/api/prompts/planner")
     def get_planner_prompt(body: PlannerPrompt):
+        return build_planner_prompt(body)
+
+    def build_planner_prompt(body, *, mutate=True):
         with TASK_CHANGES:
             extra = [project_of(identifier) for identifier in body.project_ids]
             if body.tasks is None:
@@ -1753,7 +1798,7 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
             changed = []
             try:
                 for entry in tasks:
-                    if entry["status"] != "todo":
+                    if not mutate or entry["status"] != "todo":
                         continue
                     project = project_of(entry["project_id"])
                     path = task_path(project, entry["id"])
@@ -1770,6 +1815,9 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
 
     @app.post("/api/prompts/executor")
     def get_executor_prompt(body: ExecutorPrompt):
+        return build_executor_prompt(body)
+
+    def build_executor_prompt(body, *, mutate=True):
         with TASK_CHANGES:
             refs = body.tasks or [
                 TaskRef(project_id=task["project_id"], task_id=task["id"])
@@ -1792,7 +1840,7 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
                 entry = {**task, "project_id": project["id"], "project_name": project["name"],
                          "project_path": project["path"]}
                 tasks.append(entry)
-                if task["status"] == "approved":
+                if mutate and task["status"] == "approved":
                     pending.append((project, path, entry, path.read_text(encoding="utf-8-sig")))
             changed = []
             try:
@@ -1817,6 +1865,139 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
                     write_atomic(path, original)
                 raise
             return {"prompt": prompt, "tasks": tasks, "dispatched_count": len(changed)}
+
+    def cli_dispatch_preview(body):
+        project = project_of(body.project_id)
+        cwd = agent_dispatch.canonical(project["path"])
+        if not Path(cwd).is_dir():
+            raise ValueError("项目目录不可用")
+        config = cli_settings()
+        defaults = getattr(config, body.stage)
+        agent = next((item for item in config.catalog() if item.id == (body.agent or defaults.agent)), None)
+        if agent is None:
+            raise ValueError("请选择可用的 Agent")
+        stage = defaults if defaults.agent == agent.id else agent_cli.Stage(agent=agent.id)
+        ids = list(dict.fromkeys(body.tasks))
+        todos = list(dict.fromkeys(body.todos))
+        if not (ids or todos) or (todos and body.stage != "planning"):
+            raise ValueError("请选择待规划或待执行任务")
+        cli_runs.check_busy(cwd, ids)
+        current = {task["id"]: task for task in registry.ordered_tasks(project)}
+        allowed = {"todo", "planning", "draft", "blocked"} if body.stage == "planning" else {"approved", "queued"}
+        tasks = []
+        for task_id in ids:
+            task = current.get(task_id)
+            if not task or task["status"] not in allowed or task["archived"]:
+                raise ValueError(f"{task_id} 当前状态不适用于该阶段")
+            if body.stage == "execution" and task["waiting_on"]:
+                raise ValueError(f"{task_id} 等待依赖 " + "、".join(task["waiting_on"]))
+            tasks.append(task)
+        pending = {item["id"]: item for item in read_todos(project["path"]) or []}
+        if any(item not in pending or pending[item]["status"] != "open" for item in todos):
+            raise ValueError("待办已转换、已完成或不属于此项目，请刷新")
+        refs = [TaskRef(project_id=body.project_id, task_id=item) for item in ids]
+        builder = build_planner_prompt if body.stage == "planning" else build_executor_prompt
+        prompt_body = PlannerPrompt(tasks=refs) if body.stage == "planning" else ExecutorPrompt(tasks=refs)
+        full = builder(prompt_body, mutate=False)["prompt"] if refs else ""
+        update = cli_resume_instruction(project, ids, body.stage)
+        adapter = agent_dispatch.CLIAdapter(agent, stage, body.stage)
+        adapter.check(home)
+        decision = agent_dispatch.choose_session(adapter, cwd, ids, body.stage, full, update)
+        info = {"cwd": cwd, "project": project["name"], "agent": agent.name, "agent_id": agent.id,
+                "model": stage.model, "effort": stage.effort, "decision": decision,
+                "tasks": [{"id": task["id"], "title": task["title"]} for task in tasks] +
+                         [{"id": key, "title": pending[key]["title"], "todo": True} for key in todos]}
+        return info, project, adapter, ids, todos, pending, builder, prompt_body
+
+    def cli_resume_instruction(project, ids, stage):
+        paths = "\n".join(str(task_path(project, task_id)) for task_id in ids)
+        phase = "规划，只处理当前允许规划的卡片" if stage == "planning" else "执行，只认领已派发且依赖已交付的卡片"
+        return (f"本次仅{phase}。逐张读取磁盘最新任务卡和审核意见，遵守本轮阶段规则与项目中的权限、"
+                "隔离、验证和交付要求。最新指令优先。只处理下列本轮任务卡：\n" + paths)
+
+    @app.post("/api/agent-dispatch/preview")
+    def preview_agent_dispatch(body: CLIDispatch):
+        with TASK_CHANGES:
+            info, *_ = cli_dispatch_preview(body)
+            return info
+
+    @app.post("/api/agent-dispatch")
+    def start_agent_dispatch(body: CLIDispatch):
+        with lock, TASK_CHANGES:
+            info, project, adapter, ids, todos, pending, builder, prompt_body = cli_dispatch_preview(body)
+            decision = info["decision"]
+            if decision["mode"] in {"directory", "unverified"} and not body.accept_directory:
+                raise ValueError("请确认在正确目录新开 CLI")
+            for todo_id in todos:
+                todo = pending[todo_id]
+                task = add_task(body.project_id, TaskCreate(title=todo["title"], notes=todo.get("notes", ""), from_todo=todo_id))
+                ids.append(task["id"])
+                prompt_body.tasks.append(TaskRef(project_id=body.project_id, task_id=task["id"]))
+            full = builder(prompt_body, mutate=False)["prompt"]
+            update = cli_resume_instruction(project, ids, body.stage)
+            paths = [task_path(project, task_id) for task_id in ids]
+            before = {path: path.read_bytes() for path in paths}
+            changed = {}
+
+            def prepare():
+                try:
+                    builder(prompt_body)
+                finally:
+                    for path, original in before.items():
+                        if path.is_file():
+                            current = path.read_bytes()
+                            if current != original:
+                                changed[path] = (original, current)
+
+            def rollback():
+                with TASK_CHANGES:
+                    for path, (original, dispatched) in changed.items():
+                        if path.is_file() and path.read_bytes() == dispatched:
+                            write_atomic(path, original.decode("utf-8"))
+
+            run_id = cli_runs.start(adapter, info["agent_id"], body.stage, body.project_id,
+                                    info["cwd"], ids, decision, full, update, prepare, rollback)
+            return {"run_id": run_id, "tasks": ids, "decision": decision}
+
+    @app.get("/api/agent-dispatch/runs")
+    def list_agent_dispatch_runs():
+        return {"runs": cli_runs.recent()}
+
+    @app.post("/api/agent-dispatch/runs/{run_id}/stop")
+    def stop_agent_dispatch(run_id: str):
+        cli_runs.stop(run_id)
+        return {"ok": True}
+
+    @app.post("/api/agent-dispatch/runs/{run_id}/acknowledge")
+    def acknowledge_agent_dispatch(run_id: str):
+        cli_runs.acknowledge(run_id)
+        return {"ok": True}
+
+    def cli_stats():
+        agents = {agent.id: agent for agent in cli_settings().catalog()}
+        counts = cli_runs.counts()
+        rows = []
+        for identifier in dict.fromkeys((*agents, *counts)):
+            agent = agents.get(identifier)
+            quota = agent_quotas.view(agent, home) if agent else {
+                "status": "missing", "reason": "Agent 已从配置移除", "source": None,
+                "updated": None, "windows": [],
+            }
+            rows.append({"id": identifier, "name": agent.name if agent else identifier, "quota": quota,
+                         **dict(planning=0, execution=0, unknown=0), **counts.get(identifier, {})})
+        return {"agents": rows}
+
+    @app.get("/api/agent-stats")
+    def get_cli_stats():
+        return cli_stats()
+
+    @app.post("/api/agent-stats/refresh-quota")
+    def refresh_cli_quota():
+        try:
+            agent_quotas.refresh(cli_settings().catalog(), home)
+        except agent_usage.UsageUnavailable as error:
+            raise HTTPException(status_code=409, detail=error.reason) from None
+        return cli_stats()
 
     @app.get("/api/project-todos")
     def project_todos(status: Literal["open", "done"] | None = None):

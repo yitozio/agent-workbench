@@ -17,6 +17,11 @@
   <script defer src="/static/contacts.js"></script>
   <script defer src="/static/categories.js"></script>
   <script defer src="/static/drag-scroll.js"></script>
+  <link rel="stylesheet" href="/static/agent-cli.css">
+  <script defer src="/static/agent-cli.js"></script>
+  <script defer src="/static/agent-dispatch.js"></script>
+  <link rel="stylesheet" href="/static/agent-stats.css">
+  <script defer src="/static/agent-stats.js"></script>
   <script defer src="/static/workbench.js"></script>
   <script defer src="/static/multi-filter.js"></script>
   <script defer src="/static/todo-filters.js"></script>
@@ -57,6 +62,7 @@
         <button class="nav" data-view="todo">待办</button>
         <button class="nav" data-view="contacts">联系人</button>
         <button class="nav" data-view="workload">工作量</button>
+        <button class="nav" data-view="agent-config">Agent 配置</button>
       </nav>
       <div class="top-actions">
         <span id="outlook-job-status" role="status"></span>
@@ -165,6 +171,7 @@
           </div>
           <div id="board-sidebar-body" class="view-sidebar-body">
             <div id="board-filters"></div>
+            <section id="agent-stats-board" class="agent-stats" aria-label="Agent 运行与额度"></section>
           </div>
         </div>
       </aside>
@@ -206,9 +213,11 @@
         </div>
 
         <section id="quick-capture" class="quick-capture" aria-label="快速录入" hidden></section>
+        <section id="agent-stats-home" class="agent-stats" aria-label="Agent 运行与额度" hidden></section>
         <section id="home-view" class="home-view" aria-label="今天" hidden></section>
         <section id="board-view" class="board-view" aria-label="项目看板" hidden></section>
         <section id="workload-view" aria-label="工作量" hidden></section>
+        <section id="agent-config-view" aria-label="Agent CLI 配置" hidden></section>
         <section id="projects-view" class="projects-view" aria-label="项目管理" hidden></section>
         <section id="calendar-view" aria-label="日历" hidden>
           <p class="outlook-missing" hidden>未配置 Outlook，见 README『连接 Outlook』。本地日程和待办照常可用。</p>
