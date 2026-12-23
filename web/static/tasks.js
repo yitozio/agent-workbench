@@ -96,7 +96,7 @@ function watchTasks() {
 // Mirrors TRANSITIONS in workbench/tasks.py: action → [allowed statuses, target status].
 const taskTransitions = {
   approve: [["todo", "draft", "blocked"], "approved"], withdraw: [["approved"], "draft"], plan: [["todo"], "planning"],
-  unplan: [["planning"], "todo"], dispatch: [["approved"], "queued"], redispatch: [["in-progress"], "queued"],
+  unplan: [["planning"], "todo"], dispatch: [["approved", "blocked"], "queued"], redispatch: [["in-progress"], "queued"],
   halt: [["in-progress"], "approved"], undispatch: [["queued"], "approved"],
   accept: [["review"], "done"], mark_review: [["blocked"], "review"],
   mark_done: [["blocked"], "done"], reject: [["review", "blocked", "draft"], "todo"],
@@ -221,6 +221,7 @@ async function taskAction(task, actionName, control, feedback = "") {
     if (saved.review_message) toast(saved.review_message + (saved.review_warning ? "；" + saved.review_warning : ""), saved.review_warning ? "warning" : "success");
     else if (saved.review_warning) toast(saved.review_warning, "warning");
     else if (actionName === "accept") toast(task.id + " 已审核通过", "success");
+    else if (actionName === "dispatch") toast(task.id + " 已标为已派发", "success");
     else if (actionName === "mark_review") toast(task.id + " 已标为待审核", "success");
     else if (actionName === "mark_done") toast(task.id + " 已标为已完成", "success");
     if (actionName === "unreject") toast(task.id + " 已撤销退回");
@@ -270,7 +271,7 @@ function askFeedback(task, actionName, title) {
 const taskActionLabels = {
   plan: "复制规划提示词", repeatPlan: "再次复制规划提示词", unplan: "撤回规划", approve: "批准", approveCopy: "批准并复制执行提示词", execute: "复制执行提示词",
   repeat: "再次复制执行提示词", edit: "编辑", reject: "退回重新规划", unreject: "撤销退回", withdraw: "撤回批准",
-  undispatch: "撤回派发", redispatch: "中止并重新派发", halt: "中止", accept: "审核通过", mark_review: "标为待审核", mark_done: "标为已完成", archive: "存档", unarchive: "取消存档",
+  dispatch: "标为已派发", undispatch: "撤回派发", redispatch: "中止并重新派发", halt: "中止", accept: "审核通过", mark_review: "标为待审核", mark_done: "标为已完成", archive: "存档", unarchive: "取消存档",
   reopen: "重新打开", close: "放弃", toTodo: "转回待办",
 };
 const taskActionIcons = {plan: "⧉", repeatPlan: "⧉", approve: "✓", approveCopy: "⧉", execute: "⧉", repeat: "⧉", accept: "✓✓", archive: "↓", unarchive: "↑"};
@@ -283,7 +284,7 @@ function taskNextActions(task) {
     queued: ["repeat", "undispatch", "close"],
     "in-progress": ["redispatch", "halt", "close"],
     // 标为待审核 / 标为已完成: the person finished the blocked step themselves (e.g. pushed a release).
-    blocked: ["approve", "approveCopy", "plan", "edit", "reject", "mark_review", "mark_done", "close"],
+    blocked: ["approve", "approveCopy", "plan", "edit", "reject", "dispatch", "mark_review", "mark_done", "close"],
     // 审核通过 only set the status: the delivery is already on the integration branch.
     review: ["accept", "reject"],
     done: ["archive", "reopen"],

@@ -1,7 +1,7 @@
 import json
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -227,6 +227,18 @@ def bulk(db, ids, action, value, confirmation, *, after_edit=None):
         raise ValueError("请选择要操作的条目")
     if action == "delete":
         confirm_deletion(len(ids), confirmation)
+    elif action == "set":
+        if set(value) - {"categories", "container_id", "location", "notes", "due_date"}:
+            raise ValueError("批量设置包含不支持的字段")
+        if "due_date" in value:
+            due = value["due_date"]
+            if due is not None and due != "":
+                try:
+                    if date.fromisoformat(due).isoformat() != due:
+                        raise ValueError
+                except (TypeError, ValueError):
+                    raise ValueError("截止日期须为有效的 YYYY-MM-DD 日期") from None
+            value = {**value, "due_date": due or None}
     catalog = metadata(db)
     changes = {}
     for identifier in ids:
@@ -240,11 +252,11 @@ def bulk(db, ids, action, value, confirmation, *, after_edit=None):
         if item["kind"] == "contact":
             raise ValueError("联系人批量操作仅支持删除")
         elif action == "set":
-            if set(value) - {"categories", "container_id", "location", "notes"}:
-                raise ValueError("批量设置包含不支持的字段")
+            field_kinds = {"location": "event", "due_date": "todo"}
             updates = {key: field for key, field in value.items()
-                       if key != "location" or item["kind"] == "event"}
-            edit(db, item, updates, catalog)
+                       if field_kinds.get(key, item["kind"]) == item["kind"]}
+            if updates:
+                edit(db, item, updates, catalog)
         elif action == "days":
             edit(db, item, shift(item, days=int(value)), catalog)
         elif action == "minutes" and item["kind"] == "event" and not item["all_day"]:

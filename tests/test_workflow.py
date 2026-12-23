@@ -244,6 +244,27 @@ def test_delta_import_push_and_conflicts(setup):
     assert current["status"] == "completed"
 
 
+def test_bulk_todo_due_date_and_undo(setup):
+    request, _ = setup
+    call(request, "POST", "/outlook/pull")
+    todo = add(request, "批量待办", due_date="2026-12-20")
+    event = call(request, "POST", "/items", json={
+        "kind": "event", "title": "批量日程", "container_id": "test-cal",
+        "start_at": "2026-12-20T00:00:00", "end_at": "2026-12-21T00:00:00", "all_day": True,
+    })
+    payload = {"ids": [todo["local_id"], event["local_id"]], "action": "set"}
+    invalid = request("POST", "/api/bulk", json={**payload, "value": {"due_date": "2026-02-30"}})
+    assert invalid.status_code == 400
+    assert "截止日期" in invalid.text
+    for due in ("2026-12-30", None):
+        result = call(request, "POST", "/bulk", json={**payload, "value": {"due_date": due}})
+        assert result["changed"] == 1
+        assert look(request, "批量待办")["due_date"] == due
+        assert look(request, "批量日程") == event
+    call(request, "POST", "/undo")
+    assert look(request, "批量待办")["due_date"] == "2026-12-30"
+
+
 def test_batch_preview_whitelist_confirm_and_undo(setup):
     request, mailbox = setup
     call(request, "POST", "/outlook/pull")

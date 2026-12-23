@@ -30,7 +30,7 @@ TRANSITIONS = {
     "withdraw": ({"approved"}, "draft"),
     "plan": ({"todo"}, "planning"),
     "unplan": ({"planning"}, "todo"),
-    "dispatch": ({"approved"}, "queued"),
+    "dispatch": ({"approved", "blocked"}, "queued"),
     "redispatch": ({"in-progress"}, "queued"),
     "halt": ({"in-progress"}, "approved"),
     "undispatch": ({"queued"}, "approved"),
@@ -583,7 +583,8 @@ def change_status(project, identifier, action, feedback="", *, schedule_review=N
         text, removed = re.subn(r"(?m)^## 阻塞[ \t]*\n(?:(?!^## ).*\n?)*", "", text, count=1)
         if removed and (block := task["sections"]["阻塞"]):
             operation = {"approve": "重新批准", "reject": "退回", "close": "放弃",
-                         "mark_review": "标为待审核", "mark_done": "标为已完成"}[action]
+                         "dispatch": "标为已派发", "mark_review": "标为待审核",
+                         "mark_done": "标为已完成"}[action]
             original = "\n".join(f"  {line}" if line else "" for line in block.splitlines())
             text = append_section(text, "执行记录", f"- {now} 已解除阻塞（{operation}），原阻塞说明：\n{original}")
     feedback = feedback.strip()

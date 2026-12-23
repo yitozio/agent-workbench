@@ -8,7 +8,7 @@ from workbench.tasks import change_status, create_task, executor_prompt, planner
 
 @pytest.mark.parametrize(("action", "label"), [
     ("approve", "重新批准"), ("reject", "退回"), ("close", "放弃"),
-    ("mark_review", "标为待审核"), ("mark_done", "标为已完成"),
+    ("dispatch", "标为已派发"), ("mark_review", "标为待审核"), ("mark_done", "标为已完成"),
 ])
 def test_block_section_is_archived_by_actions_and_board_drops(tmp_path, action, label):
     task = create_task({"path": tmp_path}, "阻塞测试")
@@ -25,6 +25,9 @@ def test_block_section_is_archived_by_actions_and_board_drops(tmp_path, action, 
     assert f"已解除阻塞（{label}）" in saved["sections"]["执行记录"]
     assert all(line in saved["sections"]["执行记录"] for line in block.splitlines())
     assert "审核反馈" in saved["sections"]["审核意见"]
+    if action == "dispatch":
+        assert saved["status"] == "queued" and saved["dispatched"]
+        assert "dispatch · blocked → queued" in path.read_text(encoding="utf-8")
 
 
 def test_block_prompts_and_nonblocked_transition(tmp_path):
@@ -128,3 +131,18 @@ def test_mark_actions_are_accepted_by_the_api_model():
 
     for action in ("mark_review", "mark_done"):
         assert TaskAction(project_id="p", task_id="T261209-01", action=action).action == action
+
+
+def test_blocked_dispatch_checks_non_git_project_lock(tmp_path):
+    project = {"path": tmp_path}
+    active = create_task(project, "执行中任务")
+    active_path = Path(active["file"])
+    active_path.write_text(active_path.read_text(encoding="utf-8").replace("status: draft", "status: in-progress"),
+                           encoding="utf-8")
+    blocked = create_task(project, "阻塞任务")
+    blocked_path = Path(blocked["file"])
+    blocked_path.write_text(blocked_path.read_text(encoding="utf-8").replace("status: draft", "status: blocked"),
+                            encoding="utf-8")
+    with pytest.raises(ValueError, match="同一时间只能执行一个任务"):
+        change_status(project, blocked["id"], "dispatch")
+    assert read_task(blocked_path)["status"] == "blocked"

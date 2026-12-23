@@ -642,6 +642,9 @@ function todoBatchActions() {
     {label: "移到项目待办", disabled: !movable.length,
       children: () => moveToProjectMenuChildren(selected),
       run: () => openMoveToProject(selected)},
+    ...(editable.length ? [{label: "设置截止日期…", managesAction: true, run: () => openTodoBatchDue(editable)}] : []),
+    ...(editable.some(item => item.due_date)
+      ? [{label: "清除截止日期", run: () => setTodoBatchDue(editable, null)}] : []),
     ...(pending.length ? [{label: "完成", run: () => changeStatus(pending, "complete")}] : []),
     ...(completed.length ? [{label: "取消完成", run: () => changeStatus(completed, "reopen")}] : []),
     {label: "更多批量操作…", run: () => openBulk(selected), disabled: !editable.length},

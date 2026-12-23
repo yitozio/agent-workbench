@@ -1520,8 +1520,9 @@ function projectCard(card, items) {
 }
 
 const manualTaskActions = [
-  ["approve", "批准"], ["unplan", "撤回规划"], ["undispatch", "撤回派发"], ["withdraw", "撤回批准"], ["accept", "审核通过"], ["mark_review", "标为待审核"], ["mark_done", "标为已完成"],
+  ["approve", "批准"], ["unplan", "撤回规划"], ["undispatch", "撤回派发"], ["withdraw", "撤回批准"], ["accept", "审核通过"], ["dispatch", "标为已派发"], ["mark_review", "标为待审核"], ["mark_done", "标为已完成"],
   ["reject", "退回重新规划"], ["unreject", "撤销退回"], ["close", "放弃"], ["reopen", "重新打开"],
+  ["halt", "中止"], ["redispatch", "中止并重新派发"],
   ["archive", "存档"], ["unarchive", "取消存档"],
 ];
 function taskRef(task) {
@@ -1618,7 +1619,7 @@ async function executeBoardItems(selected, control, name = boardExecutionChoice(
     await showTaskPrompt("executor", finished, [], summary);
   });
 }
-async function applyBoardBatch(selected, eligible, control, operation, {result, reason, select, reveal, undoReturns = false, quiet = false} = {}) {
+async function applyBoardBatch(selected, eligible, control, operation, {result, reason, select, reveal, undoReturns = false, quiet = false, promptMode} = {}) {
   await action(control, async () => {
     const results = [], errors = [];
     for (const {item} of eligible) {
@@ -1636,13 +1637,24 @@ async function applyBoardBatch(selected, eligible, control, operation, {result, 
       hidden = results.length === 1 ? "，已写入 " + results[0].id + "，当前筛选下不显示" : "，当前筛选下不显示";
     }
     const skipped = selectionSkipSummary(selected.length - eligible.length, [reason]);
-    returnToast(result(results.length) + hidden + skipped +
-      (errors.length ? "，失败 " + errors.length + " 项（" + errors.join("；") + "）" : ""), undoReturns ? results : [], errors.length ? (results.length ? "warning" : "error") : "info");
+    const message = result(results.length) + hidden + skipped +
+      (errors.length ? "，失败 " + errors.length + " 项（" + errors.join("；") + "）" : "");
+    const level = errors.length ? (results.length ? "warning" : "error") : "info";
+    if (promptMode && results.length) {
+      toast(message, level, button("复制执行提示词",
+        event => action(event.currentTarget, () => showTaskPrompt(promptMode, results)), "toast-action"), 8000);
+    } else {
+      returnToast(message, undoReturns ? results : [], level);
+    }
   });
 }
 async function changeSelectedTasks(selected, name, label, control = null) {
   const eligible = selected.filter(({kind, item}) => kind === "task" && canChangeTask(item, name));
   if (name === "close" && !await askConfirm({title: "放弃任务", message: "放弃 " + eligible.length + " 个任务？", confirmLabel: "放弃任务", danger: true})) return;
+  if (["halt", "redispatch"].includes(name) && !await askConfirm({
+    title: label, message: label + " " + eligible.length + " 个任务？请先确认执行者已经停止。",
+    confirmLabel: label, danger: true,
+  })) return;
   const reasons = [...new Set(selected.filter(entry => !eligible.includes(entry)).map(({kind, item}) =>
     kind === "task" ? (taskLabels[columnOf(item)] || item.status) + "不能直接" + label : "项目待办不适用"))];
   const apply = (feedbackFor = () => "") => {
@@ -1653,7 +1665,8 @@ async function changeSelectedTasks(selected, name, label, control = null) {
         throw new Error(saved.review_warning || "审核通过失败");
       }
       return {...task, ...saved};
-    }, {result: count => "已" + label + " " + count + " 项", reason: reasons.join("、"), undoReturns: name === "reject", quiet: true});
+    }, {result: count => "已" + label + " " + count + " 项", reason: reasons.join("、"), undoReturns: name === "reject",
+      quiet: true, promptMode: name === "redispatch" ? "executor" : undefined});
   };
   if (!["reject", "reopen"].includes(name)) return apply();
   const moves = eligible.map(({item: task}) => ({task, name}));
@@ -1783,7 +1796,7 @@ function boardBatchActions(selected, {includeStatus = false} = {}) {
   const promote = {name: "promote", label: "仅转为 Agent 任务", count: promoteCount,
     run: control => convertBoardItems(selected, "task", control)};
   const actions = [
-    ...status.filter(item => includeStatus || ["accept", "mark_review", "mark_done", "approve", "reject", "unreject", "archive", "reopen"].includes(item.name)),
+    ...status.filter(item => includeStatus || ["accept", "dispatch", "halt", "redispatch", "mark_review", "mark_done", "approve", "reject", "unreject", "archive", "reopen"].includes(item.name)),
     ...boardExecutionChoices(selected).map(choice => ({...choice, count: choice.tasks.length,
       run: control => executeBoardItems(selected, control, choice.name)})),
     ...(promoteCount ? [promote, plan] : [plan]),

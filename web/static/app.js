@@ -1184,6 +1184,35 @@ function importPreview(preview, pasted) {
 function confirmDelete(label) {
   return input("text", "", {placeholder: label, autocomplete: "off", spellcheck: "false"});
 }
+async function setTodoBatchDue(items, dueDate, {closeDialog = false} = {}) {
+  const result = await api("/bulk", "POST", {
+    ids: items.map(item => item.local_id), action: "set", value: {due_date: dueDate},
+  });
+  if (closeDialog) $("dialog").close();
+  await reload();
+  toast("已更新 " + result.changed + " 条", "success");
+}
+
+function openTodoBatchDue(items) {
+  const due = dateControl(null, "截止日期");
+  const submit = el("button", {type: "submit", class: "primary"}, "设置截止日期");
+  const clear = el("button", {type: "button"}, "清除截止日期");
+  const shortcuts = [["今天", 0], ["明天", 1]].map(([label, days]) => {
+    const button = el("button", {type: "button"}, label);
+    button.onclick = () => { due.value = step(state.today, days); };
+    return button;
+  });
+  due.required = true;
+  const form = el("form", {class: "stack"}, field("截止日期", due),
+    el("div", {class: "form-actions"}, ...shortcuts, clear, submit));
+  form.onsubmit = event => {
+    event.preventDefault();
+    action(submit, () => setTodoBatchDue(items, due.value, {closeDialog: true}), dialogError);
+  };
+  clear.onclick = () => action(clear, () => setTodoBatchDue(items, null, {closeDialog: true}), dialogError);
+  dialog("设置截止日期 · 已选 " + items.length + " 条", form);
+}
+
 function openBulk(selection) {
   const items = selection.filter(item => item && writable(item));
   if (!items.length) return;
@@ -1211,8 +1240,12 @@ function openBulk(selection) {
       labels.push(setContainer, group,
         sameKind ? null : notice("请仅选择一种类型后设置日历或待办列表。"),
         setPlace, place, setNotes, notes);
+      const [setDue, changeDue] = checks("设置待办截止日期", false);
+      const due = dateControl(null, "待办截止日期");
+      if (kinds.has("todo")) labels.push(setDue, due, notice("勾选后留空则清除截止日期。"));
       read = () => {
         const value = {};
+        if (kinds.has("todo") && changeDue.checked) value.due_date = due.value || null;
         if (changeContainer.checked) value.container_id = group.value;
         if (changePlace.checked) value.location = place.value;
         if (changeNotes.checked) value.notes = notes.value;
