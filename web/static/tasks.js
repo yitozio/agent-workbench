@@ -873,18 +873,132 @@ function taskEditorValues(task) {
 
 // Right-click menu, styled like a macOS context menu.
 function closeContextMenu() {
-  document.querySelector(".context-menu")?.remove();
+  document.querySelectorAll(".context-menu").forEach(menu => menu.remove());
 }
 function showContextMenu(event, items, host = document.body) {
   event.preventDefault();
   closeMultiFilter();
   closeContextMenu();
-  const menu = el("div", {class: "context-menu", role: "menu"}, items.map(item => item === "-" ? el("hr") :
-    el("button", {type: "button", role: item.checked === undefined ? "menuitem" : "menuitemradio",
-      "aria-checked": item.checked === undefined ? null : String(item.checked), class: item.danger ? "danger-item" : item.primary ? "primary-item" : "", disabled: item.disabled || null, title: item.title || null,
-      onclick: () => { closeContextMenu(); item.run(); }},
-    item.dot ? el("i", {class: "dot state-" + item.dot, "aria-hidden": "true"}) : null,
-    item.icon ? el("span", {class: "task-action-icon", "aria-hidden": "true"}, item.icon) : null, item.label)));
+  const positionSubmenu = (submenu, triggerRect) => {
+    const {width, height} = submenu.getBoundingClientRect();
+    const rightLeft = triggerRect.right - 4;
+    const leftLeft = triggerRect.left - width + 4;
+    const x = rightLeft + width <= innerWidth - 8 ? rightLeft :
+      leftLeft >= 8 ? leftLeft : Math.max(8, innerWidth - width - 8);
+    let y = triggerRect.top - 4;
+    if (y + height > innerHeight - 8) y = Math.max(8, triggerRect.bottom + 4 - height);
+    y = Math.max(8, Math.min(y, innerHeight - height - 8));
+    submenu.style.left = x + "px";
+    submenu.style.top = y + "px";
+  };
+  const buildMenu = (entries, parentMenu = null, triggerBtn = null) => {
+    const menu = el("div", {class: "context-menu" + (parentMenu ? " context-submenu" : ""), role: "menu", tabindex: "-1"});
+    let activeSubmenu = null;
+    let activeTrigger = null;
+    const closeSubmenu = ({restoreFocus = false} = {}) => {
+      if (activeSubmenu) {
+        activeSubmenu._closeSubmenu?.();
+        activeSubmenu.remove();
+        activeSubmenu = null;
+      }
+      if (activeTrigger) {
+        activeTrigger.setAttribute("aria-expanded", "false");
+        activeTrigger.classList.remove("submenu-open");
+        if (restoreFocus) activeTrigger.focus({preventScroll: true});
+        activeTrigger = null;
+      }
+    };
+    menu._closeSubmenu = closeSubmenu;
+    const renderItems = list => list.map(item => {
+      if (item === "-") return el("hr");
+      const hasSubmenu = Boolean(item.children);
+      const btn = el("button", {
+        type: "button",
+        role: item.checked === undefined ? "menuitem" : "menuitemradio",
+        "aria-checked": item.checked === undefined ? null : String(item.checked),
+        "aria-haspopup": hasSubmenu ? "menu" : null,
+        "aria-expanded": hasSubmenu ? "false" : null,
+        class: item.danger ? "danger-item" : item.primary ? "primary-item" : "",
+        disabled: item.disabled || null,
+        title: item.title || null,
+      },
+      item.dot ? el("i", {class: "dot state-" + item.dot, "aria-hidden": "true"}) : null,
+      item.icon ? el("span", {class: "task-action-icon", "aria-hidden": "true"}, item.icon) : null,
+      el("span", {class: "context-menu-label"}, item.label),
+      hasSubmenu ? el("span", {class: "context-submenu-arrow", "aria-hidden": "true"}, "›") : null);
+      if (hasSubmenu && !item.disabled) {
+        const openSub = ({focusFirst = false} = {}) => {
+          if (activeTrigger === btn && activeSubmenu) {
+            if (focusFirst) activeSubmenu.querySelector("button:not([disabled])")?.focus({preventScroll: true});
+            return;
+          }
+          closeSubmenu();
+          activeTrigger = btn;
+          btn.setAttribute("aria-expanded", "true");
+          btn.classList.add("submenu-open");
+          const resolved = typeof item.children === "function" ? item.children() : item.children;
+          if (resolved && typeof resolved.then === "function") {
+            const sub = buildMenu([{label: "正在读取项目…", disabled: true}], menu, btn);
+            activeSubmenu = sub;
+            host.append(sub);
+            positionSubmenu(sub, btn.getBoundingClientRect());
+            resolved.then(loaded => {
+              if (activeSubmenu !== sub || !sub.isConnected) return;
+              sub.replaceChildren(...buildMenu(loaded, menu, btn).children);
+              positionSubmenu(sub, btn.getBoundingClientRect());
+              if (focusFirst) sub.querySelector("button:not([disabled])")?.focus({preventScroll: true});
+            });
+            return;
+          }
+          const sub = buildMenu(resolved, menu, btn);
+          activeSubmenu = sub;
+          host.append(sub);
+          positionSubmenu(sub, btn.getBoundingClientRect());
+          if (focusFirst) sub.querySelector("button:not([disabled])")?.focus({preventScroll: true});
+        };
+        btn.addEventListener("pointerenter", e => { if (e.pointerType !== "touch") openSub(); });
+        btn.addEventListener("click", e => { e.stopPropagation(); openSub({focusFirst: e.detail === 0}); });
+      } else {
+        btn.addEventListener("pointerenter", e => { if (e.pointerType !== "touch") closeSubmenu(); });
+        btn.addEventListener("click", () => { if (!item.disabled && item.run) { closeContextMenu(); item.run(); } });
+      }
+      return btn;
+    });
+    menu.append(...renderItems(entries));
+    menu.addEventListener("keydown", e => {
+      const enabled = [...menu.querySelectorAll("button:not([disabled])")];
+      const idx = enabled.indexOf(document.activeElement);
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        enabled[(idx + 1) % enabled.length]?.focus({preventScroll: true});
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        enabled[(idx - 1 + enabled.length) % enabled.length]?.focus({preventScroll: true});
+      } else if (e.key === "ArrowRight") {
+        const focused = document.activeElement;
+        if (focused?.getAttribute("aria-haspopup") === "menu") {
+          e.preventDefault();
+          focused.click();
+        }
+      } else if (e.key === "ArrowLeft" && parentMenu) {
+        e.preventDefault();
+        e.stopPropagation();
+        parentMenu._closeSubmenu?.({restoreFocus: true});
+      } else if (e.key === "Escape") {
+        if (activeSubmenu) {
+          e.preventDefault();
+          e.stopPropagation();
+          closeSubmenu({restoreFocus: true});
+        } else if (parentMenu) {
+          e.preventDefault();
+          e.stopPropagation();
+          parentMenu._closeSubmenu?.({restoreFocus: true});
+        }
+      }
+    });
+    return menu;
+  };
+  const menu = buildMenu(items);
   host.append(menu);
   const {width, height} = menu.getBoundingClientRect();
   menu.style.left = Math.max(8, Math.min(event.clientX, innerWidth - width - 8)) + "px";
@@ -916,6 +1030,7 @@ async function copyBoardTitles(selected, includeId) {
 function boardTitleMenu(selected) {
   return [
     ...cliDispatchMenu(selected),
+    ...(selected.some(({kind}) => kind === "todo") ? [{label: "移到其他项目…", run: () => openProjectTodoMove(selected)}] : []),
     {label: "复制标题", run: () => copyBoardTitles(selected, false)},
     {label: "复制编号和标题", run: () => copyBoardTitles(selected, true)},
   ];

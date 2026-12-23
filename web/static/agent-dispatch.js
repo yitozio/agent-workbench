@@ -15,9 +15,13 @@ function cliDispatchMenu(selected) {
 
 async function openCLIDispatch(stage, entries, skipped) {
   const config = await api("/settings/agent-cli");
-  const agents = config.agents.map(agent => [agent.id, agent.name]);
+  const agents = config.agents.map(agent => [agent.id, agent.enabled ? agent.name : agent.name + "（未开启）"]);
   const defaultAgent = config[stage].agent;
   const chooser = select([["", "请选择 Agent"], ...agents], defaultAgent, {"aria-label": "Agent"});
+  for (const option of chooser.options) {
+    const info = config.agents.find(agent => agent.id === option.value);
+    if (info && !info.enabled) option.disabled = true;
+  }
   const preview = el("div", {"aria-live": "polite"});
   const groups = new Map();
   for (const {kind, item} of entries) {
@@ -48,6 +52,11 @@ async function openCLIDispatch(stage, entries, skipped) {
     const bodies = [...groups.values()].map(body => ({...body, agent: chooser.value}));
     if (!chooser.value) {
       preview.replaceChildren(el("p", {}, "选择 Agent 后检查项目目录和阶段参数。"));
+      return;
+    }
+    const chosen = config.agents.find(agent => agent.id === chooser.value);
+    if (chosen && !chosen.enabled) {
+      preview.replaceChildren(el("p", {class: "alert"}, chosen.name + " 未手动开启，请先在 Agent 配置页打开开关。"));
       return;
     }
     preview.replaceChildren(el("p", {}, "正在检查 CLI 和项目目录…"));

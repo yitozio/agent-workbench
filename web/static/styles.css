@@ -986,3 +986,13 @@ main:has(#home-view:not([hidden])) { margin-block: 0; }
 @media (max-width: 760px) {
   #home-view .home-grid { grid-template-rows: minmax(0, 2fr) minmax(0, 3fr); }
 }
+
+.project-destination-list { max-height: min(45dvh, 380px); overflow: auto; padding: 2px; }
+.project-destination-list h3 { margin: 6px 4px 2px; font-size: .78rem; line-height: 1.2; color: var(--muted); }
+.project-destination-list h3:first-child { margin-top: 2px; }
+.project-destination { display: flex; gap: 8px; align-items: center; padding: 4px 8px; min-height: 28px; box-sizing: border-box; border-radius: 6px; cursor: pointer; }
+.project-destination:has(:checked) { background: var(--wash); color: var(--brand); }
+.project-destination:focus-within { outline: 2px solid var(--brand); outline-offset: -2px; }
+.project-destination-row { display: flex; align-items: baseline; gap: 8px; min-width: 0; flex: 1; }
+.project-destination-row strong { flex-shrink: 0; font-size: .9rem; line-height: 1.3; }
+.project-destination-row small { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .78rem; line-height: 1.3; color: var(--muted); }

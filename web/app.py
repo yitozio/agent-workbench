@@ -148,6 +148,24 @@ def copy_image_references(text, project, source_kind, source_id, target_kind, ta
     return re.sub(pattern, replace, text)
 
 
+def move_todo_images(text, source, target, identifier, copies):
+    def replace(match):
+        relative = match[2]
+        if urlsplit(relative).scheme in {"http", "https"} or relative.startswith("//"):
+            return match[0]
+        if relative not in copies:
+            path = attachment_path(source, "todo", relative)
+            if not path.is_file():
+                raise ValueError(f"源图片不存在：{relative}")
+            with path.open("rb") as stream:
+                data = stream.read(MAX_TASK_IMAGE + 1)
+            if len(data) > MAX_TASK_IMAGE:
+                raise ValueError(f"图片不能超过 10 MB：{relative}")
+            copies[relative] = write_attachment(target, "todo", identifier, data, task_image_type(data))
+        return match[1] + copies[relative][0] + match[3]
+
+    return re.sub(r"(!\[[^\]\n]*\]\()([^\n)]+)(\))", replace, text)
+
 def attachment_response(project, kind, relative):
     image = attachment_path(project, kind, relative)
     if not image.is_file():
@@ -465,6 +483,15 @@ class FileManagerSettings(BaseModel, extra="forbid"):
     args: str = ""
 
 
+class TodoMoveItem(BaseModel, extra="forbid"):
+    id: int = Field(gt=0)
+    source_id: str
+
+
+class TodoMove(BaseModel, extra="forbid"):
+    target_id: str
+    items: list[TodoMoveItem] = Field(min_length=1, max_length=100)
+
 class ProjectTodoChange(BaseModel, extra="forbid"):
     title: str | None = None
     notes: str | None = None
@@ -674,6 +701,7 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
 
     cli_runs = agent_dispatch.RunStore(home / "data" / "agent-cli.sqlite3")
     agent_quotas = agent_usage.QuotaCache()
+    cli_runtime = agent_cli.CLIRuntimeState()
     app = FastAPI(title="AI Agent 工作台", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(HOSTS))
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
@@ -1281,7 +1309,15 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
         agents = settings.catalog()
         return {
             **settings.model_dump(),
-            "agents": [agent.model_dump() for agent in agents],
+            "agents": [
+                {
+                    **agent.model_dump(),
+                    "enabled": cli_runtime.is_enabled(agent.id),
+                    "probe": cli_runtime.get_probe(agent.id),
+                    "models": cli_runtime.get_models(agent.id),
+                }
+                for agent in agents
+            ],
             "commands": {key: command for key, (_, command) in agent_cli.BUILTINS.items()},
             "efforts": agent_cli.EFFORTS,
             "missing": [agent.id for agent in agents if not agent_cli.resolve(agent)],
@@ -1298,12 +1334,35 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
         except ValidationError as error:
             messages = [issue["msg"] for issue in error.errors(include_input=False)]
             raise HTTPException(status_code=422, detail="；".join(messages)) from None
+        old_agents = cli_settings().catalog()
         registry.write_config("agent_cli", checked.model_dump())
+        cli_runtime.sync_settings(old_agents, checked.catalog())
         return cli_settings_response(checked)
 
     @app.post("/api/settings/agent-cli/probe")
     def probe_agent_cli_settings():
-        return {"agents": [agent_cli.probe(agent, home) for agent in cli_settings().catalog()]}
+        return {"agents": cli_runtime.probe_enabled(cli_settings().catalog(), home)}
+
+    @app.post("/api/settings/agent-cli/{agent_id}/enable")
+    def enable_agent_cli(agent_id: str):
+        agent = next((item for item in cli_settings().catalog() if item.id == agent_id), None)
+        if agent is None:
+            raise HTTPException(status_code=404, detail="找不到指定的 Agent，请先保存配置")
+        return {"agent": cli_runtime.enable(agent, home)}
+
+    @app.post("/api/settings/agent-cli/{agent_id}/disable")
+    def disable_agent_cli(agent_id: str):
+        agent = next((item for item in cli_settings().catalog() if item.id == agent_id), None)
+        if agent is None:
+            return {"agent": cli_runtime.disable(agent_id)}
+        return {"agent": cli_runtime.disable(agent.id)}
+
+    @app.post("/api/settings/agent-cli/{agent_id}/models")
+    def list_agent_cli_models(agent_id: str):
+        agent = next((item for item in cli_settings().catalog() if item.id == agent_id), None)
+        if agent is None:
+            raise HTTPException(status_code=404, detail="找不到指定的 Agent，请先保存配置")
+        return cli_runtime.fetch_models(agent, home)
 
     @app.get("/api/settings/file-manager")
     def get_file_manager():
@@ -1876,6 +1935,8 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
         agent = next((item for item in config.catalog() if item.id == (body.agent or defaults.agent)), None)
         if agent is None:
             raise ValueError("请选择可用的 Agent")
+        if not cli_runtime.is_enabled(agent.id):
+            raise ValueError(f"{agent.name} 未手动开启，请先在 Agent 配置页打开开关")
         stage = defaults if defaults.agent == agent.id else agent_cli.Stage(agent=agent.id)
         ids = list(dict.fromkeys(body.tasks))
         todos = list(dict.fromkeys(body.todos))
@@ -1973,17 +2034,45 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
         cli_runs.acknowledge(run_id)
         return {"ok": True}
 
+    def is_quota_eligible(agent):
+        if not agent or not agent.active or not cli_runtime.is_enabled(agent.id):
+            return False
+        return cli_runtime.get_probe(agent.id).get("state") == "available"
+
     def cli_stats():
         agents = {agent.id: agent for agent in cli_settings().catalog()}
         counts = cli_runs.counts()
         rows = []
         for identifier in dict.fromkeys((*agents, *counts)):
             agent = agents.get(identifier)
-            quota = agent_quotas.view(agent, home) if agent else {
-                "status": "missing", "reason": "Agent 已从配置移除", "source": None,
-                "updated": None, "windows": [],
-            }
-            rows.append({"id": identifier, "name": agent.name if agent else identifier, "quota": quota,
+            eligible = is_quota_eligible(agent)
+            enabled = bool(agent and cli_runtime.is_enabled(agent.id))
+            probe_state = cli_runtime.get_probe(agent.id).get("state", "off") if agent else "missing"
+            if not agent:
+                quota = {
+                    "status": "missing", "reason": "Agent 已从配置移除", "source": None,
+                    "updated": None, "windows": [],
+                }
+            elif not agent.active:
+                quota = {
+                    "status": "inactive", "reason": "已设为不活动", "source": agent_usage.SOURCES.get(agent.id),
+                    "updated": None, "windows": [],
+                }
+            elif not enabled:
+                quota = {
+                    "status": "disabled", "reason": "未手动开启", "source": agent_usage.SOURCES.get(agent.id),
+                    "updated": None, "windows": [],
+                }
+            elif probe_state != "available":
+                quota = {
+                    "status": "unavailable", "reason": cli_runtime.get_probe(agent.id).get("reason", "CLI 未就绪"),
+                    "source": agent_usage.SOURCES.get(agent.id), "updated": None, "windows": [],
+                }
+            else:
+                quota = agent_quotas.view(agent, home)
+            rows.append({"id": identifier, "name": agent.name if agent else identifier,
+                         "active": bool(agent.active) if agent else False,
+                         "enabled": enabled, "state": probe_state, "eligible": eligible, "quota": quota,
                          **dict(planning=0, execution=0, unknown=0), **counts.get(identifier, {})})
         return {"agents": rows}
 
@@ -1993,8 +2082,9 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
 
     @app.post("/api/agent-stats/refresh-quota")
     def refresh_cli_quota():
+        eligible_agents = [agent for agent in cli_settings().catalog() if is_quota_eligible(agent)]
         try:
-            agent_quotas.refresh(cli_settings().catalog(), home)
+            agent_quotas.refresh(eligible_agents, home)
         except agent_usage.UsageUnavailable as error:
             raise HTTPException(status_code=409, detail=error.reason) from None
         return cli_stats()
@@ -2006,6 +2096,28 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
     @app.post("/api/projects/{identifier}/todos")
     def add_project_todo(identifier: str, body: ProjectTodoCreate):
         return registry.add_todo(identifier, body.title, body.notes)
+
+    @app.post("/api/project-todos/move")
+    def move_project_todos(body: TodoMove):
+        project_of(body.target_id)
+        moved, failures = [], []
+        for item in {item.id: item for item in body.items}.values():
+            copies = {}
+
+            def discard():
+                for _, path in copies.values():
+                    path.unlink(missing_ok=True)
+
+            try:
+                project_of(item.source_id)
+                row = registry.move_todo(item.id, item.source_id, body.target_id,
+                    lambda notes, source, target: move_todo_images(notes, source, target, item.id, copies), discard)
+                moved.append(row)
+            except HTTPException as error:
+                failures.append({"id": item.id, "error": str(error.detail)})
+            except (OSError, ValueError, KeyError) as error:
+                failures.append({"id": item.id, "error": str(error)})
+        return {"moved": moved, "failures": failures}
 
     @app.patch("/api/project-todos/{identifier}")
     def change_project_todo(identifier: int, body: ProjectTodoChange):

@@ -1180,6 +1180,53 @@ class Registry:
         with self.transaction() as db:
             return self.todo(db, identifier)
 
+    def move_todo(self, identifier, source_id, target_id, transform_notes, discard_copies):
+        """Move one stable todo ID. Reverse completed writes if any later step fails."""
+        if source_id == target_id:
+            raise ValueError("请选择其他项目")
+        written = []
+        with self.files:
+            try:
+                with self.transaction() as db:
+                    source, target = self.project(db, source_id), self.project(db, target_id)
+                    if target["status"] != "active" or target["missing"]:
+                        raise ValueError("目标项目须为可访问的活动项目")
+                    if Path(source["path"]).resolve() == Path(target["path"]).resolve():
+                        raise ValueError("源和目标指向同一目录")
+                    current = self.todo(db, identifier)
+                    if current["project_id"] == target_id:
+                        return current
+                    if current["project_id"] != source_id:
+                        raise ValueError("待办所属项目已变化，请刷新重试")
+                    source_items = self.sync_project(db, source_id)
+                    target_items = self.sync_project(db, target_id)
+                    if source_items is None or target_items is None:
+                        raise ValueError("无法读取源或目标待办")
+                    item = next((item for item in source_items if item["id"] == identifier), None)
+                    if item is None:
+                        raise ValueError("源待办不存在")
+                    moved = {**item, "notes": transform_notes(item["notes"], source, target)}
+                    write_todos(target["path"], [*target_items, moved])
+                    written.append((target["path"], target_items))
+                    if moved not in (read_todos(target["path"]) or []):
+                        raise ValueError("目标待办写入核对失败")
+                    write_todos(source["path"], [row for row in source_items if row["id"] != identifier])
+                    written.append((source["path"], source_items))
+                    self.sync_project(db, source_id)
+                    self.sync_project(db, target_id)
+                    saved = self.todo(db, identifier)
+                    if saved["project_id"] != target_id:
+                        raise ValueError("目标待办归属核对失败")
+                return saved
+            except Exception:
+                for path, items in reversed(written):
+                    try:
+                        write_todos(path, items)
+                    except (OSError, ValueError) as error:
+                        raise ValueError(f"移动未完成，恢复待办文件失败：{path}。请核对源和目标。") from error
+                discard_copies()
+                raise
+
     def edit_todo(self, identifier, *, title=None, notes=None, status=None):
         if title is not None and not title.strip():
             raise ValueError("请填写待办内容")

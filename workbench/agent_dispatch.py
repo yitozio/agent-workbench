@@ -67,7 +67,7 @@ class CLIAdapter:
 
     def check(self, cwd):
         capabilities = probe(self.agent, cwd)
-        if not capabilities["noninteractive"] or capabilities["state"] in {"timeout", "signed_out"}:
+        if capabilities["state"] != "available" or not capabilities["noninteractive"]:
             raise ValueError(capabilities["reason"] + "。可以复制提示词")
         if self.settings.model and not capabilities["model"]:
             raise ValueError("当前 CLI 未确认支持指定模型")

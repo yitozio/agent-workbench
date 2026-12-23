@@ -639,6 +639,35 @@ function updateBoardTodo(todo, status) {
     api("/project-todos/" + todo.id, "DELETE");
 }
 
+async function openProjectTodoMove(selection) {
+  const todos = selection.filter(({kind}) => kind === "todo").map(({item}) => item);
+  if (!todos.length || !await leaveEditor()) return;
+  const target = projectPicker({list: true, exclude: todos.map(todo => todo.project_id)});
+  let pending = todos;
+  const feedback = el("div", {role: "status"});
+  const submit = button("移动 " + pending.length + " 条", event => action(event.currentTarget, async () => {
+    if (!target.value) throw new Error("请选择目标项目");
+    const result = await api("/project-todos/move", "POST", {
+      target_id: target.value, items: pending.map(todo => ({id: todo.id, source_id: todo.project_id})),
+    });
+    if (result.moved.length) await loadWorkbench();
+    if (!result.failures.length) {
+      $("dialog").close();
+      toast("已移动 " + result.moved.length + " 条待办", "success");
+      return;
+    }
+    const titles = new Map(pending.map(todo => [todo.id, todo.title]));
+    const failed = new Set(result.failures.map(item => item.id));
+    pending = pending.filter(todo => failed.has(todo.id));
+    const existing = result.moved.length ? "已移动 " + result.moved.length + " 条。" : "";
+    feedback.replaceChildren(el("p", {}, existing + "以下待办移动失败，可以重试："),
+      el("ul", {}, result.failures.map(item => el("li", {}, titles.get(item.id) + " · " + item.error))));
+    submit.textContent = "重试 " + pending.length + " 条";
+  }, dialogError), "primary");
+  dialog("移动项目待办", el("p", {}, todos.map(todo => todo.title).join("、")), target, feedback,
+    el("div", {class: "form-actions"}, button("取消", () => $("dialog").close()), submit));
+}
+
 function todoActions(todo) {
   const done = todo.status === "done";
   return {

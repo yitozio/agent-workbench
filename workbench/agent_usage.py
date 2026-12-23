@@ -3,6 +3,7 @@ import json
 import os
 import re
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from queue import Empty, SimpleQueue
@@ -14,6 +15,8 @@ from workbench.agent_cli import read_command, resolve, stop_process
 SOURCES = {"codex": "Codex App Server", "antigravity": "Antigravity CLI"}
 TTL = timedelta(minutes=10)
 LIMIT_ID = re.compile(r"^[ \w.-]{1,80}$")
+_HELP_CACHE_LOCK = Lock()
+_HELP_CACHE = {}
 
 
 class UsageUnavailable(Exception):
@@ -34,7 +37,7 @@ def timestamp(value):
     return None
 
 
-def codex_limits(executable, cwd, timeout=6):
+def codex_limits(executable, cwd, timeout=15):
     """Use only the public initialize, account/read and rateLimits/read requests."""
     options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
     with subprocess.Popen([executable, "app-server", "--listen", "stdio://"], cwd=cwd,
@@ -116,17 +119,33 @@ def codex_buckets(payload):
             if type(used) not in (int, float) or not 0 <= used <= 100:
                 continue
             minutes = data.get("windowDurationMins")
-            label = f"{key} · {minutes} 分钟" if type(minutes) is int and minutes > 0 else key
+            window_minutes = minutes if type(minutes) is int and minutes > 0 else None
+            label = f"{key} · {window_minutes} 分钟" if window_minutes else key
             rows.append({"label": label, "remaining": round(100 - used, 1), "unit": "%",
-                         "reset": timestamp(data.get("resetsAt"))})
+                         "window_minutes": window_minutes, "reset": timestamp(data.get("resetsAt"))})
     return rows
 
 
-def antigravity_buckets(executable, cwd):
-    code, out, err = read_command([executable, "usage", "--help"], cwd, 3)
-    if code or "--json" not in out + err:
+def _antigravity_supports_json_usage(executable, cwd):
+    try:
+        mtime_ns = os.stat(executable).st_mtime_ns
+    except OSError:
+        mtime_ns = None
+    cache_key = (executable, mtime_ns)
+    with _HELP_CACHE_LOCK:
+        if cache_key in _HELP_CACHE:
+            return _HELP_CACHE[cache_key]
+    code, out, err = read_command([executable, "usage", "--help"], cwd, 5)
+    supported = code == 0 and "--json" in (out + err)
+    with _HELP_CACHE_LOCK:
+        _HELP_CACHE[cache_key] = supported
+    return supported
+
+
+def antigravity_buckets(executable, cwd, timeout=18):
+    if not _antigravity_supports_json_usage(executable, cwd):
         raise UsageUnavailable("unsupported", "当前 Antigravity 版本未提供 JSON 额度查询")
-    code, out, err = read_command([executable, "usage", "--json"], cwd, 5)
+    code, out, err = read_command([executable, "usage", "--json"], cwd, timeout)
     message = (out + err).casefold()
     if code and any(word in message for word in ("not logged in", "unauthorized", "sign in", "login required")):
         raise UsageUnavailable("unauthorized", "请先登录 Antigravity")
@@ -148,8 +167,10 @@ def antigravity_buckets(executable, cwd):
                 continue
             key, fraction = item.get("id"), item.get("remaining_fraction")
             if isinstance(key, str) and LIMIT_ID.fullmatch(key) and type(fraction) in (int, float) and 0 <= fraction <= 1:
+                minutes = item.get("window_minutes")
+                window_minutes = minutes if type(minutes) is int and minutes > 0 else None
                 rows.append({"label": key, "remaining": round(fraction * 100, 1), "unit": "%",
-                             "reset": timestamp(item.get("reset_time"))})
+                             "window_minutes": window_minutes, "reset": timestamp(item.get("reset_time"))})
     return rows
 
 
@@ -205,7 +226,13 @@ class QuotaCache:
         if not self.refresh_lock.acquire(blocking=False):
             raise UsageUnavailable("busy", "正在查询额度")
         try:
-            values = {self.key(agent): quota_status(agent, cwd, refresh=True) for agent in agents}
+            agent_list = list(agents)
+            if len(agent_list) <= 1:
+                values = {self.key(agent): quota_status(agent, cwd, refresh=True) for agent in agent_list}
+            else:
+                with ThreadPoolExecutor(max_workers=min(len(agent_list), 4)) as pool:
+                    futures = [(agent, pool.submit(quota_status, agent, cwd, refresh=True)) for agent in agent_list]
+                    values = {self.key(agent): future.result() for agent, future in futures}
             with self.values_lock:
                 self.values = values
         finally:

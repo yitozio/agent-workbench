@@ -54,6 +54,10 @@ def test_dispatch_lifecycle(tmp_path, monkeypatch, git_project):
     command = agent_dispatch.CLIAdapter.command
     monkeypatch.setattr(agent_dispatch, "resolve", lambda agent: sys._base_executable)
     monkeypatch.setattr(agent_dispatch.CLIAdapter, "check", lambda *args: None)
+    monkeypatch.setattr("workbench.agent_cli.probe", lambda agent, cwd, timeout=3: {
+        "id": agent.id, "found": True, "authentication": "signed_in", "noninteractive": True,
+        "model": True, "efforts": ["low", "medium", "high"], "state": "available", "reason": "ok",
+    })
 
     def fake(self, prompt):
         argv, payload = command(self, prompt)
@@ -61,6 +65,7 @@ def test_dispatch_lifecycle(tmp_path, monkeypatch, git_project):
 
     monkeypatch.setattr(agent_dispatch.CLIAdapter, "command", fake)
     with TestClient(create_app(home=home)) as client:
+        assert client.post("/api/settings/agent-cli/codex/enable").json()["agent"]["enabled"] is True
         project = client.get("/api/projects").json()["projects"][0]
         endpoint = "/api/projects/" + project["id"]
         task = client.post(endpoint + "/tasks", json={"title": "中文任务 $ &", "status": "todo"}).json()
@@ -106,8 +111,11 @@ def test_dispatch_lifecycle(tmp_path, monkeypatch, git_project):
 
         mode.write_text("wait", encoding="utf-8")
         stopped = client.post("/api/agent-dispatch", json=request).json()["run_id"]
+        assert client.post("/api/settings/agent-cli/codex/disable").json()["agent"]["enabled"] is False
+        assert any(r["id"] == stopped and r["result"] == "running" for r in client.get("/api/agent-dispatch/runs").json()["runs"])
         assert client.post(f"/api/agent-dispatch/runs/{stopped}/stop").status_code == 200
         wait_run(client, stopped, "stopped")
+        assert client.post("/api/settings/agent-cli/codex/enable").json()["agent"]["enabled"] is True
 
         mode.write_text("unknown", encoding="utf-8")
         unknown = client.post("/api/agent-dispatch", json=request).json()["run_id"]

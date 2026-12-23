@@ -598,7 +598,8 @@ function taskRow(item, listColors, categoryColors, selectable = false) {
       {label: complete ? "重新打开" : "标记完成", run: () => box.click(), disabled: inline.readOnly},
       ...(!calendarRecord(recordKey) ? [{label: "安排到日历…", run: () => openScheduleTodos([item])}] : []),
       ...(complete || calendarRecord(recordKey)?.method === "scheduled" ? calendarRecordMenu(recordKey) : []),
-      {label: "移到项目待办…", run: () => openMoveToProject([item]), disabled: inline.readOnly},
+      {label: "移到项目待办", disabled: !writable(item) || (complete && Boolean(state.moved?.[item.local_id])),
+        children: () => moveToProjectMenuChildren([item])},
       {label: "删除", danger: true, disabled: inline.readOnly, run: async () => {
         if (!await askConfirm({title: "删除待办", message: "删除这条待办？", danger: true})) return;
         await api("/bulk", "POST", {ids: [item.local_id], action: "delete"});
@@ -631,12 +632,16 @@ function todoBatchActions() {
   const completed = editable.filter(item => item.status === "completed").map(item => item.local_id);
   const finished = selected.filter(item => item.status === "completed" &&
     calendarRecord(calendarSourceKey(item, "todo"))?.method !== "scheduled");
+  const movable = selected.filter(item => item.kind === "todo" && writable(item) &&
+    !(item.status === "completed" && state.moved?.[item.local_id]));
   return [
     ...(selected.some(item => !calendarRecord(calendarSourceKey(item, "todo")))
       ? [{label: "安排到日历…", managesAction: true, run: () => openScheduleTodos(selected)}] : []),
     ...(finished.length ? [{label: "加入日历…", managesAction: true, run: () =>
       openCalendarRecords(finished.map(item => calendarSourceKey(item, "todo")), selected.length - finished.length)}] : []),
-    {label: "移到项目待办", run: () => openMoveToProject(selected)},
+    {label: "移到项目待办", disabled: !movable.length,
+      children: () => moveToProjectMenuChildren(selected),
+      run: () => openMoveToProject(selected)},
     ...(pending.length ? [{label: "完成", run: () => changeStatus(pending, "complete")}] : []),
     ...(completed.length ? [{label: "取消完成", run: () => changeStatus(completed, "reopen")}] : []),
     {label: "更多批量操作…", run: () => openBulk(selected), disabled: !editable.length},

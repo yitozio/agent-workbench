@@ -392,6 +392,8 @@ function filtered() {
   });
 }
 async function reload() {
+  moveProjects = null;
+  moveProjectsPromise = null;
   state = await api("/state");
   activeDay ??= state.today;
   refreshOptions();
@@ -399,6 +401,7 @@ async function reload() {
   refreshSuggestionCount();
   refreshExpiries().catch(() => {});
   if (view === "calendar") refreshCalendarCompletions().catch(() => {});
+  if (view === "todo" || view === "home") loadMoveProjects().catch(() => {});
 }
 function render() {
   $("exit-app").disabled = !state.can_exit;
@@ -1260,35 +1263,99 @@ function openBulk(selection) {
 }
 // Outlook 待办移到项目后，经预览确认推送完成状态。
 const moveNotice = "待办会写入该项目的 .workbench/todos.md，原待办会在本地标记完成并记录目标项目，经「预览并推送」确认后更新 Outlook。";
+const RECENT_MOVE_PROJECTS_LIMIT = 5;
 let moveProjects = null;
+let moveProjectsPromise = null;
+function loadMoveProjects(force = false) {
+  if (!moveProjectsPromise || force) {
+    moveProjectsPromise = Promise.all([api("/projects?scan=false"), api("/board/layout")]).then(([result, layout]) => {
+      moveProjects = {projects: result.projects, sources: result.sources, layout};
+      return moveProjects;
+    }).catch(error => {
+      moveProjectsPromise = null;
+      throw error;
+    });
+  }
+  return moveProjectsPromise;
+}
+function projectActivityStamp(project) {
+  return project.last_activity || [project.git?.last_commit_at, project.modified_at].filter(Boolean).sort().pop() || "";
+}
+function recentMoveProjects(data, limit = RECENT_MOVE_PROJECTS_LIMIT) {
+  return (data?.projects || [])
+    .filter(project => !project.missing && project.status === "active")
+    .slice()
+    .sort((a, b) => projectActivityStamp(b).localeCompare(projectActivityStamp(a)) ||
+      a.name.localeCompare(b.name, "zh-CN", {numeric: true}))
+    .slice(0, limit);
+}
+function moveToProjectMenuChildren(selection) {
+  const items = selection.filter(item => item.kind === "todo" && writable(item) &&
+    !(item.status === "completed" && state.moved?.[item.local_id]));
+  const ids = items.map(item => item.local_id);
+  const build = data => {
+    const recent = recentMoveProjects(data);
+    const entries = recent.length
+      ? recent.map(project => ({
+          label: project.name,
+          title: project.path,
+          run: () => action(null, () => moveToProject(ids, project.id)),
+        }))
+      : [{label: "没有活动项目", disabled: true}];
+    return [...entries, "-", {label: "更多…", run: () => openMoveToProject(selection)}];
+  };
+  if (moveProjects) return build(moveProjects);
+  return loadMoveProjects().then(build, error => [
+    {label: "读取项目失败", title: error.message, disabled: true},
+    "-",
+    {label: "更多…", run: () => openMoveToProject(selection)},
+  ]);
+}
 // Only 活动 projects, grouped by source folder in the board's group order, labelled by alias.
-function projectPicker() {
-  const picker = select([], "", {"aria-label": "目标项目"});
+let projectPickerSequence = 0;
+function projectPicker({list = false, exclude = []} = {}) {
+  const name = "project-picker-" + ++projectPickerSequence;
+  const picker = list ? el("div", {class: "project-destination-list", role: "radiogroup", "aria-label": "目标项目"},
+    el("p", {}, "正在读取项目…")) : select([], "", {"aria-label": "目标项目"});
+  if (list) Object.defineProperty(picker, "value", {get: () => picker.querySelector("input:checked")?.value || ""});
   const fill = ({projects, sources, layout}) => {
     const place = new Map((layout.group_order || []).map((path, index) => [path.toLowerCase(), index]));
     const ordered = sources.map((source, index) => [source, index])
       .sort(([a, i], [b, j]) => (place.get(a.path.toLowerCase()) ?? Infinity) - (place.get(b.path.toLowerCase()) ?? Infinity) || i - j)
       .map(([source]) => source);
-    const active = projects.filter(project => !project.missing && project.status === "active");
+    const active = projects.filter(project => !project.missing && project.status === "active" && !exclude.includes(project.id));
     const groups = ordered.map(source => [source.label, active.filter(project => project.source === source.label)
       .sort((a, b) => a.name.localeCompare(b.name, "zh-CN", {numeric: true}))]).filter(([, list]) => list.length);
+    if (list) {
+      const current = picker.value;
+      picker.replaceChildren(...(groups.length ? groups.flatMap(([label, projects]) => [
+        el("h3", {}, label),
+        ...projects.map(project => el("label", {class: "project-destination"},
+          el("input", {type: "radio", name, value: project.id, checked: project.id === current}),
+          el("span", {class: "project-destination-row"}, el("strong", {}, project.name),
+            el("small", {title: project.path}, project.path)))),
+      ]) : [el("p", {}, "没有可移动到的活动项目")]));
+      return;
+    }
     picker.replaceChildren(...(groups.length ? groups.map(([label, list]) => el("optgroup", {label},
       list.map(project => el("option", {value: project.id}, project.name)))) :
       [el("option", {value: "", disabled: true}, "没有活动项目，请先在项目管理中设为活动")]));
   };
   if (moveProjects) fill(moveProjects);
-  Promise.all([api("/projects?activity=false"), api("/board/layout")]).then(([result, layout]) => {
-    moveProjects = {projects: result.projects, sources: result.sources, layout};
+  loadMoveProjects().then(data => {
     const current = picker.value;
-    fill(moveProjects);
-    if (current) picker.value = current;
-  }).catch(error => toast(error.message, "error"));
+    fill(data);
+    if (!list && current) picker.value = current;
+  }).catch(error => {
+    if (list && !picker.value) picker.replaceChildren(notice(error.message, "alert"));
+    else toast(error.message, "error");
+  });
   return picker;
 }
 async function moveToProject(ids, projectId) {
   if (!projectId) throw new Error("请选择项目");
   const result = await api("/items/move-to-project", "POST", {ids, project_id: projectId});
-  $("dialog").close();
+  if ($("dialog").open) $("dialog").close();
   await reload();
   toast("已把 " + result.moved + " 条待办移到「" + result.project_name + "」，已在本地标记完成", "success");
 }
@@ -1296,13 +1363,13 @@ function openMoveToProject(selection) {
   const items = selection.filter(item => item.kind === "todo" && writable(item) &&
     !(item.status === "completed" && state.moved?.[item.local_id]));
   const skipped = selection.length - items.length;
-  const target = items.length ? projectPicker() : null;
+  const target = items.length ? projectPicker({list: true}) : null;
   const submit = button("移动 " + items.length + " 条", event => action(event.currentTarget,
     () => moveToProject(items.map(item => item.local_id), target.value), dialogError), "primary");
   dialog("移到项目待办",
     items.length ? el("p", {}, items.map(item => item.title).join("、")) : null,
     skipped ? notice("已跳过 " + skipped + " 条不可移动的待办。") : null,
-    target ? field("目标项目", target) : null, items.length ? notice(moveNotice) : null,
+    target, items.length ? notice(moveNotice) : null,
     el("div", {class: "form-actions"}, button("取消", () => $("dialog").close()), target ? submit : null));
 }
 function openTrash(kind) {
