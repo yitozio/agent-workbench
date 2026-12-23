@@ -948,7 +948,7 @@ async function openReviewSettings(project, control) {
     field("重启命令（程序和每个参数各占一行）", command),
     field("工作目录（项目内相对路径）", cwd), field("超时（秒）", timeout),
     field("停止网址（可选，发送 POST）", stop), field("就绪检查网址（可选）", ready),
-    field("开始审核时打开（每行一个网址或相对路径）", targets),
+    field("验收环境打开目标（每行一个网址或相对路径）", targets),
     field("集成分支（执行者交付时快进到这里）", mergeBranch),
     field("发布到（发布分支，清理分支时保留；发布请新建任务人工完成）", releaseBranch),
     el("div", {class: "form-actions"}, button("取消", () => requestDialogClose($("dialog"))), save));
@@ -1039,9 +1039,8 @@ function watchReviewLaunch(projectId, initial) {
 
 function projectAgentLockBadge(project) {
   const lock = project.agent_lock;
-  if (!lock) return null;
-  const label = lock.active_task ? lock.active_task + " 执行中" :
-    lock.error || lock.task_id + (lock.stale ? " 锁已失效" : " 执行中");
+  if (!lock || (!lock.error && !lock.stale)) return null;
+  const label = lock.error || lock.task_id + " 锁已失效";
   return el("small", {class: "project-git-badge git-missing",
     title: [lock.executor, lock.started_at].filter(Boolean).join(" · ")}, label);
 }

@@ -1,6 +1,6 @@
 // README screenshots from tests/demo_fixture.py (made-up data only).
 // WORKBENCH_PLAYWRIGHT: path of the playwright module; WORKBENCH_BROWSER: browser channel (default msedge).
-// Restart the fixture before each run: the walkthrough dispatches and starts reviewing demo tasks.
+// Restart the fixture before each run: the walkthrough dispatches demo tasks.
 const {chromium} = require(process.env.WORKBENCH_PLAYWRIGHT || "playwright");
 const path = require("path");
 const fs = require("fs");
@@ -111,10 +111,9 @@ async function selectProject(page, name) {
   await shot(page, "execute");
   await closeDialog(page);
 
-  // 待审核：开始审核只改状态（交付已在集成分支），然后审核通过或退回
+  // 待审核：交付已在集成分支，可直接审核通过或退回
   await task(page, "支持导出 CSV");
   await shot(page, "task-detail");
-  await taskAction(page, "开始审核");
   await page.waitForTimeout(1500);
   if (!await page.locator("#board-view").getByRole("button", {name: "审核通过", exact: true}).count())
     await task(page, "支持导出 CSV");

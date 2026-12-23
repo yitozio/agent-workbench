@@ -254,7 +254,7 @@ def test_auto_exit_disabled_still_allows_explicit_exit(tmp_path, caplog):
     exits = []
     (tmp_path / "config.json").write_text('{"auto_exit": false}', encoding="utf-8")
     client = TestClient(create_app(home=tmp_path, on_exit=lambda: exits.append(True)))
-    assert client.post("/api/pages/tab/beat").json() == {"auto_exit": False}
+    assert client.post("/api/pages/tab/beat").json()["auto_exit"] is False
     assert client.post("/api/pages/tab/close").json() == {"ok": True}
     assert not exits
     with caplog.at_level(logging.INFO, logger="uvicorn.error"):
@@ -1078,10 +1078,10 @@ def test_task_dependencies_and_prompt(tmp_path):
     assert dependency_ids("T261130-01, T261130-02，T261130-03 T261130-01、T261130-04") == [
         "T261130-01", "T261130-02", "T261130-03", "T261130-04",
     ]
-    for status in ("todo", "draft", "approved", "queued", "in-progress", "blocked", "review", "reviewing", "done", "closed"):
+    for status in ("todo", "draft", "approved", "queued", "in-progress", "blocked", "review", "done", "closed"):
         before = {"status": status, "title": "前置", "sections": {"审核意见": ""}}
         result = with_dependencies({"depends": "T261130-01"}, {"T261130-01": before})
-        assert result["dependencies"][0]["satisfied"] == (status in {"review", "reviewing", "done", "closed"})
+        assert result["dependencies"][0]["satisfied"] == (status in {"review", "done", "closed"})
 
     app_root, _, _ = make_sources(tmp_path)
     client = TestClient(create_app(home=app_root))
@@ -1101,7 +1101,7 @@ def test_task_dependencies_and_prompt(tmp_path):
     assert listed()["dependencies"][1]["label"] == "依赖不存在"
     assert client.post("/api/tasks/action", json={**ref, "action": "approve"}).status_code == 200
     prompt = client.post("/api/prompts/executor", json={"tasks": [ref]}).json()
-    assert "review、reviewing、done 或 closed" in prompt["prompt"]
+    assert "review、done 或 closed" in prompt["prompt"]
     assert f"{first['id']} 待确认（draft）" in prompt["prompt"]
     assert f"{missing} 依赖不存在" in prompt["prompt"]
     assert "尽量把任务拆成可以相互独立执行的任务" in client.post(
@@ -1624,7 +1624,6 @@ def test_accept_without_conflict_merges_and_deletes_branch(tmp_path):
     project, git, repo, checkout, deliver, integrate = accept_repo(tmp_path)
     tip = deliver({"code.py": "value = 2\n"})
     integrate({"code.py": "value = 3\n"})
-    change_status(project, "T261206-90", "start_review")
     before = git("rev-parse", "HEAD")
     saved = change_status(project, "T261206-90", "accept")
     assert saved["status"] == "done"
@@ -1659,9 +1658,6 @@ def test_integrated_reviews_do_not_change_head(tmp_path, monkeypatch):
     monkeypatch.setattr(review, "git", no_switch)
     head = git("rev-parse", "HEAD")
     count = git("rev-list", "--count", "HEAD")
-    assert change_status(project, "T261206-90", "start_review")["status"] == "reviewing"
-    assert change_status(project, "T261206-91", "start_review")["status"] == "reviewing"
-    assert change_status(project, "T261206-91", "stop_review")["status"] == "review"
     assert change_status(project, "T261206-91", "reject")["status"] == "todo"
     card.write_text(card.read_text(encoding="utf-8").replace("review_group: ", "review_group: old").replace("review_base: ", "review_base: old"), encoding="utf-8")
     done = change_status(project, "T261206-90", "accept")
@@ -1685,7 +1681,6 @@ def test_no_project_sources_by_default(tmp_path):
 def test_accept_keeps_branch_when_worktree_has_changes(tmp_path):
     project, git, repo, checkout, deliver, _ = accept_repo(tmp_path)
     deliver({"code.py": "value = 2\n"})
-    change_status(project, "T261206-90", "start_review")
     (checkout / "notes.txt").write_text("not committed", encoding="utf-8")
     change_status(project, "T261206-90", "accept")
     assert git("branch", "--list", "agent/T261206-90") != ""
@@ -2036,3 +2031,19 @@ def test_project_order_defaults_restore_builtin_then_saved(tmp_path):
     registry.project_order_defaults(restore=True)
     assert [entry["label"] for entry in registry.sources] == ["beta", "alpha"]
     assert registry.state_keys() == [entry["key"] for entry in reversed_states]
+
+
+def test_runtime_static_version_and_katex_assets(tmp_path):
+    app_root, _, _ = make_sources(tmp_path)
+    client = TestClient(create_app(home=app_root))
+    runtime = client.get("/api/runtime")
+    assert runtime.status_code == 200
+    version = runtime.json().get("static_version")
+    assert isinstance(version, str) and len(version) == 12
+
+    beat = client.post("/api/pages/test-page/beat")
+    assert beat.status_code == 200
+    assert beat.json().get("static_version") == version
+
+    assert client.get("/static/vendor/katex/katex.min.js").status_code == 200
+    assert client.get("/static/vendor/katex/katex.min.css").status_code == 200

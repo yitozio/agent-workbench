@@ -24,10 +24,6 @@ body { background: radial-gradient(1200px 600px at 10% -10%, #e9f0ff 0%, transpa
   radial-gradient(1000px 600px at 110% 0%, #f3ecff 0%, transparent 55%), #f5f5f7; min-height: 100vh; }
 :focus-visible { outline: 3px solid rgba(0, 122, 255, .45); outline-offset: 2px; }
 /* Project state tokens: one colour per state everywhere in the workbench. */
-:root { --state-active: #30b158; --state-dormant: #8e8e93; --state-archived: #5856d6; }
-.state-active, .projects-view .state-active { --state: var(--state-active); }
-.state-dormant, .projects-view .state-dormant { --state: var(--state-dormant); }
-.state-archived, .projects-view .state-archived { --state: var(--state-archived); }
 .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--state); flex: none; }
 [data-board-status] { display: inline-flex; align-items: center; gap: 6px; }
 
@@ -147,7 +143,7 @@ main { padding-top: 12px; }
 .wb-add button { min-height: 32px; }
 .wb-state { border-radius: 999px; padding: 4px 26px 4px 11px; font-size: 12.5px; border: 0; }
 .wb-state[class*="state-"] {
-  color: var(--state); background-color: color-mix(in srgb, var(--state) 14%, transparent); border: 0; font-weight: 640;
+  color: color-mix(in srgb, var(--state) 72%, #1d1d1f); background-color: color-mix(in srgb, var(--state) 14%, transparent); border: 0; font-weight: 640;
 }
 .status { border-radius: 999px; padding: 2px 9px; font-size: 12px; font-weight: 600; }
 .status.new, .status.modified { color: #0062d1; background: rgba(0, 122, 255, .12); }
@@ -223,17 +219,34 @@ dialog[open] { animation: sheet-in .28s cubic-bezier(.2, .9, .3, 1.15); }
 }
 
 /* Agent tasks */
-:root { --task-draft: #8e8e93; --task-approved: #007aff; --task-in-progress: #ff9500; --task-blocked: #ff3b30; --task-review: #af52de; --task-done: #30b158; }
+:root {
+  --task-todo: #7c93b0;
+  --task-planning: #6366f1;
+  --task-draft: #f59e0b;
+  --task-approved: #0a84ff;
+  --task-queued: #14b8a6;
+  --task-in-progress: #0ea5e9;
+  --task-blocked: #ef4444;
+  --task-review: #a855f7;
+  --task-done: #22c55e;
+  --task-closed: #a1a1aa;
+  --task-todo-item: #b08968;
+  --task-archived: var(--state-archived);
+}
+.task-todo { --task: var(--task-todo); }
+.task-planning { --task: var(--task-planning); }
 .task-draft { --task: var(--task-draft); }
 .task-approved { --task: var(--task-approved); }
+.task-queued { --task: var(--task-queued); }
 .task-in-progress { --task: var(--task-in-progress); }
 .task-blocked { --task: var(--task-blocked); }
 .task-review { --task: var(--task-review); }
-.task-reviewing { --task: #007e87; }
 .task-done { --task: var(--task-done); }
-.task-closed { --task: #aeaeb2; }
+.task-closed { --task: var(--task-closed); }
+.task-filter-neutral { --task: var(--task-todo-item); }
+.task-archived { --task: var(--task-archived); }
 .task-card.closed { opacity: .62; }
-.pill[class*="task-"] { color: var(--task); background: color-mix(in srgb, var(--task) 14%, transparent); }
+.pill[class*="task-"] { color: color-mix(in srgb, var(--task) 78%, #1d1d1f); background: color-mix(in srgb, var(--task) 14%, #fff); }
 .pill[class*="task-"] i { background: var(--task); }
 .pill { display: inline-flex; align-items: center; gap: 5px; border-radius: 999px; padding: 2px 9px; font-size: 12px; font-weight: 620; white-space: nowrap; }
 .pill i { width: 7px; height: 7px; border-radius: 50%; }
@@ -272,13 +285,10 @@ dialog[open] { animation: sheet-in .28s cubic-bezier(.2, .9, .3, 1.15); }
 .wb-todo:hover .mini-link, .mini-link:focus-visible { opacity: 1; }
 .task-row { cursor: pointer; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; }
 .task-row .todo-detail span { font-size: 14px; }
-.task-todo { --task: #32ade6; }
-.task-planning { --task: #6957c8; }
 .folder-summary { list-style: none; padding: 0; margin: 8px 0 12px; display: grid; gap: 10px; max-height: 320px; overflow: auto; }
 .folder-summary > li { display: grid; gap: 3px; padding: 10px 12px; border-radius: 14px; background: var(--fill); }
 .folder-summary code { font-family: ui-monospace, "SF Mono", Consolas, monospace; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .folder-summary ul { list-style: none; padding: 0; margin: 4px 0 0; display: grid; gap: 2px; font-size: 13.5px; }
-.task-archived { --task: var(--state-archived); }
 .column-action { opacity: 1; font-size: 12px; }
 .eye-toggle { display: inline-flex; align-items: center; gap: 6px; }
 .eye-toggle[aria-pressed="true"] { background: color-mix(in srgb, var(--state-archived) 14%, transparent); color: var(--state-archived); }
@@ -307,6 +317,9 @@ dialog[open] { animation: sheet-in .28s cubic-bezier(.2, .9, .3, 1.15); }
 
 /* Markdown in task details */
 .md { font-size: 14px; line-height: 1.6; overflow-wrap: anywhere; }
+.md .katex { font-size: 1.05em; }
+.md .katex-display { overflow-x: auto; overflow-y: hidden; }
+.md .katex-display > .katex { width: max-content; min-width: 100%; }
 .md > * + * { margin-top: 6px; }
 .md p { margin: 0; }
 .todo-view .md > p + p, .task-section .md > p + p { margin-top: .75em; }
@@ -481,8 +494,6 @@ h3.board-group-title .board-item-group-toggle { font-size: inherit; }
 :is(.board-rows, #home-view .home-task-groups) .task-row.dragging :is(.task-row-title, .task-row-status) { cursor: grabbing; }
 :is(.board-rows, #home-view .home-task-groups) .task-row.drop-before { box-shadow: inset 0 3px var(--brand); }
 :is(.board-rows, #home-view .home-task-groups) .task-row.drop-after { box-shadow: inset 0 -3px var(--brand); }
-.task-filter-neutral { --task: #aeaeb2; }
-.pill.task-filter-neutral { color: var(--muted); }
 :root { --board-selection-reserve: 120px; }
 #board-view { padding-bottom: var(--board-selection-reserve); }
 .board-selection {
@@ -587,7 +598,6 @@ h3.board-group-title .board-item-group-toggle { font-size: inherit; }
 .board-item-group-toggle { display: inline-flex; gap: 6px; align-items: center; border: 0; padding: 0; background: none; font: inherit; font-size: 12px; }
 .board-item-group .task-filter-dot { background: var(--task, #aeaeb2); }
 
-.task-queued { --task: #008e91; }
 .task-dispatch-mark { margin-inline-start: 5px; color: var(--muted); font-size: 11px; }
 .task-dispatch-mark.overdue { color: #9c4c00; background: #fff1d8; padding-inline: 4px; border-radius: 8px; }
 

@@ -15,7 +15,7 @@ function applyStates(states) {
 
 }
 const taskStates = {"in-progress": "进行中", "handed-off": "已交接", blocked: "阻塞", done: "已完成"};
-const boardTaskOrder = ["reviewing", "review", "blocked", "in-progress", "queued", "approved", "todo", "planning", "draft", "done", "closed"];
+const boardTaskOrder = ["review", "blocked", "in-progress", "queued", "approved", "todo", "planning", "draft", "done", "closed"];
 const boardTaskSortKey = "wb-board-task-sort";
 let boardTaskSort = readStored(boardTaskSortKey, "status") === "manual" ? "manual" : "status";
 function setBoardTaskSort(value) {
@@ -1174,7 +1174,7 @@ function renderHome() {
 
 function homeAgentTasks() {
   const tasks = (wb.active || []).flatMap(project => project.tasks || []).filter(task => !task.archived);
-  const groups = ["blocked", "review", "reviewing", "in-progress", "queued", "approved", "todo", "planning", "draft"]
+  const groups = ["blocked", "review", "in-progress", "queued", "approved", "todo", "planning", "draft"]
     .map(status => [status, tasks.filter(task => task.status === status)])
     .filter(([, items]) => items.length);
   if (!groups.length) return emptyLine("活动项目没有进行中的 Agent 任务");
@@ -1398,7 +1398,7 @@ function renderBoardItemGroup(status, label, entries, makeRow, groupKeys) {
   heading.groupKeys = keys;
   return [heading, collapsed ? null : entries.map((entry, index) => makeRow(entry, index))];
 }
-const boardGroupHints = {reviewing: "正在试用任务版本", review: "核对执行结果后验收", approved: "Ctrl 点击标题全选后复制执行提示词",
+const boardGroupHints = {review: "核对执行结果后验收", approved: "Ctrl 点击标题全选后复制执行提示词",
   queued: "已交给执行者，可再次复制", planning: "已交给规划者，可再次复制或撤回", draft: "核对后批准", todo: "Ctrl 点击标题全选后复制规划提示词"};
 function boardCardItems(card, {open, finished, agentTasks}) {
   return [agentTasks.map(task => boardTaskRow(task)), open.map(boardTodoRow), doneSection(card, finished)];
@@ -1465,7 +1465,7 @@ function projectCard(card, items) {
 }
 
 const manualTaskActions = [
-  ["approve", "批准"], ["unplan", "撤回规划"], ["undispatch", "撤回派发"], ["withdraw", "撤回批准"], ["accept", "审核通过"], ["mark_review", "标为待审核"], ["mark_done", "标为已完成"], ["start_review", "开始审核"], ["stop_review", "结束审核"],
+  ["approve", "批准"], ["unplan", "撤回规划"], ["undispatch", "撤回派发"], ["withdraw", "撤回批准"], ["accept", "审核通过"], ["mark_review", "标为待审核"], ["mark_done", "标为已完成"],
   ["reject", "退回重新规划"], ["unreject", "撤销退回"], ["close", "放弃"], ["reopen", "重新打开"],
   ["archive", "存档"], ["unarchive", "取消存档"],
 ];
@@ -1728,7 +1728,7 @@ function boardBatchActions(selected, {includeStatus = false} = {}) {
   const promote = {name: "promote", label: "转为 Agent 任务", count: promoteCount,
     run: control => convertBoardItems(selected, "task", control)};
   const actions = [
-    ...status.filter(item => includeStatus || ["start_review", "stop_review", "accept", "mark_review", "mark_done", "approve", "reject", "unreject", "archive", "reopen"].includes(item.name)),
+    ...status.filter(item => includeStatus || ["accept", "mark_review", "mark_done", "approve", "reject", "unreject", "archive", "reopen"].includes(item.name)),
     ...boardExecutionChoices(selected).map(choice => ({...choice, count: choice.tasks.length,
       run: control => executeBoardItems(selected, control, choice.name)})),
     ...(promoteCount ? [promote, plan] : [plan]),
@@ -1854,9 +1854,7 @@ function renderBoardFilters() {
   const signature = JSON.stringify(states);
   if (host.dataset.states !== signature) {
     host.dataset.states = signature;
-    const taskOptions = Object.entries(taskLabels).filter(([key]) => key !== "archived")
-      .map(([key, label]) => [key, label, "task-" + key])
-      .concat([["project-todo", "项目待办", "task-filter-neutral"]]);
+    const taskOptions = taskColorOptions.filter(([key]) => key !== "archived");
     const [hide, box] = checks("隐藏无匹配项目", wb.hideEmptyBoardProjects, {id: "board-hide-empty"});
     box.addEventListener("change", () => {
       wb.hideEmptyBoardProjects = box.checked;

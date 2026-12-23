@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import re
@@ -391,7 +392,7 @@ class TaskMerge(BaseModel, extra="forbid"):
 class TaskAction(BaseModel, extra="forbid"):
     project_id: str
     task_id: str
-    action: Literal["start_review", "stop_review", "approve", "withdraw", "accept", "mark_review", "mark_done", "reject", "unreject", "close", "reopen", "archive", "unarchive", "dispatch", "undispatch", "redispatch", "halt", "unplan"]
+    action: Literal["approve", "withdraw", "accept", "mark_review", "mark_done", "reject", "unreject", "close", "reopen", "archive", "unarchive", "dispatch", "undispatch", "redispatch", "halt", "unplan"]
     feedback: str = ""
 
 
@@ -722,9 +723,17 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
     def index():
         return FileResponse(STATIC / "index.html")
 
+    def static_asset_version() -> str:
+        entries = [
+            f"{path.name}:{stat.st_mtime_ns}:{stat.st_size}"
+            for path in sorted(STATIC.iterdir())
+            if path.is_file() and (stat := path.stat())
+        ]
+        return hashlib.sha1("\n".join(entries).encode("utf-8")).hexdigest()[:12]
+
     @app.get("/api/runtime")
     def runtime():
-        return {"launcher_id": launcher_id, "instance": review_instance}
+        return {"launcher_id": launcher_id, "instance": review_instance, "static_version": static_asset_version()}
 
     @app.post("/api/exit")
     def exit_app(background: BackgroundTasks, restart_pid: int | None = None,
@@ -741,7 +750,7 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
     def page_beat(page: str):
         if watch:
             watch.beat(page[:64])
-        result = {"auto_exit": watch is not None}
+        result = {"auto_exit": watch is not None, "static_version": static_asset_version()}
         if lifecycle is not None:
             result.update(pid=getpid(), started=lifecycle.started, previous_exit=lifecycle.previous_exit)
         return result
@@ -1639,7 +1648,7 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
     def open_review_checkout(body: TaskRef):
         project = project_of(body.project_id)
         task = read_task(task_path(project, body.task_id))
-        if not task or task["archived"] or task["status"] not in {"review", "reviewing"} or not task["review_delivery"]:
+        if not task or task["archived"] or task["status"] != "review" or not task["review_delivery"]:
             raise ValueError("任务没有可打开的交付仓库")
         # The delivery is already on the integration branch: open the main checkout, never a task worktree.
         from workbench.review import review_repository

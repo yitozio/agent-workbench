@@ -21,7 +21,7 @@ TASK_DIR = Path(".workbench") / "tasks"
 TASK_ID = re.compile(r"^T\d{6}-\d{2,3}$")
 STATUSES = {
     "todo": "待规划", "planning": "规划中", "draft": "待确认", "approved": "待执行", "queued": "已派发", "in-progress": "执行中",
-    "blocked": "阻塞", "review": "待审核", "reviewing": "正审核", "done": "已完成", "closed": "已放弃",
+    "blocked": "阻塞", "review": "待审核", "done": "已完成", "closed": "已放弃",
 }
 # Status changes the person may make from the workbench; agents edit the files themselves.
 TRANSITIONS = {
@@ -33,12 +33,10 @@ TRANSITIONS = {
     "redispatch": ({"in-progress"}, "queued"),
     "halt": ({"in-progress"}, "approved"),
     "undispatch": ({"queued"}, "approved"),
-    "start_review": ({"review"}, "reviewing"),
-    "stop_review": ({"reviewing"}, "review"),
-    "accept": ({"review", "reviewing"}, "done"),
+    "accept": ({"review"}, "done"),
     "mark_review": ({"blocked"}, "review"),
     "mark_done": ({"blocked"}, "done"),
-    "reject": ({"review", "reviewing", "blocked", "draft"}, "todo"),
+    "reject": ({"review", "blocked", "draft"}, "todo"),
     "unreject": ({"todo"}, None),
     "close": ({"todo", "planning", "draft", "approved", "queued", "in-progress", "blocked"}, "closed"),
     "reopen": ({"done", "closed"}, "draft"),
@@ -48,7 +46,7 @@ FEEDBACK_EDITABLE = EDITABLE | {"planning"}
 EDIT_SECTIONS = {"goal": "目标", "criteria": "完成标准", "notes": "说明"}
 FIELDS = ("id", "title", "status", "author", "executor", "depends", "created", "updated", "archived", "dispatched", "completed", "returned_from", "review_base", "review_conflict", "review_group")
 FINISHED = {"done", "closed"}
-DEPENDENCY_SATISFIED = FINISHED | {"review", "reviewing"}
+DEPENDENCY_SATISFIED = FINISHED | {"review"}
 DEPENDENCY_EDITABLE = {"todo", "draft", "approved", "queued", "blocked"}
 SECTIONS = ("目标", "完成标准", "说明", "执行总结", "阻塞", "执行记录", "审核意见")
 TEMPLATE = """---
@@ -278,6 +276,8 @@ def read_task(path):
     if not TASK_ID.match(identifier) or identifier != path.stem:
         return None
     status = meta.get("status", "draft")
+    if status == "reviewing":
+        status = "review"
     feedback = FEEDBACK_SECTION.search(text)
     parsed = {
         **{key: meta.get(key, "") for key in FIELDS}, "id": identifier,
@@ -540,8 +540,8 @@ def change_status(project, identifier, action, feedback="", *, schedule_review=N
             raise ValueError("此任务没有可撤销的退回记录")
         feedback = "撤销退回"
     text = path.read_text(encoding="utf-8-sig")
-    event = {"start_review": "start", "stop_review": "stop", "accept": "accept", "reject": "reject"}.get(action)
-    if action == "reject" and task["status"] not in {"review", "reviewing"}:
+    event = {"accept": "accept", "reject": "reject"}.get(action)
+    if action == "reject" and task["status"] != "review":
         event = None
     # 审核 is only a status: it tells the person which deliveries they have not looked at yet.
     # The code is already on the integration branch, so no Git and no delivery-record check here.
@@ -552,7 +552,7 @@ def change_status(project, identifier, action, feedback="", *, schedule_review=N
                 text = set_field(text, field, "")
     text = set_field(text, "status", target)
     returned_from = ""
-    if action == "reject" and task["status"] in {"draft", "review", "reviewing"}:
+    if action == "reject" and task["status"] in {"draft", "review"}:
         returned_from = "draft" if task["status"] == "draft" else "review"
     if returned_from or task["returned_from"]:
         text = set_field(text, "returned_from", returned_from)
@@ -576,7 +576,7 @@ def change_status(project, identifier, action, feedback="", *, schedule_review=N
             original = "\n".join(f"  {line}" if line else "" for line in block.splitlines())
             text = append_section(text, "执行记录", f"- {now} 已解除阻塞（{operation}），原阻塞说明：\n{original}")
     feedback = feedback.strip()
-    if action == "reject" and task["status"] in {"review", "reviewing"} and not feedback:
+    if action == "reject" and task["status"] == "review" and not feedback:
         feedback = "退回重新规划"
     if feedback:
         entry = f"- {stamp()}（{STATUSES[task['status']]} → {STATUSES[target]}）：{feedback_body(feedback)}"
@@ -671,6 +671,8 @@ def remove_task_dependencies(project, identifier, identifiers):
     text = path.read_bytes().decode("utf-8")
     meta, _ = parse(text.lstrip("\ufeff"))
     status = meta.get("status", "draft")
+    if status == "reviewing":
+        status = "review"
     if status not in DEPENDENCY_EDITABLE:
         raise ValueError(f"任务当前为「{STATUSES.get(status, status)}」，不能解除依赖")
     current = dependency_ids(meta.get("depends", ""))
@@ -993,7 +995,7 @@ def executor_prompt(tasks, app_root=None):
         )
 
     dep_rule = (
-        "1. 读任务卡（.workbench/tasks/<编号>.md）：depends 须为 review、reviewing、done 或 closed，且交付记录证明产出可用；否则跳过并记录等哪个任务。"
+        "1. 读任务卡（.workbench/tasks/<编号>.md）：depends 须为 review、done 或 closed，且交付记录证明产出可用；否则跳过并记录等哪个任务。"
         if has_deps else
         "1. 读任务卡（.workbench/tasks/<编号>.md），确认无阻塞依赖。"
     )

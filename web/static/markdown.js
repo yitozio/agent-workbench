@@ -43,6 +43,63 @@ function pathLink(path, base, inner) {
     ' title="' + escapeHtml((base && !absolute ? base.replace(/[\\/]+$/, "") + "\\" : "") + raw) + '">' + inner + "</a>";
 }
 
+let katexMissingWarned = false;
+
+function renderMath(source, tex, displayMode) {
+  const katex = globalThis.katex;
+  if (typeof katex?.renderToString === "function") {
+    try {
+      return katex.renderToString(tex, {
+        displayMode, throwOnError: false, strict: "ignore", trust: false,
+      });
+    } catch {
+      // Fall back to the original source if the renderer fails.
+    }
+  } else if (!katexMissingWarned) {
+    katexMissingWarned = true;
+    console.warn("KaTeX renderer is unavailable; rendering LaTeX source as plain text.");
+  }
+  return escapeHtml(source);
+}
+
+// Match code and link destinations first so their delimiters stay literal.
+const mathToken = new RegExp(
+  "`[^`]+`" +
+  "|!?\\[[^\\]\\n]*\\]\\([^\\s)]+\\)" +
+  "|https?:\\/\\/[^\\s<]+" +
+  "|(?<!\\\\)\\$\\$([^`\\n]+?)(?<!\\\\)\\$\\$" +
+  "|(?<!\\\\)\\\\\\[([^`\\n]+?)(?<!\\\\)\\\\\\]" +
+  "|(?<!\\\\)\\\\\\(([^`\\n]+?)\\\\\\)" +
+  "|(?<![\\\\$])\\$(?![\\s$])([^`$\\n]*?[^\\s`$\\\\])\\$(?![\\d$])" +
+  "|(\\\\\\$)",
+  "g"
+);
+
+const displayMathStart = /^\s*(\$\$|\\\[)/;
+
+function displayMath(lines, start) {
+  const opener = lines[start].trimStart().match(displayMathStart);
+  if (!opener) return null;
+  const close = opener[1] === "$$" ? "$$" : "\\]";
+  const body = [];
+  for (let end = start; end < lines.length; end++) {
+    const line = end === start ? lines[end].trimStart().slice(opener[1].length) : lines[end];
+    if (/^\s*```/.test(line)) return null;
+    if (line.trimEnd().endsWith(close)) {
+      body.push(line.trimEnd().slice(0, -close.length));
+      const tex = body.join("\n").trim();
+      if (tex) {
+        const source = lines.slice(start, end + 1).join("\n");
+        return {end, html: '<div class="md-display-math">' + renderMath(source, tex, true) + "</div>"};
+      }
+      return null;
+    }
+    if (end > start && !line.trim()) return null;
+    body.push(line);
+  }
+  return null;
+}
+
 function inlineMarkdown(text, imageUrl, options = {}) {
   const fragments = [];
   const hold = html => {
@@ -55,7 +112,18 @@ function inlineMarkdown(text, imageUrl, options = {}) {
     if (/^[A-Za-z]:[\\/]/.test(path)) base = path.replace(/&amp;/g, "&");
     return html;
   };
-  let html = escapeHtml(text).replace(inlineToken, (match, code, markup, web, absolute, relative) => {
+  const protectedText = text.replace(mathToken, (match, displayDollars, displayBrackets, parens, dollars, escapedDollar) => {
+    if (displayDollars !== undefined || displayBrackets !== undefined) {
+      const tex = (displayDollars ?? displayBrackets).trim();
+      return tex ? hold(renderMath(match, tex, true)) : match;
+    }
+    if (parens !== undefined || dollars !== undefined) {
+      return hold(renderMath(match, parens ?? dollars, false));
+    }
+    if (escapedDollar !== undefined) return hold("$");
+    return match;
+  });
+  let html = escapeHtml(protectedText).replace(inlineToken, (match, code, markup, web, absolute, relative) => {
     if (code !== undefined) {
       const path = code.trim();
       return hold(options.paths && isLocalPath(path) ? link(path, "<code>" + code + "</code>") : "<code>" + code + "</code>");
@@ -91,8 +159,25 @@ function tableCells(line) {
   let cell = "";
   let hasPipe = false;
   const row = line.trim();
+  const inlineMathPattern = /^(?:(?<!\\)\$\$([^`\n]+?)(?<!\\)\$\$|(?<!\\)\\\[([^`\n]+?)(?<!\\)\\\]|(?<!\\)\\\(([^`\n]+?)\\\)|(?<![\\$])\$(?![\s$])([^`$\n]*?[^\s`$\\])\$(?![\d$]))/;
   for (let index = 0; index < row.length; index++) {
     const char = row[index];
+    if (char === "`") {
+      const close = row.indexOf("`", index + 1);
+      if (close !== -1) {
+        cell += row.slice(index, close + 1).replace(/\\\|/g, "|");
+        index = close;
+        continue;
+      }
+    }
+    if (char === "$" || char === "\\") {
+      const mathMatch = row.slice(index).match(inlineMathPattern);
+      if (mathMatch) {
+        cell += mathMatch[0];
+        index += mathMatch[0].length - 1;
+        continue;
+      }
+    }
     if (char === "\\" && /[\\|]/.test(row[index + 1] || "")) {
       cell += row[index + 1] === "|" ? "|" : row.slice(index, index + 2);
       index++;
@@ -128,7 +213,7 @@ function markdownTable(lines, start, inline) {
   ).join("") + "</tr>";
   const body = [];
   let end = start + 2;
-  for (; end < lines.length && lines[end].trim() && !tableBlockStart.test(lines[end]); end++) {
+  for (; end < lines.length && lines[end].trim() && !tableBlockStart.test(lines[end]) && !displayMathStart.test(lines[end]); end++) {
     body.push(row(tableCells(lines[end]).cells, "td"));
   }
   const html = '<div class="md-table"><table><thead>' + row(header.cells, "th") +
@@ -158,6 +243,14 @@ function markdownHtml(source, imageUrl, options = {}) {
       const code = [];
       while (++index < lines.length && !/^\s*```/.test(lines[index])) code.push(lines[index]);
       out.push("<pre><code>" + escapeHtml(code.join("\n")) + "</code></pre>");
+      continue;
+    }
+    const formula = displayMath(lines, index);
+    if (formula) {
+      flush();
+      if (!(lists.length && /^\s+/.test(line))) closeLists();
+      out.push(formula.html);
+      index = formula.end;
       continue;
     }
     const item = line.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);

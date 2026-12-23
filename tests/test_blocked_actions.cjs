@@ -6,6 +6,8 @@ const vm = require("node:vm");
 
 // canUnreject / canRestoreTodo live in workbench.js; the todo branch is evaluated for every status.
 const context = vm.createContext({URLSearchParams, addEventListener() {}, localStorage: {getItem: () => null},
+  readStored: (_key, fallback) => fallback,
+  document: {createElement: () => ({}), head: {append() {}}},
   canUnreject: () => false, canRestoreTodo: () => false});
 for (const file of ["markdown.js", "tasks.js"]) {
   vm.runInContext(fs.readFileSync(path.join(__dirname, "../web/static", file), "utf8"), context);
@@ -25,7 +27,7 @@ test("blocked tasks offer 标为待审核 and 标为已完成 without changing t
 });
 
 test("only blocked tasks get the manual mark actions", () => {
-  for (const status of ["todo", "draft", "approved", "queued", "in-progress", "review", "reviewing", "done", "closed"]) {
+  for (const status of ["todo", "draft", "approved", "queued", "in-progress", "review", "done", "closed"]) {
     const names = context.taskNextActions({...blocked, status}).map(action => action.name);
     assert.ok(!names.includes("mark_review") && !names.includes("mark_done"), status);
   }

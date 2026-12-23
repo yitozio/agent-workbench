@@ -32,9 +32,9 @@ STATES = {"active": "活动", "dormant": "休眠", "archived": "存档"}
 # Built-in states keep their meaning (活动 drives 今天 and the board default, new folders start as
 # 休眠, 存档 is left out of Agent tasks); they can be renamed and recoloured but not removed.
 DEFAULT_STATES = [
-    {"key": "active", "label": "活动", "color": "#30b158", "builtin": True},
-    {"key": "dormant", "label": "休眠", "color": "#8e8e93", "builtin": True},
-    {"key": "archived", "label": "存档", "color": "#5856d6", "builtin": True},
+    {"key": "active", "label": "活动", "color": "#22c55e", "builtin": True},
+    {"key": "dormant", "label": "休眠", "color": "#9ca3af", "builtin": True},
+    {"key": "archived", "label": "存档", "color": "#6366f1", "builtin": True},
 ]
 STATE_KEY = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 STATE_COLOR = re.compile(r"^#[0-9a-fA-F]{6}$")

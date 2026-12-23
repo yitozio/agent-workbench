@@ -1839,6 +1839,14 @@ const pageId = crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).s
 let serviceRetry = 0;
 let pageContactPending = false;
 let servicePid;
+let staticVersion;
+let promptedStaticVersion;
+function notifyStaticUpdate(nextVersion) {
+  if (!nextVersion || promptedStaticVersion === nextVersion) return;
+  promptedStaticVersion = nextVersion;
+  toast("界面已更新，点击刷新以加载最新功能", "warning",
+    button("刷新页面", () => location.reload(), "outline"), 30000);
+}
 async function pageBeat() {
   if (exited || pageContactPending) return;
   pageContactPending = true;
@@ -1854,15 +1862,20 @@ async function pageBeat() {
     });
     if (!response.ok) throw new Error();
     const runtime = await response.json();
-    if (!banner.hidden || (servicePid && runtime.pid && servicePid !== runtime.pid)) {
+    const restarted = Boolean(servicePid && runtime.pid && servicePid !== runtime.pid);
+    const staticChanged = Boolean(staticVersion && runtime.static_version && staticVersion !== runtime.static_version);
+    if (!banner.hidden || restarted) {
       await reload();
       await loadWorkbench();
       banner.hidden = true;
     }
-    if (servicePid && runtime.pid && servicePid !== runtime.pid) {
+    if (staticChanged) {
+      notifyStaticUpdate(runtime.static_version);
+    } else if (restarted) {
       toast("工作台已于 " + runtime.started.slice(11, 16) + " 重启，原因：" + runtime.previous_exit);
     }
     if (runtime.pid) servicePid = runtime.pid;
+    if (!staticVersion && runtime.static_version) staticVersion = runtime.static_version;
   } catch {
     if (!exited) {
       banner.hidden = false;

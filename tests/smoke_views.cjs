@@ -528,44 +528,22 @@ async function checkReview(browser, url, folder) {
     await page.goto(url + "/#board");
     assert.equal(await page.locator("#board-toggle-status").count(), 0);
     const card = page.locator(".task-row").filter({hasText: "审核交付示例"});
-    const cardIn = label => card.filter({has: page.locator(".task-row-status").getByText(label, {exact: true})});
     await card.click();
     const panel = page.locator(".task-panel");
-    const start = panel.getByRole("button", {name: "开始审核", exact: true});
-    await start.waitFor();
-    assert.equal(await panel.getByRole("button", {name: "审核通过", exact: true}).count(), 1);
-    // 审核通过 is the first (primary) action of a task waiting for review.
-    assert.equal(await panel.locator("button.primary").first().textContent().then(text => text.includes("审核通过")), true);
+    await panel.getByRole("button", {name: "审核通过", exact: true}).waitFor();
+    assert.equal(await panel.getByRole("button", {name: /开始审核|结束审核/}).count(), 0);
+    assert.equal(await page.getByText("正审核", {exact: true}).count(), 0);
+    assert.match(await panel.locator("button.primary").first().textContent(), /审核通过/);
     if (!folder) return;
     const dialog = page.locator("#confirm-dialog");
     const {projects} = await (await page.request.get(url + "/api/projects?activity=false")).json();
     const project = projects.find(entry => entry.name === "smoke");
-    await start.click();
-    const reviewingCard = cardIn("正审核");
-    await reviewingCard.scrollIntoViewIfNeeded();
-    if (!await panel.isVisible()) await reviewingCard.click();
+    await panel.getByRole("button", {name: "打开交付仓库", exact: true}).waitFor();
     await panel.getByText(/交付：agent\/demo-review@/).waitFor();
-    await page.screenshot({path: join(folder, "reviewing-column.png")});
-    if (launchFolder) {
-      await page.locator("#toast").getByText(/重启中/).waitFor();
-      await page.screenshot({path: join(launchFolder, "restart-progress.png")});
-      await page.getByRole("button", {name: "重试重启", exact: true}).waitFor();
-      await page.locator("#toast").getByText(/退出码 17/).waitFor();
-      await page.screenshot({path: join(launchFolder, "restart-failure.png")});
-      const reply = await page.request.put(url + "/api/projects/" + project.id + "/review-settings",
-        {data: {ready_url: url + "/api/runtime"}});
-      assert.equal(reply.ok(), true);
-      await page.getByRole("button", {name: "重试重启", exact: true}).click();
-      const stop = panel.getByRole("button", {name: "结束审核", exact: true});
-      await stop.click();
-      await cardIn("待审核").waitFor();
-      assert.equal(require("node:child_process").execFileSync("git",
-        ["-C", project.path, "branch", "--show-current"], {encoding: "utf8"}).trim(), "main");
-      if (!await start.isVisible()) await card.click();
-      await start.click();
-      await reviewingCard.waitFor();
-      if (!await panel.isVisible()) await reviewingCard.click();
-    }
+    await page.screenshot({path: join(folder, "review-detail.png")});
+    await card.click();
+    await page.screenshot({path: join(folder, "board-sidebar.png")});
+    await card.click();
     // 审核通过 only sets the status (the delivery is already on main): no confirmation, the toast names the commit.
     await panel.getByRole("button", {name: "审核通过", exact: true}).click();
     await page.locator("#toast").getByText(/T261205-99 已审核通过/).waitFor();
@@ -603,15 +581,15 @@ async function checkReview(browser, url, folder) {
     const selection = page.locator("#board-selection");
     await selection.getByRole("button", {name: "审核通过（2）", exact: true}).waitFor();
     assert.equal(await selection.getByRole("button", {name: /组合审核/}).count(), 0);
-    await rows[0].click({button: "right"});
-    await page.locator(".context-menu").getByText("审核通过（2）", {exact: true}).waitFor();
+    await rows[0].locator(".task-row-title").click({button: "right"});
+    await page.locator(".context-menu").getByRole("menuitem", {name: "审核通过（2）", exact: true}).waitFor();
     await page.screenshot({path: join(folder, "batch-review.png")});
-    await page.locator(".context-menu").getByText("审核通过（2）", {exact: true}).click();
+    await page.locator(".context-menu").getByRole("menuitem", {name: "审核通过（2）", exact: true}).click();
     await page.locator("#toast").getByText(/已审核通过 2 项/).waitFor();
     await until(async () => (await taskOf("T261205-97"))?.status === "done");
     assert.equal(git("branch", "--show-current"), "main");
     // No pending-release count and no publish action on the board.
-    git("branch", "dev", "main~2");
+    git("branch", "dev", "main~1");
     git("branch", "feat", "main");
     const settingsPath = url + "/api/projects/" + encodeURIComponent(project.id) + "/review-settings";
     const current = await (await page.request.get(settingsPath)).json();
@@ -1231,10 +1209,12 @@ async function verifyProjectAgentLock(browser, url, screenshot) {
     const activate = await page.request.post("/api/projects", {data: {ids: [project.id], status: "active"}});
     assert.ok(activate.ok(), await activate.text());
     await page.goto("/#board");
-    const label = page.locator(".project-head").getByText("T261207-31 执行中", {exact: true});
-    await label.waitFor();
-    await label.scrollIntoViewIfNeeded();
-    await page.screenshot({path: screenshot, animations: "disabled"});
+    const head = page.locator(".project-head").filter({hasText: "non-git-lock"});
+    await head.waitFor();
+    await head.getByText("非 git", {exact: true}).waitFor();
+    assert.equal(await head.getByText("T261207-31 执行中", {exact: true}).count(), 0);
+    await head.scrollIntoViewIfNeeded();
+    if (screenshot) await page.screenshot({path: screenshot, animations: "disabled"});
     const restore = await page.request.post("/api/projects", {data: {ids: [project.id], status: project.status}});
     assert.ok(restore.ok(), await restore.text());
     console.log("Non-Git project lock badge OK");
@@ -1508,6 +1488,9 @@ async function verifyBoardSidebarStates(browser, url) {
     const rail = page.locator("#board-filters");
     const project = rail.locator('[data-filter="boardProjectFilter"]');
     const task = rail.locator('[data-filter="boardTaskFilter"]');
+    const {states} = await (await page.request.get("/api/project-states")).json();
+    assert.deepEqual(Object.fromEntries(states.filter(state => state.builtin).map(state => [state.key, state.color])),
+      {active:"#22c55e", dormant:"#9ca3af", archived:"#6366f1"});
     const modal = page.locator("#dialog");
     await project.getByRole("button", {name:"管理项目状态"}).click();
     const custom = "侧栏状态验证";
@@ -1526,22 +1509,37 @@ async function verifyBoardSidebarStates(browser, url) {
         (getComputedStyle(node).borderColor === color) === matches), [value, color, matches]);
     await colorIs(await customBox.inputValue(), "rgb(40, 119, 68)");
     assert.equal(await rail.locator(".view-sidebar-choice .dot").count(),0);
-    await task.getByRole("button", {name:"任务状态配色"}).click();
-    await modal.getByLabel("待确认的颜色", {exact:true}).fill("#184773");
-    await modal.getByRole("button", {name:"完成", exact:true}).click();
-    await page.reload();
-    const taskColor = task.getByRole("checkbox", {name:"待确认",exact:true});
-    await taskColor.waitFor();
-    await colorIs("draft", "rgb(24, 71, 115)");
-    const badge = page.locator(".task-row .pill.task-draft").first();
-    await badge.waitFor();
-    assert.equal(await badge.evaluate(node=>getComputedStyle(node).color),"rgb(24, 71, 115)");
+    const checkboxes = task.locator("input.task-color");
+    const palette = await checkboxes.evaluateAll(boxes => Object.fromEntries(boxes.map(box =>
+      [box.value, getComputedStyle(box).getPropertyValue("--task").trim()])));
+    assert.equal(Object.keys(palette).length, 11);
+    assert.equal(new Set(Object.values(palette)).size, 11);
+    assert.equal(palette.draft, "#f59e0b");
+    assert.equal(palette["in-progress"], "#0ea5e9");
+    assert.equal(palette.blocked, "#ef4444");
+    assert.equal(palette["project-todo"], "#b08968");
     if (process.env.WORKBENCH_STATE_FILTER_SCREENSHOT) {
-      await page.screenshot({path:process.env.WORKBENCH_STATE_FILTER_SCREENSHOT});
+      await page.screenshot({path:process.env.WORKBENCH_STATE_FILTER_SCREENSHOT, animations:"disabled"});
     }
     await task.getByRole("button", {name:"任务状态配色"}).click();
+    assert.equal(await modal.locator('input[type="color"]').count(), 12);
+    await modal.getByLabel("待确认的颜色", {exact:true}).fill("#184773");
+    const todoColor = modal.getByLabel("项目待办的颜色", {exact:true});
+    assert.equal(await todoColor.inputValue(), palette["project-todo"]);
+    await todoColor.fill("#814321");
+    await colorIs("project-todo", "rgb(129, 67, 33)");
+    await modal.getByRole("button", {name:"完成", exact:true}).click();
+    await page.reload();
+    await colorIs("draft", "rgb(24, 71, 115)");
+    await colorIs("project-todo", "rgb(129, 67, 33)");
+    const badge = page.locator(".task-row .pill.task-draft").first();
+    await badge.waitFor();
+    assert.equal(await badge.evaluate(node => getComputedStyle(node).getPropertyValue("--task").trim()), "#184773");
+    await task.getByRole("button", {name:"任务状态配色"}).click();
     await modal.getByRole("button", {name:"恢复默认配色"}).click();
-    await colorIs("draft", "rgb(24, 71, 115)", false);
+    assert.deepEqual(await checkboxes.evaluateAll(boxes => Object.fromEntries(boxes.map(box =>
+      [box.value, getComputedStyle(box).getPropertyValue("--task").trim()]))), palette);
+    assert.equal(await todoColor.inputValue(), palette["project-todo"]);
     await modal.getByRole("button", {name:"完成",exact:true}).click();
     await project.getByRole("button", {name:"管理项目状态"}).click();
     row = modal.locator(".state-row").filter({has:page.getByLabel(custom+" 的名称",{exact:true})});
@@ -1654,6 +1652,9 @@ async function verifyFileManagerSettings(browser, url) {
 async function smoke(url) {
   const browser=await chromium.launch({channel:process.env.WORKBENCH_BROWSER || "msedge"});
   try {
+    if (process.env.WORKBENCH_REVIEW_ONLY) {
+      return await checkReview(browser, url, process.env.WORKBENCH_REVIEW_SCREENSHOTS);
+    }
     if (process.env.WORKBENCH_FILE_MANAGER_ONLY) return await verifyFileManagerSettings(browser, url);
     if (process.env.WORKBENCH_BOARD_TODO_PLANNER_ONLY) {
       return await verifyBoardTodoPlanner(browser, url, process.env.WORKBENCH_BOARD_TODO_PLANNER_SCREENSHOTS);

@@ -9,30 +9,31 @@ const taskColumns = [
   ["queued", "已派发", "已复制给执行者，可撤回派发"],
   ["in-progress", "执行中", "AI 正在处理"],
   ["blocked", "阻塞", "需要你处理，退回拖到待规划"],
-  ["review", "待审核", "有交付的任务可拖到正审核"],
-  ["reviewing", "正审核", "通过时合并，退回时恢复原分支"],
+  ["review", "待审核", "核对执行结果后验收"],
   ["done", "已完成", "拖到存档可收起"],
   ["closed", "已放弃", "拖到存档可收起"],
   ["archived", "存档", ""],
 ];
 const taskLabels = Object.fromEntries(taskColumns.map(([key, label]) => [key, label]));
+const taskColorOptions = taskColumns.map(([key, label]) => [key, label, "task-" + key])
+  .concat([["project-todo", "项目待办", "task-filter-neutral"]]);
 const taskColorKey = "wb-task-status-colors";
 let taskStatusColors = readStored(taskColorKey, {});
 const taskColorStyle = document.createElement("style");
 document.head.append(taskColorStyle);
 
 function applyTaskStatusColors() {
-  taskColorStyle.textContent = taskColumns.flatMap(([key]) => {
+  taskColorStyle.textContent = taskColorOptions.flatMap(([key, , className]) => {
     const color = taskStatusColors?.[key];
     return typeof color === "string" && /^#[0-9a-f]{6}$/i.test(color) ?
-      [".task-" + key + " { --task: " + color + "; }"] : [];
+      ["." + className + " { --task: " + color + "; }"] : [];
   }).join("\n");
 }
 applyTaskStatusColors();
 
 function openTaskStatusColors() {
-  const rows = taskColumns.map(([key, label]) => {
-    const sample = el("span", {class: "task-" + key, hidden: true});
+  const rows = taskColorOptions.map(([key, label, className]) => {
+    const sample = el("span", {class: className, hidden: true});
     document.body.append(sample);
     const current = getComputedStyle(sample).getPropertyValue("--task").trim();
     sample.remove();
@@ -96,9 +97,9 @@ function watchTasks() {
 const taskTransitions = {
   approve: [["todo", "draft", "blocked"], "approved"], withdraw: [["approved"], "draft"], plan: [["todo"], "planning"],
   unplan: [["planning"], "todo"], dispatch: [["approved"], "queued"], redispatch: [["in-progress"], "queued"],
-  halt: [["in-progress"], "approved"], undispatch: [["queued"], "approved"], start_review: [["review"], "reviewing"],
-  stop_review: [["reviewing"], "review"], accept: [["review", "reviewing"], "done"], mark_review: [["blocked"], "review"],
-  mark_done: [["blocked"], "done"], reject: [["review", "reviewing", "blocked", "draft"], "todo"],
+  halt: [["in-progress"], "approved"], undispatch: [["queued"], "approved"],
+  accept: [["review"], "done"], mark_review: [["blocked"], "review"],
+  mark_done: [["blocked"], "done"], reject: [["review", "blocked", "draft"], "todo"],
   unreject: [["todo"], null],
   close: [["todo", "planning", "draft", "approved", "queued", "in-progress", "blocked"], "closed"],
   reopen: [["done", "closed"], "draft"],
@@ -116,7 +117,7 @@ function predictTaskChange(task, name) {
   const status = name === "unreject" ? task.returned_from : rule[1];
   if (!status || (name === "unreject" && (task.archived || !["draft", "review"].includes(status)))) return null;
   const patch = {status, editable: ["todo", "draft", "blocked"].includes(status),
-    returned_from: name === "reject" && ["draft", "review", "reviewing"].includes(task.status) ?
+    returned_from: name === "reject" && ["draft", "review"].includes(task.status) ?
       (task.status === "draft" ? "draft" : "review") : ""};
   patch.feedback_editable = patch.editable || status === "planning";
   if (!["done", "closed"].includes(status)) patch.archived = false;
@@ -269,7 +270,7 @@ function askFeedback(task, actionName, title) {
 const taskActionLabels = {
   plan: "复制规划提示词", repeatPlan: "再次复制规划提示词", unplan: "撤回规划", approve: "批准", approveCopy: "批准并复制执行提示词", execute: "复制执行提示词",
   repeat: "再次复制执行提示词", edit: "编辑", reject: "退回重新规划", unreject: "撤销退回", withdraw: "撤回批准",
-  undispatch: "撤回派发", redispatch: "中止并重新派发", halt: "中止", accept: "审核通过", mark_review: "标为待审核", mark_done: "标为已完成", start_review: "开始审核", stop_review: "结束审核", archive: "存档", unarchive: "取消存档",
+  undispatch: "撤回派发", redispatch: "中止并重新派发", halt: "中止", accept: "审核通过", mark_review: "标为待审核", mark_done: "标为已完成", archive: "存档", unarchive: "取消存档",
   reopen: "重新打开", close: "放弃", toTodo: "转回待办",
 };
 const taskActionIcons = {plan: "⧉", repeatPlan: "⧉", approve: "✓", approveCopy: "⧉", execute: "⧉", repeat: "⧉", accept: "✓✓", archive: "↓", unarchive: "↑"};
@@ -283,9 +284,8 @@ function taskNextActions(task) {
     "in-progress": ["redispatch", "halt", "close"],
     // 标为待审核 / 标为已完成: the person finished the blocked step themselves (e.g. pushed a release).
     blocked: ["approve", "approveCopy", "plan", "edit", "reject", "mark_review", "mark_done", "close"],
-    // 审核通过 / 开始审核 / 结束审核 only set the status: the delivery is already on the integration branch.
-    review: ["accept", "start_review", "reject"],
-    reviewing: ["accept", "stop_review", "reject"],
+    // 审核通过 only set the status: the delivery is already on the integration branch.
+    review: ["accept", "reject"],
     done: ["archive", "reopen"],
     closed: ["archive", "reopen"],
   }[task.status] || []);
@@ -423,6 +423,17 @@ function dependencyRemoveButton(task, after = null, cancel = null) {
     removeDependencies(task, event.currentTarget, after, cancel);
   }, "outline");
 }
+function reviewRepositoryAction(task) {
+  const delivery = task.review_delivery;
+  if (task.archived || task.status !== "review" || !delivery) return null;
+  return {
+    label: "打开交付仓库",
+    title: delivery.repository,
+    run: control => action(control, () => api("/tasks/open-review", "POST", {
+      project_id: task.project_id, task_id: task.id,
+    })),
+  };
+}
 function taskActions(task) {
   const actions = taskNextActions(task);
   const controls = actions.map(item => button(item.label, event => {
@@ -431,15 +442,14 @@ function taskActions(task) {
   }, item.name === "repeatPlan" && planningFeedbackChanged.has(taskKey(task)) ? "primary task-feedback-recopy" :
     item.kind === "primary" ? "primary" : item.kind === "danger" ? "outline task-danger-action" : "outline", {title: item.title}));
   if (task.status === "in-progress") controls.unshift(el("span", {class: "todo-meta"}, "AI 正在处理"));
-  const delivery = task.review_delivery;
-  if (!task.archived && ["review", "reviewing"].includes(task.status) && delivery) {
+  const repository = reviewRepositoryAction(task);
+  if (repository) {
+    const delivery = task.review_delivery;
     controls.unshift(el("span", {class: "todo-meta"}, "交付：" + delivery.branch + "@" + delivery.commit));
-    controls.unshift(button("用 VS Code 打开项目", event => {
+    controls.unshift(button(repository.label, event => {
       event.stopPropagation();
-      action(event.currentTarget, () => api("/tasks/open-review", "POST", {
-        project_id: task.project_id, task_id: task.id,
-      }));
-    }, "outline", {title: delivery.repository}));
+      repository.run(event.currentTarget);
+    }, "outline", {title: repository.title}));
   }
   if (canRemoveDependencies(task)) controls.push(dependencyRemoveButton(task));
   return controls;
@@ -862,8 +872,9 @@ function taskMenu(event, task) {
     await api("/projects/" + task.project_id + "/open", "POST", {app});
     toast("已打开 " + task.project_name);
   });
+  const repository = reviewRepositoryAction(task);
   showContextMenu(event, [
-    ...statusActions, ...(statusActions.length ? ["-"] : []),
+    ...statusActions, ...(repository ? [repository] : []), ...(statusActions.length ? ["-"] : []),
     {label: "展开详情", run: () => openTask(task)},
     ...(task.status === "done" ? calendarRecordMenu(calendarSourceKey(task, "task")) : []),
     ...next.filter(action => action.name === "edit").map(item),

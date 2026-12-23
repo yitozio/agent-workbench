@@ -222,11 +222,9 @@ os._exit(0)
 
 
 
-def test_reviewing_state_survives_workbench_restart(tmp_path, monkeypatch):
-    # Simulates the self-review case: the server that started the review exits
-    # and a new instance serves the same files. State lives on disk only.
+def test_legacy_review_state_and_removed_actions(tmp_path, monkeypatch):
+    # Legacy cards stay intact on disk and are normalized on each read.
     import json
-    from time import monotonic, sleep
 
     from fastapi.testclient import TestClient
 
@@ -255,7 +253,7 @@ def test_reviewing_state_survives_workbench_restart(tmp_path, monkeypatch):
     tasks = repo / ".workbench" / "tasks"
     tasks.mkdir(parents=True)
     (tasks / "T261205-04.md").write_text(
-        "---\nid: T261205-04\ntitle: Restart\nstatus: review\n---\n\n## 执行总结\n\n"
+        "---\nid: T261205-04\ntitle: Restart\nstatus: reviewing\n---\n\n## 执行总结\n\n"
         "- 如何验收：查看说明\n  打开：README.md\n\n## 执行记录\n\n"
         f"- 交付：仓库 {repo}，分支 agent/T261205-04，提交 {tip}，基于 main@{base}\n",
         encoding="utf-8")
@@ -270,21 +268,18 @@ def test_reviewing_state_survives_workbench_restart(tmp_path, monkeypatch):
     first.post("/api/projects", json={"ids": [project["id"]], "status": "active"})
     settings = {"open": ["http://127.0.0.1:28766/"], "ready_url": ""}
     assert first.put(f"/api/projects/{project['id']}/review-settings", json=settings).is_success
-    started = first.post("/api/tasks/action", json={
-        "project_id": project["id"], "task_id": "T261205-04", "action": "start_review"}).json()
-    assert started["status"] == "reviewing"
-    old_instance = started["review_launch"]["instance"]
-    deadline = monotonic() + 5
-    while (first.get(f"/api/projects/{project['id']}/review-launch").json()["job"]["phase"] != "opened"
-           and monotonic() < deadline):
-        sleep(0.05)
-    assert opened == ["http://127.0.0.1:28766/", repo / "README.md"]
+    for action in ("start_review", "stop_review"):
+        response = first.post("/api/tasks/action", json={
+            "project_id": project["id"], "task_id": "T261205-04", "action": action})
+        assert response.status_code == 422
+    assert not opened
+    assert "status: reviewing" in (tasks / "T261205-04.md").read_text(encoding="utf-8")
 
     second = TestClient(create_app(home=app_root))
-    assert second.get("/api/runtime").json()["instance"] != old_instance
+    assert second.get("/api/runtime").json()["instance"] != first.get("/api/runtime").json()["instance"]
     task = next(t for t in second.get("/api/tasks", params={"project": project["id"]}).json()["tasks"]
                 if t["id"] == "T261205-04")
-    assert task["status"] == "reviewing"
+    assert task["status"] == "review"
     assert git("rev-parse", "--short", "HEAD") == tip
     assert git("branch", "--show-current") == "main"
     assert second.get(f"/api/projects/{project['id']}/review-settings").json()["open"] == settings["open"]
