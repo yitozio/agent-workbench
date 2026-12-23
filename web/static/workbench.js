@@ -33,7 +33,7 @@ const wb = {active: null, board: null, boardLoad: 0, projectsLoad: 0, boardProje
   hideEmptyBoardProjects: readStored("wb-board-hide-empty", false), projects: null, sources: [], todos: null,
   chosen: new Set(), query: "", sourceFilter: [], statusFilter: [], loading: false, drafts: new Map(),
   // The one inline editor open on the board: {kind, key, values, dirty}. While set, auto-refresh waits.
-  editing: null, doneOpen: new Set(readStored("wb-done-open", []))};
+  editing: null};
 
 function readBoardTaskFilter() {
   const defaults = [...boardTaskOrder.filter(key => !["done", "closed"].includes(key)), "project-todo"];
@@ -780,7 +780,7 @@ function outlookInline(item, row, title, refresh = reload) {
   return {expand, show, edit, readOnly};
 }
 
-function boardTodoRow(todo) {
+function boardTodoRow(todo, {home = false} = {}) {
   const done = todo.status === "done";
   const key = String(todo.id);
   const values = {title: todo.title, notes: todo.notes || ""};
@@ -788,7 +788,7 @@ function boardTodoRow(todo) {
   const view = () => openInline("todo", key, values, "view");
   const edit = () => openInline("todo", key, values, "edit");
   const run = todoActions(todo);
-  const box = boardChoice(todo);
+  const box = home ? null : boardChoice(todo);
   const remove = button("×", event => run.remove(event.currentTarget), "icon-btn wb-remove",
     {title: "删除", "aria-label": "删除 " + todo.title});
   const promote = done ? null : button("转为任务", event => {
@@ -802,15 +802,16 @@ function boardTodoRow(todo) {
     null, "todo-title", {title: (notes ? notes.slice(0, 200) + "\n\n" : "") + "单击展开 / 折叠 · 右键更多",
       "aria-expanded": String(open)});
   title.hidden = editing;
-  const row = el("li", {class: "todo-row wb-todo board-todo" + (done ? " done" : "") + (open ? " editing" : "")}, box,
+  const row = el("li", {class: "todo-row wb-todo board-todo" + (home ? " home-task-todo" : "") + (done ? " done" : "") + (open ? " editing" : "")}, box,
     el("span", {class: "task-row-status"},
-      el("span", {class: "pill task-filter-neutral"}, el("i", {"aria-hidden": "true"}), done ? "已完成" : "待办")),
+      done ? taskPill("done") : el("span", {class: "pill task-filter-neutral"}, el("i", {"aria-hidden": "true"}), "待办")),
     el("div", {class: "todo-detail"}, title, editing ? inlineTitleInput("待办标题") : null),
     el("div", {class: "todo-tools"},
       done ? el("span", {class: "todo-meta", title: "完成时间"}, stampShort(todo.done_at)) : null,
-      promote, remove));
+      promote, remove),
+    home ? el("span", {class: "todo-meta home-task-project", title: todo.project_name}, todo.project_name) : null);
   selectableBoardRow(row, "todo", todo, box);
-  onRowClick(row, show, edit);
+  onRowClick(row, show, edit, home ? "home" : "board");
   row.addEventListener("contextmenu", event => {
     pickContextRow(row);
     const selected = boardSelectedItems();
@@ -1025,19 +1026,6 @@ function boardTaskRow(task, position = 0, {home = false, shared = home} = {}) {
   return open ? [row, el("li", {class: "board-editor-row"}, taskPanel(task, home ? renderHome : renderBoard))] : row;
 }
 
-function doneSection(card, finished) {
-  if (!finished.length) return null;
-  const opened = wb.doneOpen.has(card.id);
-  const toggle = button([el("span", {class: "chevron", "aria-hidden": "true"}, opened ? "▾" : "▸"), "已完成 " + finished.length], () => {
-    if (opened) wb.doneOpen.delete(card.id);
-    else wb.doneOpen.add(card.id);
-    writeStored("wb-done-open", [...wb.doneOpen]);
-    renderBoard();
-  }, "board-done-toggle", {"aria-expanded": String(opened)});
-  const sorted = finished.slice().sort((a, b) => (b.done_at || "").localeCompare(a.done_at || ""));
-  return [el("li", {class: "board-done"}, toggle), opened ? sorted.map(boardTodoRow) : null];
-}
-
 function addTodoForm(project) {
   // Keep what was typed across re-renders (the board refreshes itself while agents work).
   const text = input("text", wb.drafts.get(project.id) || "",
@@ -1156,41 +1144,63 @@ function renderHome() {
     .sort(compareHomeOutlookTodos);
   const listColors = todoListColors(state.catalog.todo_lists);
   const categoryColors = todoCategoryColors();
-  const projectTodos = (wb.todos || []).filter(todo => todo.project_status === "active");
   todayAgenda.clear();
+  const quota = $("agent-stats-home");
   $("home-view").replaceChildren(
     el("div", {class: "home-grid"},
-      el("div", {class: "home-column"},
+      el("div", {class: "home-left"}, el("div", {class: "home-column"},
         expiryPanel(),
         panel(["今天的日程", lunarNote(today)], button("打开日历", () => switchView("calendar"), "link"),
           todayEvents.length ? el("ul", {class: "todo-items"}, todayEvents.map(item => agendaRow(item, true))) : emptyLine("今天没有日程")),
         panel("未来 7 天", null, upcoming.length ? el("ul", {class: "agenda-days"}, upcoming) : emptyLine("未来 7 天没有日程")),
-        homeOutlookTodoPanel(outlookTodos, listColors, categoryColors, includeUndated),
-        homeSelectionPanel("todo", "项目待办", button("打开看板", () => switchView("board"), "link"),
-          projectTodos.length ? el("ul", {class: "todo-items"}, projectTodos.map(todo => projectTodoRow(todo, {showProject: true}))) :
-            emptyLine("活动项目没有未完成的待办"))),
-      homeSelectionPanel("task", "Agent 任务", button("打开看板", async () => {
-        if (!await leaveEditor()) return;
-        await switchView("board");
-      }, "link"), homeAgentTasks())));
+        homeOutlookTodoPanel(outlookTodos, listColors, categoryColors, includeUndated)), quota),
+      homeSelectionPanel("task", "Agent 任务", button("状态筛选", openHomeTaskFilter, "outline"), homeAgentTasks())));
   prunePicked(new Set([...$("home-view").querySelectorAll(".board-selectable")].map(row => row.dataset.key)));
   paintProjectSelection();
   refreshTodayAgenda();
 }
 
+const homeTaskFilterKey = "home-task-filter";
+const homeDefaultStatuses = ["blocked", "review", "in-progress", "queued", "approved", "todo", "planning", "draft", "project-todo"];
+const homeTaskStatuses = [...homeDefaultStatuses, "done", "closed"];
+const homeStatusLabel = status => status === "project-todo" ? "项目待办" : taskLabels[status];
+
+function openHomeTaskFilter() {
+  const selected = readStored(homeTaskFilterKey, homeDefaultStatuses);
+  const controls = homeTaskStatuses.map(status => {
+    const box = input("checkbox", status);
+    box.checked = selected.includes(status);
+    return box;
+  });
+  const set = statuses => controls.forEach(box => { box.checked = statuses.includes(box.value); });
+  dialog("今天的任务状态", el("div", {class: "check-grid"},
+    controls.map(box => el("label", {class: "view-sidebar-choice"}, box, homeStatusLabel(box.value)))),
+    el("div", {class: "form-actions"}, button("清空", () => set([])),
+      button("恢复默认", () => set(homeDefaultStatuses)),
+      button("应用", async () => {
+        if (!await leaveEditor()) return;
+        writeStored(homeTaskFilterKey, controls.filter(box => box.checked).map(box => box.value));
+        $("dialog").close();
+        renderHome();
+      }, "primary")));
+}
+
 function homeAgentTasks() {
   const tasks = (wb.active || []).flatMap(project => project.tasks || []).filter(task => !task.archived);
-  const groups = ["blocked", "review", "in-progress", "queued", "approved", "todo", "planning", "draft"]
-    .map(status => [status, tasks.filter(task => task.status === status)])
+  const todos = (wb.todos || []).filter(todo => todo.project_status === "active" && todo.status === "open");
+  const visible = readStored(homeTaskFilterKey, homeDefaultStatuses);
+  const groups = homeTaskStatuses.filter(status => visible.includes(status))
+    .map(status => [status, status === "project-todo" ? todos : tasks.filter(task => task.status === status)])
     .filter(([, items]) => items.length);
-  if (!groups.length) return emptyLine("活动项目没有进行中的 Agent 任务");
+  if (!groups.length) return emptyLine(visible.length ? "活动项目没有匹配的任务或待办" : "没有选择状态");
   return el("div", {class: "home-task-groups"}, groups.map(([status, items]) =>
-    el("ul", {class: "todo-items board-rows", "data-status": status, "aria-label": taskLabels[status]},
+    el("ul", {class: "todo-items board-rows", "data-status": status, "aria-label": homeStatusLabel(status)},
       el("li", {class: "board-item-group"},
         el("span", {class: "board-item-group-toggle"},
           el("i", {class: "dot task-filter-dot task-" + status, "aria-hidden": "true"}),
-          taskLabels[status], el("span", {class: "todo-meta"}, "· " + items.length))),
-      sortDisplayedTasks(items).map(task => boardTaskRow(task, 0, {home: true})))));
+          homeStatusLabel(status), el("span", {class: "todo-meta"}, "· " + items.length))),
+      status === "project-todo" ? items.map(todo => boardTodoRow(todo, {home: true})) :
+        sortDisplayedTasks(items).map(task => boardTaskRow(task, 0, {home: true})))));
 }
 
 function openProjectDialog(card) {
@@ -1286,8 +1296,7 @@ async function submitRename(project, state, paint) {
     }
     const result = await api("/projects/" + project.id + "/rename", "POST", {name});
     const fresh = result.project.id;
-    for (const set of [wb.chosen, wb.doneOpen]) if (set.delete(result.old_id)) set.add(fresh);
-    writeStored("wb-done-open", [...wb.doneOpen]);
+    if (wb.chosen.delete(result.old_id)) wb.chosen.add(fresh);
     if (wb.drafts.has(result.old_id)) {
       wb.drafts.set(fresh, wb.drafts.get(result.old_id));
       wb.drafts.delete(result.old_id);
@@ -1355,9 +1364,9 @@ function clickOrDouble(node, single, double) {
 
 function visibleBoardItems(card) {
   const enabled = key => filterIncludes(wb.boardTaskFilter, key);
-  const todos = enabled("project-todo") ? card.todos : [];
-  const open = todos.filter(todo => todo.status === "open");
-  const finished = todos.filter(todo => todo.status === "done");
+  const open = enabled("project-todo") ? card.todos.filter(todo => todo.status === "open") : [];
+  const finished = enabled("done") ? card.todos.filter(todo => todo.status === "done")
+    .sort((a, b) => (b.done_at || "").localeCompare(a.done_at || "")) : [];
   const statusRank = status => {
     const index = boardTaskOrder.indexOf(status);
     return index < 0 ? boardTaskOrder.length : index;
@@ -1407,7 +1416,11 @@ function renderBoardItemGroup(status, label, entries, makeRow, groupKeys) {
 const boardGroupHints = {review: "核对执行结果后验收", approved: "Ctrl 点击标题全选后复制执行提示词",
   queued: "已交给执行者，可再次复制", planning: "已交给规划者，可再次复制或撤回", draft: "核对后批准", todo: "Ctrl 点击标题全选后复制规划提示词"};
 function boardCardItems(card, {open, finished, agentTasks}) {
-  return [agentTasks.map(task => boardTaskRow(task)), open.map(boardTodoRow), doneSection(card, finished)];
+  const rows = agentTasks.map(task => boardTaskRow(task));
+  const lastDone = agentTasks.findLastIndex(task => task.status === "done");
+  if (lastDone >= 0) rows.splice(lastDone + 1, 0, ...finished.map(boardTodoRow));
+  else rows.push(...finished.map(boardTodoRow));
+  return [rows, open.map(boardTodoRow)];
 }
 function taggedBoardRow({card, kind, item}, position = 0) {
   const result = kind === "task" ? boardTaskRow(item, position, {shared: true}) : boardTodoRow(item);
@@ -1424,11 +1437,18 @@ function crossProjectGroups(cards, items) {
   for (const card of cards) {
     const {agentTasks, open, finished} = items.get(card.id);
     for (const item of agentTasks) groups[item.status]?.push({card, kind: "task", item});
-    for (const item of [...open, ...finished]) groups["project-todo"].push({card, kind: "todo", item});
+    for (const item of open) groups["project-todo"].push({card, kind: "todo", item});
+    for (const item of finished) groups.done.push({card, kind: "todo", item});
   }
   const order = boardGroupsPreference.statusOrder;
   return [...new Set([...order, ...Object.keys(groups)])].filter(key => groups[key]?.length)
-    .map(key => ({key, label: taskLabels[key] || "项目待办", entries: key === "project-todo" ? groups[key] : sortDisplayedTasks(groups[key], entry => entry.item)}));
+    .map(key => ({
+      key, label: taskLabels[key] || "项目待办",
+      entries: [
+        ...sortDisplayedTasks(groups[key].filter(entry => entry.kind === "task"), entry => entry.item),
+        ...groups[key].filter(entry => entry.kind === "todo"),
+      ],
+    }));
 }
 function projectCard(card, items) {
   const changeStatus = async (value, control) => {
@@ -1731,7 +1751,7 @@ function boardBatchActions(selected, {includeStatus = false} = {}) {
   const promoteCount = selected.filter(canPromoteTodo).length;
   const plan = {name: "plan", label: promoteCount ? "转为任务并复制规划提示词" : taskActionLabels.plan,
     count: selected.filter(canPlanBoardItem).length, run: control => planBoardItems(selected, control)};
-  const promote = {name: "promote", label: "转为 Agent 任务", count: promoteCount,
+  const promote = {name: "promote", label: "仅转为 Agent 任务", count: promoteCount,
     run: control => convertBoardItems(selected, "task", control)};
   const actions = [
     ...status.filter(item => includeStatus || ["accept", "mark_review", "mark_done", "approve", "reject", "unreject", "archive", "reopen"].includes(item.name)),
@@ -1765,6 +1785,10 @@ function boardBatchActions(selected, {includeStatus = false} = {}) {
   const first = preferred === plan && promoteCount ? [promote, plan] : [preferred];
   return [...first, ...actions.filter(item => !first.includes(item))];
 }
+function boardSelectionStatusActions(selected, batch) {
+  return [...boardStatusActions(selected), ...batch.filter(item => ["completeTodo", "reopenTodo"].includes(item.name))];
+}
+
 function paintProjectSelection() {
   if (view === "home") {
     for (const row of $("home-view").querySelectorAll(".board-selectable")) {
@@ -1806,8 +1830,9 @@ function paintProjectSelection() {
   }
   const counts = {task: 0, todo: 0};
   for (const {kind} of selected) counts[kind]++;
-  const manual = boardStatusActions(selected);
-  const state = manual.length ? el("select", {"aria-label": "改状态", title: "修改选中任务的状态"},
+  const batch = boardBatchActions(selected);
+  const manual = boardSelectionStatusActions(selected, batch);
+  const state = manual.length ? el("select", {"aria-label": "改状态", title: "修改选中任务或待办的状态"},
     el("option", {value: ""}, "改状态"),
     manual.map(item => el("option", {value: item.name}, boardActionLabel(item)))) : null;
   state?.addEventListener("change", () => {
@@ -1817,7 +1842,7 @@ function paintProjectSelection() {
   });
   toolbar.replaceChildren(el("span", {"aria-live": "polite"},
     "已选 " + selected.length + " 项（任务 " + counts.task + " · 待办 " + counts.todo + "）"),
-    ...boardBatchActions(selected).map(item =>
+    ...batch.map(item =>
       button(boardActionLabel(item), event => item.run(event.currentTarget), item.primary ? "primary" : "outline")),
     ...(state ? [state] : []),
     button("取消选择", clearPicked, "outline"));

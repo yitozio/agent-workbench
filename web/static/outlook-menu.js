@@ -2,7 +2,7 @@
 
 // Top-bar Outlook split button: the body syncs, ▾ (or a right click) opens this menu.
 function outlookBusy() {
-  return ["queued", "running"].includes(latestOutlookJob?.status);
+  return outlookStarting || (!outlookPollFailed && ["queued", "running"].includes(latestOutlookJob?.status));
 }
 
 function outlookConnected() {

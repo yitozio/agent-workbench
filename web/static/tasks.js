@@ -701,6 +701,62 @@ function taskNumber(task, copy = false) {
   return copy ? [number, button("复制", () => copyTaskNumber(task), "link", {"aria-label": "复制任务编号 " + task.id})] : number;
 }
 
+function taskPlanningFields(fields, open = false) {
+  return el("details", {class: "task-section task-planning-fields", open},
+    el("summary", {}, "目标、完成标准和依赖"), fields);
+}
+
+function taskRoundDelivery(text) {
+  const sections = {execution: [], outcome: [], acceptance: []};
+  const labels = {
+    "做了什么": "execution", "执行": "execution", "效果": "outcome", "执行结果": "outcome",
+    "验证": "outcome", "未完成 / 风险": "outcome", "如何验收": "acceptance",
+  };
+  let current = "outcome", fence = "";
+  for (const line of (text || "").split("\n")) {
+    const marker = /^ {0,3}(\x60{3,}|~{3,})(.*)$/.exec(line);
+    const field = !fence && /^(?:[-*] |#{3,6} )?(做了什么|执行|效果|执行结果|验证|未完成 \/ 风险|如何验收)[ \t]*(?:[：:][ \t]*(.*)|$)/.exec(line);
+    if (field) {
+      current = labels[field[1]];
+      if (field[2]) sections[current].push(current === "outcome" ? "- " + field[1] + "：" + field[2] : field[2]);
+    } else {
+      sections[current].push(line);
+    }
+    if (marker && !fence) fence = marker[1];
+    else if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) fence = "";
+  }
+  return Object.fromEntries(Object.entries(sections).map(([key, lines]) => [key, lines.join("\n").trim()]));
+}
+
+function taskRounds(task) {
+  if (!task.rounds?.length) return null;
+  const part = (label, text, empty) => el("section", {}, el("h4", {}, label),
+    text ? taskMarkdown(text, task) : el("p", {class: "task-empty"}, empty));
+  return el("section", {class: "task-section task-rounds", "aria-label": "任务轮次"},
+    task.rounds.map((round, index) => {
+      const delivery = taskRoundDelivery(round.result);
+      const criteria = round.criteria ? el("details", {}, el("summary", {}, "计划验收标准"),
+        taskMarkdown(round.criteria, task)) : null;
+      return el("details", {open: index === 0, class: "task-section task-round"},
+        el("summary", {}, "第 " + round.index + " 轮 · " + (round.time?.replace("T", " ") || "时间未记录")),
+        part(round.index === 1 ? "用户原话" : "用户退回", round.request, "未留下可确认的原话"),
+        round.background ? part("补充说明", round.background) : null,
+        part("理解", round.plan, "本轮尚无规划回应"),
+        part("目标", round.goal, "本轮没有新增目标"),
+        part("执行", delivery.execution || (!round.result ? round.execution : ""), "本轮尚无明确执行记录"),
+        part("执行结果", [delivery.outcome, round.block].filter(Boolean).join("\n\n"), "本轮尚无交付结果"),
+        part("如何验收", delivery.acceptance, round.criteria ? "本轮尚无实际验收指引，见计划标准" : "待补充"),
+        criteria);
+    }));
+}
+
+function taskTimeline(task) {
+  const items = task.timeline?.dated.filter(entry => entry.source === "工作台");
+  return items?.length ? el("details", {class: "task-section task-timeline"},
+    el("summary", {}, "状态操作"), el("ol", {}, items.map(entry => el("li", {},
+      el("time", {datetime: entry.time}, entry.time.replace("T", " ")), " · ", entry.title)))) : null;
+}
+
 function taskPanel(task, redraw, {withTitle = false} = {}) {
   const editing = wb.editing;
   const editMode = editing.mode === "edit" && task.editable && !task.archived;
@@ -708,23 +764,20 @@ function taskPanel(task, redraw, {withTitle = false} = {}) {
   const heading = withTitle ? el("header", {class: "task-panel-head"}, taskPill(task.status),
     task.archived ? taskPill("archived") : null,
     editMode ? inlineTitleInput("任务标题") : el("h3", {}, task.title), el("span", {class: "todo-meta"}, taskDispatchMarker(task))) : null;
+  const depends = editMode ? el("label", {class: "task-depends-input"}, "依赖",
+    editorInput("depends", {placeholder: "任务编号（可选）", "aria-label": "依赖"})) : null;
+  const simpleEdit = editMode && task.status === "todo";
   const meta = el("div", {class: "task-meta"}, el("span", {class: "task-number-group"}, taskNumber(task, true)), withTitle ? el("span", {}, task.project_name) : null,
     task.author ? el("span", {}, "规划：" + task.author) : null,
     task.executor ? el("span", {}, "执行：" + task.executor) : null,
-    editMode ? el("label", {class: "task-depends-input"}, "依赖：",
-      editorInput("depends", {placeholder: "任务编号（可选）", "aria-label": "依赖"})) :
-      task.depends ? el("span", {}, "依赖：" + task.depends) : null);
-  const summary = task.sections["执行总结"];
+    editMode ? (simpleEdit ? null : depends) : task.depends ? el("span", {}, "依赖：" + task.depends) : null);
   const record = task.sections["执行记录"];
-  const summarySection = summary
-    ? el("section", {class: "task-section task-execution-summary"}, el("h3", {}, "执行总结"), taskMarkdown(summary, task))
-    : record ? el("p", {class: "task-execution-summary-hint"}, "尚无执行总结，见下方执行记录") : null;
-  const recordSection = record ? el("details", {class: "task-section task-execution-record", open: ""},
+  const recordSection = record ? el("details", {class: "task-section task-execution-record"},
     el("summary", {}, "执行记录"), taskMarkdown(record, task)) : null;
   const core = new Map([["目标", "goal"], ["完成标准", "criteria"], ["说明", "notes"]]);
   const shown = [...[...core.keys()].map(name => [name, task.sections[name] || ""]),
     ...Object.entries(task.sections).filter(([name, text]) => text && !["执行总结", "阻塞", "执行记录", "审核意见"].includes(name) && !core.has(name))];
-  const sections = shown.map(([name, text]) => {
+  const sections = editMode ? shown.map(([name, text]) => {
     const content = editMode && core.has(name)
       ? editorInput(core.get(name), {class: "task-section-input", "aria-label": name}, true)
       : text ? taskMarkdown(text, task) : el("p", {class: "task-empty"}, task.editable ? "未填写，双击这里或点「编辑」补充" : "未填写");
@@ -735,8 +788,12 @@ function taskPanel(task, redraw, {withTitle = false} = {}) {
         return content.isConnected ? content : document.querySelector('.task-section-input[aria-label="' + name + '"]');
       }});
     }
-    return el("section", {class: "task-section"}, el("h3", {}, name), content);
-  });
+    return el("section", {class: "task-section"}, el("h3", {}, name === "说明" ? "描述" : name),
+      content, editMode && name === "说明" ? el("small", {}, "可用三级标题「用户原话」「规划回应」区分内容。") : null);
+  }) : [];
+  const body = simpleEdit ? [sections[2], taskPlanningFields([sections[0], sections[1], depends],
+    Boolean(editing.values.goal || editing.values.criteria || editing.values.depends)), ...sections.slice(3)] :
+    [sections[2], ...sections.slice(0, 2), ...sections.slice(3)];
   const dismissFeedback = () => {
     Object.assign(editing, {feedback: null, dirty: false});
     editing.values.feedback = "";
@@ -791,7 +848,11 @@ function taskPanel(task, redraw, {withTitle = false} = {}) {
   }
   const active = editMode || editing.feedback;
   const panel = el("div", {class: "board-editor task-panel" + (active ? " editing" : ""), ...(active ? {"data-editor": ""} : {}),
-    tabindex: "-1"}, heading, actions, taskBlockPanel(task), meta, summarySection, sections, taskFeedbackSection(task), recordSection, el("p", {class: "open-path"}, task.file));
+    tabindex: "-1"}, heading, actions, meta, editMode ? body : taskRounds(task),
+    editMode ? null : taskTimeline(task),
+    el("details", {class: "task-section task-original-records"}, el("summary", {}, "原始记录与审核意见"),
+      taskFeedbackSection(task), recordSection),
+    el("p", {class: "open-path"}, task.file));
   panel.addEventListener("keydown", async event => {
     if (event.key !== "Escape" || event.isComposing) return;
     event.preventDefault();
@@ -1053,22 +1114,11 @@ function taskBlockInfo(task) {
     return {heading: "阻塞", text, reason: reason.match(/^.*?[。！？](?=.|$)/)?.[0] || reason};
   }
   const entries = task.sections?.["执行记录"]?.trim().split(/\n(?=- )/) || [];
-  const fallback = entries.at(-1) || "";
+  const fallback = entries.at(-1)?.includes("已解除阻塞") ? "" : entries.at(-1) || "";
   return {heading: "阻塞原因（来自执行记录）", text: fallback,
     reason: fallback.replace(/^- /, "").split("\n")[0].match(/^.*?[。！？]/)?.[0] ||
       fallback.replace(/^- /, "").split("\n")[0], legacy: true};
 }
-
-function taskBlockPanel(task) {
-  const block = taskBlockInfo(task);
-  if (!block) return null;
-  return el("section", {class: "task-section task-block-panel"}, el("h3", {}, block.heading),
-    block.legacy ? el("p", {}, "执行者未写阻塞段落") : null,
-    block.text ? withPathLinks(markdown(block.text, null, {paths: true}), task) : null,
-    button("重新批准", event => runTaskAction(task, "approve", "重新批准", event.currentTarget), "outline"));
-}
-
-
 
 const taskPromptOptions = {
   executor: {status: "approved", title: "执行提示词", label: "复制执行提示词", target: "要执行任务的 AI（如 Codex、Claude Code）"},
@@ -1255,7 +1305,7 @@ async function openNewTask(projectId = "", todo = null, editing = null) {
     const original = editing.sections[name] || "";
     return control.value === withoutLegacyImageMarkers(original) ? original : control.value;
   };
-  const save = button(editing ? "保存修改" : "保存为待确认任务", event => action(event.currentTarget, async () => {
+  const save = button(editing ? "保存修改" : "保存任务", event => action(event.currentTarget, async () => {
     if (editing) {
       if (uploads.size) return toast("请等图片上传完成后再保存", "warning");
       const saved = await api("/tasks/edit", "POST", {project_id: editing.project_id, task_id: editing.id, title: title.value,
@@ -1266,8 +1316,11 @@ async function openNewTask(projectId = "", todo = null, editing = null) {
       toast("已更新 " + editing.id, "success");
       return;
     }
+    const description = notes.value.trim();
+    const source = description && !todo && !/^### (用户原话|规划回应)[ \t]*$/m.test(description)
+      ? "### 用户原话\n\n" + description : description;
     const task = await api("/projects/" + project.value + "/tasks", "POST", {title: title.value, goal: goal.value,
-      criteria: criteria.value, notes: notes.value, depends: depends.value, from_todo: todo?.id ?? null,
+      criteria: criteria.value, notes: source, depends: depends.value, from_todo: todo?.id ?? null,
       status: goal.value.trim() || criteria.value.trim() ? "draft" : "todo"});
     $("dialog").close();
     if (todo && view === "board") selectConvertedBoardItems("task", [task]);
@@ -1275,8 +1328,10 @@ async function openNewTask(projectId = "", todo = null, editing = null) {
     toast("已写入 " + task.id + (await revealCreatedTasks([task], {edit: !todo}) ? "" : "，当前筛选下不显示"));
   }, dialogError), "primary", {"data-save": "", title: saveHint()});
   dialog(editing ? "编辑 " + editing.id : todo ? "转为 Agent 任务" : "新建任务",
-    field("项目", project), field("标题", title), field("目标", goal), field("完成标准", criteria), field("说明", notes),
-    field("依赖", depends), editing ? null : notice("保存后在详情中粘贴图片。"),
+    field("项目", project), field("标题", title), field("描述", notes),
+    taskPlanningFields([field("目标", goal), field("完成标准", criteria), field("依赖", depends)],
+      Boolean(goal.value || criteria.value || depends.value)),
+    editing ? null : notice("保存后在详情中粘贴图片。"),
     notice("任务会写入项目目录下的 .workbench/tasks/，供 AI App 中的 Agent 读取。"),
     el("div", {class: "form-actions"}, button("取消", () => $("dialog").close()), save));
 }

@@ -256,6 +256,7 @@ async function api(path, method = "GET", body) {
     const message = Array.isArray(issue) ? issue.map(item => item.msg).join("；") : issue;
     const internal = response.status >= 500 || result === null;
     const error = new Error(message || (internal ? `服务器内部错误（HTTP ${response.status}），详情见日志` : "操作失败，请重试"));
+    error.status = response.status
     error.log = internal || Boolean(result?.log);
     throw error;
   }
@@ -401,6 +402,7 @@ async function reload() {
 }
 function render() {
   $("exit-app").disabled = !state.can_exit;
+  paintOutlookJob();
   if (location.hash !== "#" + view) history.replaceState(null, "", "#" + view);
   const workbench = workbenchViews.has(view);
   for (const name of workbenchViews) {
@@ -1503,10 +1505,25 @@ function outlookDetails(job) {
         button("去处理", () => openConflict(state.items.find(item => item.local_id === row.id))) : null)));
 }
 
+let outlookStarting = false;
+let outlookPolling = false;
+let outlookPollFailed = false;
+let outlookGeneration = 0;
+
 function paintOutlookJob() {
-  const active = ["queued", "running"].includes(latestOutlookJob?.status);
+  const active = outlookStarting || (!outlookPollFailed && ["queued", "running"].includes(latestOutlookJob?.status));
   const status = $("outlook-job-status");
-  status.textContent = active ? (latestOutlookJob.kind === "push" ? "正在推送…" : "正在拉取…") : "";
+  const progress = outlookStarting ? "正在请求同步…" : latestOutlookJob?.status === "queued" ? "等待同步…" :
+    latestOutlookJob?.kind === "push" ? "正在推送…" : "正在拉取…";
+  status.textContent = active ? progress : "";
+  const failed = !active && latestOutlookJob?.status === "failed";
+  const connected = !outlookPollFailed && outlookConnected();
+  const indicator = $("outlook-connection");
+  const label = failed ? "同步失败" : connected ? "已连接" : "未连接或状态未知";
+  indicator.dataset.status = failed ? "failed" : connected ? "connected" : "unknown";
+  indicator.title = failed ? latestOutlookJob.error || label : label;
+  $("open-sync").setAttribute("aria-label", "Outlook · " + label);
+  $("open-sync").title = "Outlook · " + indicator.title;
   status.classList.toggle("outlook-working", active);
   const split = $("open-sync");
   split.disabled = active;
@@ -1514,7 +1531,26 @@ function paintOutlookJob() {
 }
 
 async function pollOutlookJob() {
+  if (outlookPolling || outlookStarting) return;
+  outlookPolling = true;
+  const generation = outlookGeneration;
+  try {
+    await refreshOutlookJob(generation);
+  } catch (error) {
+    if (generation === outlookGeneration) {
+      outlookPollFailed = true;
+      paintOutlookJob();
+    }
+    throw error;
+  } finally {
+    outlookPolling = false;
+  }
+}
+
+async function refreshOutlookJob(generation) {
   const {job, history} = await api("/outlook/job");
+  if (generation !== outlookGeneration) return;
+  outlookPollFailed = false;
   if (["queued", "running"].includes(job?.status)) outlookJobId = job.id;
   outlookHistory = history;
   latestOutlookJob = job;
@@ -1534,6 +1570,7 @@ async function pollOutlookJob() {
   }
   if (job.kind !== "push") rememberPull(job.ended, false);
   await reload();
+  if (generation !== outlookGeneration) return;
   paintOutlookJob();
   if (job.kind === "sync" && await previewAfterPull(job.result)) return;
   const blockedTargets = (job.result.details || []).filter(row => row.change === "blocked" &&
@@ -1548,11 +1585,25 @@ async function pollOutlookJob() {
 }
 
 async function beginOutlookJob(kind, body, preservePull = false) {
-  if (!preservePull) syncPull = undefined;
-  const route = kind === "sync" ? "pull?sync=true" : kind;
-  latestOutlookJob = await api("/outlook/job/" + route, "POST", body);
-  outlookJobId = latestOutlookJob.id;
+  if (outlookStarting || (!outlookPollFailed && outlookBusy())) return;
+  outlookStarting = true;
+  ++outlookGeneration;
   paintOutlookJob();
+  let occupied = false;
+  try {
+    if (!preservePull) syncPull = undefined;
+    const route = kind === "sync" ? "pull?sync=true" : kind;
+    latestOutlookJob = await api("/outlook/job/" + route, "POST", body);
+    outlookPollFailed = false;
+    outlookJobId = latestOutlookJob.id;
+  } catch (error) {
+    if (error.status !== 409 || error.message !== "正在同步，请稍候") throw error;
+    occupied = true;
+  } finally {
+    outlookStarting = false;
+    paintOutlookJob();
+  }
+  if (occupied) await pollOutlookJob().catch(() => {});
 }
 
 async function previewAfterPull(pulled) {

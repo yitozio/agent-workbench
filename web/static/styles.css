@@ -921,3 +921,68 @@ textarea.auto-grow, .board-editor textarea.auto-grow {
 .expiry-period-time { font-size: 12px; }
 .expiry-period-note-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: end; }
 .expiry-period-note-input { min-height: 44px; resize: vertical; }
+
+.task-current-summary dl {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 12px;
+  margin: 0;
+}
+.task-current-summary dt, .task-timeline-meta { color: var(--muted); }
+.task-current-summary dd { margin: 0; overflow-wrap: anywhere; }
+.task-timeline-list {
+  list-style: none;
+  margin: 0 0 8px;
+  padding: 0 0 0 12px;
+  border-inline-start: 2px solid var(--line);
+}
+.task-timeline-list > li { padding: 6px 0; overflow-wrap: anywhere; }
+.task-timeline-list > li > p,
+.task-timeline-list > li > .markdown > :first-child { margin-block-start: 2px; }
+.task-timeline-meta { display: flex; flex-wrap: wrap; gap: 3px 10px; font-size: 12px; }
+
+#outlook-connection {
+  display: inline-block;
+  width: .55em;
+  height: .55em;
+  margin-inline: .25em;
+  border-radius: 50%;
+  background: #828995;
+}
+#outlook-connection[data-status="connected"] { background: #218149; }
+#outlook-connection[data-status="failed"] { background: #c83341; }
+#outlook-job-status.outlook-working { color: var(--muted); }
+
+body:has(#home-view:not([hidden])) {
+  height: 100dvh;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  overflow: clip;
+}
+main:has(#home-view:not([hidden])),
+.workspace:has(#home-view:not([hidden])),
+.workspace-content:has(> #home-view:not([hidden])) {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+main:has(#home-view:not([hidden])) { margin-block: 0; }
+.workspace:has(#home-view:not([hidden])),
+.workspace-content:has(> #home-view:not([hidden])) { flex: 1; }
+#home-view:not([hidden]) { flex: 1; min-height: 0; display: flex; }
+#home-view .home-grid { align-items: stretch; min-height: 0; flex: 1; }
+#home-view .home-column, #home-view .home-task-groups { min-height: 0; overflow: auto; }
+#home-view [data-home-select="task"] { min-height: 0; display: flex; flex-direction: column; }
+#home-view .home-task-todo {
+  grid-template-columns: minmax(56px, auto) minmax(0, 1fr) minmax(64px, auto) minmax(0, 100px);
+}
+#home-view .home-task-todo .todo-detail { min-width: 0; }
+#home-view .home-left { display: flex; flex-direction: column; min-height: 0; gap: 8px; }
+#home-view .home-column { flex: 1; }
+#home-view #agent-stats-home { flex: none; max-height: 38%; overflow: auto; margin: 0; }
+#home-view #agent-stats-home .agent-stats-list {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 140px), 1fr));
+}
+@media (max-width: 760px) {
+  #home-view .home-grid { grid-template-rows: minmax(0, 2fr) minmax(0, 3fr); }
+}

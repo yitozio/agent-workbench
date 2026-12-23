@@ -16,6 +16,7 @@ from pathlib import Path
 from core.models import CHINA
 from workbench.progress import progress_untracked
 from workbench.review import after_review_switch
+from workbench.task_history import HISTORY_SECTION, ROUND_SECTION, operation_line, round_history, round_snapshot, timeline
 
 TASK_DIR = Path(".workbench") / "tasks"
 TASK_ID = re.compile(r"^T\d{6}-\d{2,3}$")
@@ -251,6 +252,8 @@ def _copy_task(task):
         **task,
         "sections": dict(task["sections"]),
         "feedback_entries": [dict(entry) for entry in task["feedback_entries"]],
+        "rounds": [dict(item) for item in task["rounds"]],
+        "timeline": {group: [dict(entry) for entry in entries] for group, entries in task["timeline"].items()},
     }
 
 
@@ -290,6 +293,8 @@ def read_task(path):
             {"id": entry_id, "prefix": match["prefix"][2:], "text": re.sub(r"\n  ", "\n", match["body"])}
             for entry_id, match in feedback_entries(feedback["body"] if feedback else "")
         ],
+        "timeline": timeline(meta, sections, STATUSES),
+        "rounds": round_history(meta, sections),
         "review_delivery": parse_review_delivery(sections.get("执行记录", "")),
         "review_checkout": parse_review_checkout(sections.get("执行记录", "")),
         **parse_review_conflict(meta.get("review_conflict", "")),
@@ -475,7 +480,13 @@ def set_archived(project, identifier, archived):
     if archived and task["status"] not in FINISHED:
         raise ValueError("只有已完成或已放弃的任务可以存档")
     text = path.read_text(encoding="utf-8-sig")
+    if task["archived"] == archived:
+        return task
+    now = stamp()
     text = set_field(text, "archived", "yes" if archived else "")
+    text = set_field(text, "updated", now)
+    previous, status = (task["status"], "archived") if archived else ("archived", task["status"])
+    text = append_section(text, HISTORY_SECTION, operation_line(now, "archive" if archived else "unarchive", previous, status))
     write_atomic(path, text)
     return read_task(path)
 
@@ -581,6 +592,11 @@ def change_status(project, identifier, action, feedback="", *, schedule_review=N
     if feedback:
         entry = f"- {stamp()}（{STATUSES[task['status']]} → {STATUSES[target]}）：{feedback_body(feedback)}"
         text = append_section(text, "审核意见", entry)
+    if action == "reject":
+        text = append_section(text, ROUND_SECTION, round_snapshot(now, feedback, task["sections"]))
+    elif action == "unreject" and len(task["rounds"]) > 1:
+        text = append_section(text, ROUND_SECTION, "- 撤销最近退回")
+    text = append_section(text, HISTORY_SECTION, operation_line(now, action, task["status"], target))
     write_atomic(path, text)
     saved = read_task(path)
     if event:
@@ -658,10 +674,13 @@ def edit_task(project, identifier, *, title, goal="", criteria="", notes="", dep
     if not title:
         raise ValueError("请填写任务标题")
     text = path.read_text(encoding="utf-8-sig")
+    _, sections = parse(text)
     for key, value in (("title", title), ("depends", one_line(depends)), ("updated", stamp())):
         text = set_field(text, key, value)
     for key, value in (("goal", goal), ("criteria", criteria), ("notes", notes)):
-        text = replace_section(text, EDIT_SECTIONS[key], value.strip())
+        section = EDIT_SECTIONS[key]
+        if value.strip() != sections.get(section, ""):
+            text = replace_section(text, section, value.strip())
     write_atomic(path, text)
     return read_task(path)
 
@@ -881,6 +900,7 @@ def planner_prompt(projects, tasks):
 规划步骤与字段边界：
 - 阅读项目代码、README 和 PROGRESS.md。无人值守，按项目现状处理不明确的细节，在「说明」写「假设：…」；会改变目标的问题写「待确认：…」并给出建议。{planner_progress_note(projects, tasks)}
 - 只补写任务卡的目标、完成标准、说明（保留用户已填写的原始描述及粘贴图片 ![](assets/…)），必要时改 title、depends。完成标准须能由执行者自行验证。尽量把任务拆成可以相互独立执行的任务；depends 只写缺少其产出或存在同一代码冲突时无法开始的任务。
+- 在「说明」中用三级标题「用户原话」「规划回应」区分内容。有明确用户原话时逐字保留，包括图片。历史混合说明整体保留，不推断作者，在其后追加或更新「规划回应」，归纳理解、回应和方案。
 - 完成设 status: draft，author 写规划者名称，更新 updated。{feedback_section}
 
 约束与输出汇总：

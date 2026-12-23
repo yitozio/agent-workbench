@@ -377,7 +377,8 @@ button.state-picker {
   box-shadow: 0 12px 36px rgba(0, 0, 0, .2), 0 0 0 .5px rgba(0, 0, 0, .12); display: grid; animation: menu-in .12s ease-out; }
 @keyframes menu-in { from { opacity: 0; transform: scale(.97); } to { opacity: 1; transform: none; } }
 .context-menu button { border: 0; background: none; text-align: left; padding: 6px 10px; border-radius: 7px; font-size: 13.5px; color: var(--ink); cursor: default; }
-.context-menu button:not(:disabled):hover, .context-menu button:focus-visible { background: var(--brand); color: #fff; outline: none; }
+.context-menu button:not(:disabled):hover, .context-menu:not(:has(button:not(:disabled):hover)) button:focus-visible { background: var(--brand); color: #fff; }
+.context-menu button:focus-visible { outline: 2px solid var(--brand); outline-offset: -2px; }
 .context-menu button:disabled { color: rgba(60, 60, 67, .35); opacity: 1; }
 .context-menu .danger-item { color: var(--danger); }
 .context-menu hr { border: 0; border-top: .5px solid rgba(60, 60, 67, .18); margin: 4px 8px; }
@@ -608,7 +609,7 @@ h3.board-group-title .board-item-group-toggle { font-size: inherit; }
 .board-rows .with-project-tag .board-project-tag { max-width: 100%; background: var(--fill); border: 0; border-radius: 10px; padding: 2px 7px; font-size: 11px; }
 
 .context-menu .primary-item { color: var(--brand); font-weight: 700; }
-.context-menu .primary-item:not(:disabled):hover, .context-menu .primary-item:focus-visible { background: var(--wash); color: var(--brand); }
+
 .task-action-icon { display: inline-block; min-width: 1.6em; }
 .task-panel-actions .task-danger-action { color: var(--danger); }
 

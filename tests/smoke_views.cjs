@@ -1293,8 +1293,8 @@ async function verifyBoardTodoPlanner(browser, url, folder) {
         assert.equal(tasks.filter(t=>t.title===task.title && t.project_id===project.id).length,1);
       }
     };
-    const completed = page.locator(".project-card").filter({hasText:existingTitle}).locator(".board-done-toggle");
-    await completed.click();
+    const completed = page.locator("#board-filters [data-filter=boardTaskFilter] input[value=done]");
+    await completed.check();
     await todo(doneTitle).locator(".todo-title").click({button:"right"});
     await menu.waitFor();
     assert.equal(await option(menu, "转为 Agent 任务（1）").count(), 0);
@@ -1821,13 +1821,13 @@ async function smoke(url) {
             await redispatched.getByRole("button", {name:"复制执行提示词", exact:true}).waitFor({timeout:5000});
             assert.match(await redispatched.textContent(), /^已重新派发，可复制执行提示词/);
             await page.locator(".task-row").filter({hasText: "执行总结示例"}).click({timeout:5000});
-            const executionSummary = panel.locator(".task-execution-summary");
-            await executionSummary.getByRole("heading", {name:"执行总结", exact:true}).waitFor({timeout:5000});
+            const executionSummary = panel.locator(".task-round > section").filter({has: page.getByRole("heading", {name:"执行结果", exact:true})});
+            await executionSummary.getByRole("heading", {name:"执行结果", exact:true}).waitFor({timeout:5000});
             assert.match(await executionSummary.innerText(), /打开详情即可查看本轮结果/);
             const goal = panel.getByRole("heading", {name:"目标", exact:true});
-            assert.ok((await executionSummary.boundingBox()).y < (await goal.boundingBox()).y);
+            assert.ok((await goal.boundingBox()).y < (await executionSummary.boundingBox()).y);
             const record = panel.locator(".task-execution-record");
-            assert.ok(await record.evaluate(element => element.open));
+            assert.equal(await record.evaluate(element => element.open), false);
             const summaryImage = executionSummary.locator(".md-image img");
             await summaryImage.waitFor({timeout:5000});
             await page.waitForFunction(image => image.complete && image.naturalWidth > 0,
@@ -1843,13 +1843,14 @@ async function smoke(url) {
             if (screenshots && !previous) await page.screenshot({path:join(screenshots, "execution-summary-preview.png")});
             await imagePreview.getByRole("button", {name:"关闭", exact:true}).click();
             await imagePreview.waitFor({state:"detached", timeout:5000});
+            await panel.getByText("原始记录与审核意见", {exact:true}).click();
             await record.locator("summary").click();
-            assert.equal(await record.evaluate(element => element.open), false);
+            assert.equal(await record.evaluate(element => element.open), true);
             await page.locator(".task-row").filter({hasText: "旧执行记录示例"}).click({timeout:5000});
-            await panel.getByText("尚无执行总结，见下方执行记录", {exact:true}).waitFor({timeout:5000});
-            assert.equal(await executionSummary.count(), 0);
+            await panel.getByText("本轮尚无交付结果", {exact:true}).waitFor({timeout:5000});
             const card = page.locator(".task-row").filter({hasText: "审核样式回归"});
             await card.click({timeout:5000});
+            await panel.getByText("原始记录与审核意见", {exact:true}).click();
             const feedback = page.locator(".task-feedback-entry").filter({hasText:"只使用隔离的审核数据。"});
             await feedback.getByRole("button", {name:"删除", exact:true}).waitFor({timeout:5000});
             await assertStyledButtons(page);
