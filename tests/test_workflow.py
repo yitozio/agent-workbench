@@ -1151,13 +1151,17 @@ def test_execution_summary_prompt_formats():
     assert execution.index("一、认领与隔离环境") < execution.index("二、实现、验证与进度维护")
     assert execution.index("二、实现、验证与进度维护") < execution.index("三、交付、清理与服务重启")
     assert execution.index("三、交付、清理与服务重启") < execution.index("四、总结、记录与阻塞处理")
-    assert execution.count("![](assets/") == 1  # image path rule is not duplicated
+    # One instruction, two ordered screenshot examples, and one summary placeholder.
+    assert execution.count("效果中的截图按操作顺序逐张说明") == 1
+    for example in ("initial.png", "saved.png", "xxx.png"):
+        assert execution.count(f"![](assets/<编号>/{example})") == 1
+    assert execution.index("![](assets/<编号>/initial.png)") < execution.index("![](assets/<编号>/saved.png)")
 
     plain_todo = {"id": "T261214-01", "title": "普通待规划", "status": "todo",
                   "project_name": "alpha", "project_path": "/tmp/alpha", "sections": {}}
     planning_plain = tasks.planner_prompt([], [plain_todo])
     assert "不修改项目代码、不维护进度、不提交 Git" in planning_plain
-    assert "保留用户已填写的原始描述及粘贴图片" in planning_plain
+    assert "保留原描述与图片" in planning_plain
     assert "维护进度" not in planning_plain.replace("不维护进度", "")
     assert "用户确认新想法后按下方模板新建 draft" not in planning_plain
     assert "## 执行总结\n\n## 执行记录" not in planning_plain

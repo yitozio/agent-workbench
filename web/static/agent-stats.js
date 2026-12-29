@@ -1,11 +1,8 @@
 "use strict";
 
-let agentStatsRequest;
-let agentStatsBusy = false;
 let agentStatsSignature = "";
 let agentStatsData;
 let agentStatsError = "";
-let agentStatsSeq = 0;
 let agentStatsPopover;
 let agentStatsPopoverTimer;
 let agentStatsPopoverHost;
@@ -404,7 +401,9 @@ function openAgentStatsPopover(anchor, agent, focusWin = null, update = false) {
   pop.addEventListener("mouseenter", () => clearTimeout(agentStatsPopoverTimer));
   pop.addEventListener("focusin", () => clearTimeout(agentStatsPopoverTimer));
   pop.addEventListener("mouseleave", () => {
-    agentStatsPopoverTimer = setTimeout(closeAgentStatsPopover, 120);
+    agentStatsPopoverTimer = setTimeout(() => {
+      if (!document.querySelector(".agent-run-stop-menu")) closeAgentStatsPopover();
+    }, 180);
   });
   if (existing) {
     const focusedRun = existing.querySelector(".agent-stats-run-pack:focus")?.dataset.run;
@@ -437,7 +436,6 @@ function openAgentStatsPopover(anchor, agent, focusWin = null, update = false) {
 }
 
 function agentStatsIcon(agent) {
-  const svgNS = "http://www.w3.org/2000/svg";
   const wrap = el("span", {class: "agent-stats-icon", role: "img", "aria-label": agent.name, title: agent.name});
   if (["codex", "claude", "antigravity"].includes(agent.id)) {
     wrap.append(el("img", {src: `/static/agent-icons/${agent.id}.${agent.id === "antigravity" ? "svg" : "png"}`, alt: ""}));
@@ -618,8 +616,6 @@ function agentPaneActiveEntries() {
       if (!items.length) items.push({id: String(run.id || "").slice(0, 8), title: "", status: ""});
       for (const item of items) entries.push({agent, run, agentName, stageText, ...item});
     }
-  } else {
-    body = el("p", {class: "agent-stats-card-note"}, quota.reason || "尚未查询额度");
   }
   return entries;
 }
@@ -787,8 +783,6 @@ function renderAgentRow(agent, nowMs, circular = false) {
       + (!agent.enabled ? " is-off" : "")
       + (agent.state !== "available" && agent.enabled ? " is-error" : ""),
     "data-agent": agent.id,
-    tabindex: "0",
-    "aria-label": `${agent.name} 剩余 ${pctText}`,
   };
   const {planning, execution} = agentRunCounts(agent.active_runs || []);
   const counts = el("button", {
@@ -1195,10 +1189,6 @@ async function loadAgentStats(refresh = false, agent = null) {
 setInterval(() => {
   if (state && !document.hidden && ["home", "board"].includes(view)) loadAgentStats();
 }, 5000);
-
-setInterval(() => {
-  if (!document.hidden && ["home", "board"].includes(view)) updateAgentStatsCountdowns();
-}, 1000);
 
 document.addEventListener("keydown", event => {
   if (event.key === "Escape") closeAgentStatsPopover();

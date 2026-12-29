@@ -958,6 +958,12 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
     cli_runs = agent_dispatch.RunStore(home / "data" / "agent-cli.sqlite3")
     agent_quotas = agent_usage.QuotaCache()
     cli_runtime = agent_cli.CLIRuntimeState()
+    def on_cli_quota(agent_id):
+        agent = next((item for item in cli_settings().catalog() if item.id == agent_id), None)
+        if agent and supports_quota(agent) and agent.quota_auto_refresh:
+            refresh_quota_quietly([agent], only_stale=False)
+
+    cli_runs = agent_dispatch.RunStore(home / "data" / "agent-cli.sqlite3", on_finish=on_cli_run_finish, on_quota=on_cli_quota, task_lock=TASK_CHANGES, reattach=False)
     app = FastAPI(title="AI Agent 工作台", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(HOSTS))
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
@@ -2201,7 +2207,14 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
             background.add_task(review_launch.start, job)
 
         with TASK_CHANGES:
-            return change_status(project, body.task_id, body.action, body.feedback, schedule_review=schedule)
+            stop_actions = {"undispatch": "撤回派发", "halt": "中止执行", "redispatch": "中止并重新派发",
+                            "unplan": "撤回规划", "close": "放弃任务"}
+            if body.action in stop_actions:
+                task = read_task(task_path(project, body.task_id))
+                if task and task["status"] in TRANSITIONS[body.action][0]:
+                    cli_runs.stop_for_task(project["path"], body.task_id,
+                                           reason=f"用户在工作台执行了「{stop_actions[body.action]}」")
+            return change_status(project, body.task_id, body.action, body.feedback, schedule_review=schedule, handoff=False)
 
     @app.post("/api/tasks/open-review")
     def open_review_checkout(body: TaskRef):
@@ -2321,7 +2334,7 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
     def get_planner_prompt(body: PlannerPrompt):
         return build_planner_prompt(body)
 
-    def build_planner_prompt(body, *, mutate=True):
+    def build_planner_prompt(body, *, mutate=True, mode="gui", agent_name=""):
         with TASK_CHANGES:
             extra = [project_of(identifier) for identifier in body.project_ids]
             if body.tasks is None:
@@ -2358,7 +2371,7 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
                               else record_task_delivery(path))
                     changed.append((path, original))
                     entry.update(result)
-                prompt = planner_prompt(extra, tasks)
+                prompt = planner_prompt(extra, tasks, mode=mode, agent_name=agent_name)
             except Exception:
                 for path, original in reversed(changed):
                     write_atomic(path, original)
@@ -2369,7 +2382,7 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
     def get_executor_prompt(body: ExecutorPrompt):
         return build_executor_prompt(body)
 
-    def build_executor_prompt(body, *, mutate=True):
+    def build_executor_prompt(body, *, mutate=True, mode="gui", agent_name=""):
         with TASK_CHANGES:
             refs = body.tasks or [
                 TaskRef(project_id=task["project_id"], task_id=task["id"])
@@ -2431,9 +2444,14 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
         agent = next((item for item in config.catalog() if item.id == (body.agent or defaults.agent)), None)
         if agent is None:
             raise ValueError("请选择可用的 Agent")
-        if not cli_runtime.is_enabled(agent.id):
-            raise ValueError(f"{agent.name} 未手动开启，请先在 Agent 配置页打开开关")
+        capabilities = cli_runtime.get_probe(agent.id)
+        if capabilities.get("reason") == "CLI 正在运行" and not capabilities.get("noninteractive"):
+            capabilities = cli_runtime.enable(agent, home)
+        if not capabilities.get("enabled"):
+            raise ValueError(f"{agent.name} 未手动开启，请先在 Agent 配置页打开开关。可以复制提示词")
         stage = config.stage_choice(body.stage, agent.id)
+        adapter = agent_dispatch.CLIAdapter(agent, stage, body.stage)
+        adapter.check(capabilities)
         ids = list(dict.fromkeys(body.tasks))
         todos = list(dict.fromkeys(body.todos))
         if not (ids or todos) or (todos and body.stage != "planning"):
@@ -2455,7 +2473,7 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
         refs = [TaskRef(project_id=body.project_id, task_id=item) for item in ids]
         builder = build_planner_prompt if body.stage == "planning" else build_executor_prompt
         prompt_body = PlannerPrompt(tasks=refs) if body.stage == "planning" else ExecutorPrompt(tasks=refs)
-        full = builder(prompt_body, mutate=False)["prompt"] if refs else ""
+        full = builder(prompt_body, mutate=False, mode="cli", agent_name=agent.name)["prompt"] if refs else ""
         update = cli_resume_instruction(project, ids, body.stage)
         adapter = agent_dispatch.CLIAdapter(agent, stage, body.stage)
         adapter.check(home)
@@ -2475,7 +2493,7 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
         paths = "\n".join(str(task_path(project, task_id)) for task_id in ids)
         phase = "规划，只处理当前允许规划的卡片" if stage == "planning" else "执行，只认领已派发且依赖已交付的卡片"
         return (f"本次仅{phase}。逐张读取磁盘最新任务卡和审核意见，遵守本轮阶段规则与项目中的权限、"
-                "隔离、验证和交付要求。最新指令优先。只处理下列本轮任务卡：\n" + paths)
+                "隔离、验证和交付要求。最新指令优先。" + CLI_COMPLETION[stage] + "只处理下列本轮任务卡：\n" + paths)
 
     @app.post("/api/agent-dispatch/preview")
     def preview_agent_dispatch(body: CLIDispatch):
@@ -2485,6 +2503,9 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
 
     @app.post("/api/agent-dispatch")
     def start_agent_dispatch(body: CLIDispatch):
+        return dispatch_cli(body, set())
+
+    def dispatch_cli(body, tried_agents, auto_resume=True, *, retry_launch=True, quota_chain=None):
         with lock, TASK_CHANGES:
             info, project, adapter, ids, todos, pending, builder, prompt_body = cli_dispatch_preview(body)
             if body.preview_token and body.preview_token != info["preview_token"]:
@@ -2502,6 +2523,7 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
             paths = [task_path(project, task_id) for task_id in ids]
             before = {path: path.read_bytes() for path in paths}
             changed = {}
+            dispatches = dict.fromkeys(paths)
 
             def prepare():
                 try:
@@ -2525,12 +2547,40 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
                             current = path.read_bytes()
                             if current != original:
                                 changed[path] = (original, current)
+                            dispatches[path] = (read_task(path) or {}).get("dispatched")
 
             def rollback():
                 with TASK_CHANGES:
                     for path, (original, dispatched) in changed.items():
                         if path.is_file() and path.read_bytes() == dispatched:
                             write_atomic(path, original.decode("utf-8"))
+
+            def verify(*, exclude=None):
+                remaining = {path: time for path, time in dispatches.items() if path.stem != exclude}
+                return reconcile_cli_cards(project, body.stage, remaining, stopped_task=exclude)
+
+            tried_agents = tried_agents | {info["agent_id"]}
+
+            def fallback(previous, safe):
+                cfg = cli_settings()
+                remaining = list(safe)
+                for choice in cfg.stage_options(body.stage)[1:] if auto_resume and cfg.auto_fallback_on_quota and safe else []:
+                    if choice.agent in tried_agents or cli_runtime.get_probe(choice.agent).get("state") != "available":
+                        continue
+                    try:
+                        result = dispatch_cli(CLIDispatch(project_id=body.project_id, stage=body.stage,
+                            agent=choice.agent, tasks=safe, accept_directory=True), tried_agents, auto_resume=auto_resume)
+                    except (ValueError, OSError):
+                        continue
+                    message = f"[fallback] {info['agent_id']} 额度不足，已自动切换至备选 {choice.agent}"
+                    cli_runs.append_output(previous, message)
+                    cli_runs.append_output(result["run_id"], message)
+                    remaining = []
+                    break
+                if remaining:
+                    cli_runs.append_output(previous, "[fallback] 已无可用备选 Agent，任务状态已恢复")
+                if auto_resume:
+                    reserve_quota_resume(previous, body, info, remaining, quota_chain)
 
             run_id = cli_runs.start(adapter, info["agent_id"], body.stage, body.project_id,
                                     info["cwd"], ids, decision, full, update, prepare, rollback)

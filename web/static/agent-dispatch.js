@@ -343,9 +343,17 @@ async function approveAndDispatchCLI(agentId, entries, skipped) {
       name: info.project,
     });
   });
+  if (!requests.length) {
+    toast("派发预览失败：" + failures.join("；"), "error");
+    return;
+  }
+  if (failures.length) {
+    toast("部分任务跳过：" + failures.join("；"), "warning");
+  }
+  await dispatchCLIProjects(requests, skipped + entries.length - count);
 }
 
-async function loadCLIDispatchChoices(stage, entries, skipped) {
+async function loadCLIDispatchChoices(stage, entries, skipped, {approveFirst = false} = {}) {
   const groups = new Map();
   for (const {kind, item} of entries) {
     if (!groups.has(item.project_id)) groups.set(item.project_id, {project_id: item.project_id, stage, tasks: [], todos: []});

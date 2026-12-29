@@ -136,7 +136,7 @@ uv run --locked --default-index https://pypi.org/simple python -m web.launcher
 id: T261206-01
 title: 一句话标题
 status: approved
-author: Claude
+planner: Claude
 executor: Codex
 depends: T261205-03
 created: 2026-12-06T17:04+08:00
@@ -168,7 +168,8 @@ archived:
 ```
 
 - `status` 取值：`todo`、`planning`、`draft`、`approved`、`queued`、`in-progress`、`review`、`done`、`blocked`。
-- `depends` 写依赖的任务编号，逗号分隔；依赖未完成时执行者会跳过。
+- `planner` 写规划者名称（与 `executor` 对称）；历史任务卡中的 `author` 字段仍兼容读取，编辑旧卡时会自动迁移为 `planner`。
+- `depends` 写任务依赖的任务编号，逗号分隔；依赖未完成时执行者会跳过。
 - 图片放在同目录 `assets/<编号>/`，用 `![](assets/<编号>/xxx.png)` 引用。
 
 ## 连接 Outlook（可选）

@@ -51,7 +51,7 @@ def test_block_prompts_and_nonblocked_transition(tmp_path):
     blocked = {**task, "status": "blocked", "project_name": "测试", "project_path": str(tmp_path)}
     planning = planner_prompt([], [blocked])
     assert "在「说明」写「假设：…」" in planning
-    assert "完成标准须能由执行者自行验证" in planning
+    assert "完成标准须可自验" in planning
     assert "待确认：…" in planning and "先问我" not in planning
     assert "先读「阻塞」段落和执行记录" in planning
 

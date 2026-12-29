@@ -153,6 +153,176 @@ def resolve(agent):
     return str(Path(found).resolve()) if found else None
 
 
+def command_prefix(executable):
+    if not executable:
+        return []
+    if os.name != "nt" or Path(executable).suffix.lower() == ".exe":
+        return [executable]
+    shim = Path(executable)
+    if shim.suffix.lower() not in {".cmd", ".bat"}:
+        return []
+    try:
+        lines = [line.strip() for line in shim.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
+    except (OSError, UnicodeError):
+        return []
+    # Accept only a fixed final invocation. The wrapper is never executed.
+    if not lines:
+        return []
+    allowed = {"@echo off", "goto start", ":find_dp0", "set dp0=%~dp0", "exit /b", ":start", "setlocal", "call :find_dp0", 'if exist "%dp0%\\node.exe" (', 'set "_prog=%dp0%\\node.exe"', ") else (", 'set "_prog=node"', ")", 'set pathext=%pathext:;.js;=;%', 'endlocal & goto #_undefined_# 2>nul || title %comspec% &'}
+    if any(line.casefold() not in allowed for line in lines[:-1]):
+        return []
+    invocation = lines[-1]
+    standard_prefix = "endlocal & goto #_undefined_# 2>nul || title %comspec% & "
+    if invocation.casefold().startswith(standard_prefix):
+        invocation = invocation[len(standard_prefix):]
+    target = re.fullmatch(
+        r'(?:"%_prog%"\s+)?"%(?:dp0%|~dp0)\\?(node_modules\\[\w@.\\ -]+\.(?:exe|js|mjs|cjs))"\s+%\*',
+        invocation, re.I)
+    if not target:
+        return []
+    root = (shim.parent / "node_modules").resolve()
+    path = (shim.parent / target.group(1)).resolve()
+    if not path.is_relative_to(root) or not path.is_file():
+        return []
+    if path.suffix.lower() == ".exe":
+        return [str(path)]
+    node = shim.parent / "node.exe"
+    if not node.is_file():
+        found = shutil.which("node.exe") or shutil.which("node")
+        if not found:
+            return []
+        node = Path(found)
+    if node.suffix.lower() != ".exe" or not node.is_file():
+        return []
+    return [str(node.resolve()), str(path)]
+
+
+def resolve_command(agent):
+    return command_prefix(resolve(agent))
+
+
+def clean_terminal_env():
+    env = os.environ.copy()
+    for key in list(env):
+        upper = key.upper()
+        if upper in {"VIRTUAL_ENV", "PYTHONHOME", "PYTHONPATH"} or upper.startswith(("UV_", "PYTEST_")):
+            env.pop(key, None)
+    return env
+
+
+def open_terminal(agent, cwd):
+    executable = resolve(agent)
+    if not executable:
+        raise ValueError(f"找不到 {agent.name} 的可执行文件，请先在 Agent 配置中检查命令")
+    prefix = command_prefix(executable)
+    if not prefix:
+        raise ValueError("请指定原生 .exe，批处理入口无法安全传递提示词")
+    target = Path(cwd).expanduser()
+    if not target.is_dir():
+        raise ValueError(f"目标目录不存在：{target}")
+    env = clean_terminal_env()
+    if os.name == "nt":
+        ps_cmd = "& " + " ".join("'" + arg.replace("'", "''") + "'" for arg in prefix)
+        wt = shutil.which("wt.exe")
+        if wt:
+            argv = [wt, "-d", str(target), "powershell.exe", "-NoExit", "-Command", ps_cmd]
+            subprocess.Popen(argv, env=env)
+        else:
+            argv = ["powershell.exe", "-NoExit", "-Command", ps_cmd]
+            subprocess.Popen(argv, cwd=str(target), env=env, creationflags=subprocess.CREATE_NEW_CONSOLE)
+    else:
+        term = shutil.which("x-terminal-emulator") or shutil.which("gnome-terminal")
+        if not term:
+            raise ValueError("当前系统未检测到可用的外部终端程序")
+        subprocess.Popen([term, "-e", *prefix], cwd=str(target), env=env, start_new_session=True)
+    return {"ok": True, "agent": agent.id, "cwd": str(target), "executable": executable}
+
+
+def process_identity(pid):
+    """Identify a live process by its creation time, not just a reusable PID."""
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+        kernel.GetProcessTimes.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(wintypes.FILETIME),) * 4
+        handle = kernel.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return None
+        try:
+            code = wintypes.DWORD()
+            created, exited, system, user = (wintypes.FILETIME() for _ in range(4))
+            if (kernel.GetExitCodeProcess(handle, ctypes.byref(code)) and code.value == 259
+                    and kernel.GetProcessTimes(handle, *(ctypes.byref(t) for t in (created, exited, system, user)))):
+                return str((created.dwHighDateTime << 32) | created.dwLowDateTime)
+        finally:
+            kernel.CloseHandle(handle)
+        return None
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return fields[19] if fields[0] != "Z" else None
+    except (OSError, IndexError):
+        if not Path("/proc").is_dir():
+            try:
+                result = subprocess.run(["ps", "-p", str(pid), "-o", "lstart=", "-o", "stat="],
+                                        capture_output=True, text=True, timeout=2)
+                fields = result.stdout.strip().rsplit(None, 1)
+                if result.returncode == 0 and len(fields) == 2 and not fields[1].startswith("Z"):
+                    return fields[0]
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        return None
+
+
+class AttachedProcess:
+    """Process interface for a CLI which was started by a previous service."""
+    def __init__(self, pid, identity):
+        self.pid = pid
+        self.identity = identity
+        self.returncode = None
+
+    def poll(self):
+        return None if self.identity and process_identity(self.pid) == self.identity else 0
+
+    def wait(self, timeout=None):
+        from time import sleep
+        deadline = monotonic() + timeout if timeout is not None else None
+        while self.poll() is None:
+            if deadline is not None and monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(str(self.pid), timeout)
+            sleep(0.05)
+        return self.returncode
+
+    def kill(self):
+        if self.poll() is None:
+            if os.name == "nt":
+                import ctypes
+                from ctypes import wintypes
+                taskkill = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"
+                try:
+                    subprocess.run([str(taskkill), "/PID", str(self.pid), "/T", "/F"],
+                                   capture_output=True, timeout=5, creationflags=subprocess.CREATE_NO_WINDOW)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+                if self.poll() is None:
+                    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+                    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+                    kernel.OpenProcess.restype = wintypes.HANDLE
+                    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+                    kernel.TerminateProcess.argtypes = (wintypes.HANDLE, wintypes.UINT)
+                    handle = kernel.OpenProcess(0x1001, False, self.pid)
+                    if handle:
+                        try:
+                            if self.poll() is None:
+                                kernel.TerminateProcess(handle, 1)
+                        finally:
+                            kernel.CloseHandle(handle)
+            else:
+                os.killpg(self.pid, signal.SIGKILL)
+
 def stop_process(process):
     if os.name == "nt":
         taskkill = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"
@@ -666,7 +836,7 @@ class CLIRuntimeState:
             self._generations[agent_id] = self._generations.get(agent_id, 0) + 1
         return off_result(agent_id)
 
-    def probe_enabled(self, agents, cwd, timeout=3):
+    def probe_enabled(self, agents, cwd, timeout=None):
         results = []
         for agent in agents:
             with self._lock:

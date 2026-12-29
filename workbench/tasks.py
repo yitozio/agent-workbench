@@ -7,6 +7,7 @@ picks approved ones, works under the global agent rules and sets them to review.
 import json
 import os
 import re
+import subprocess
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -57,7 +58,7 @@ TEMPLATE = """---
 id: {id}
 title: {title}
 status: {status}
-author: {author}
+planner: {planner}
 executor:
 depends: {depends}
 created: {created}
@@ -106,6 +107,9 @@ def parse(text):
                 if sep and key.strip() in FIELDS:
                     meta[key.strip()] = value.strip()
             body = text[end + 4:].lstrip("\n")
+    # `planner` is the canonical field; older cards stored the same value as `author`.
+    if not meta.get("planner") and meta.get("author"):
+        meta["planner"] = meta["author"]
     sections, current = {}, None
     for line in body.splitlines():
         if line.startswith("## "):
@@ -405,6 +409,7 @@ def read_task(path):
     planner = meta.get("planner", "")
     parsed = {
         **{key: meta.get(key, "") for key in FIELDS}, "id": identifier,
+        "planner": planner, "author": planner,
         "status": status if status in STATUSES else "draft",
         "archived": meta.get("archived", "").lower() in ("yes", "true", "1"),
         "editable": status in EDITABLE - {"todo"},
@@ -477,13 +482,15 @@ def write_atomic(path, text):
         _TASK_CACHE.pop(str(path), None)
 
 
-def create_task(project, title, *, goal="", criteria="", notes="", author="我", depends="", status="draft",
-                transform_fields=None):
+def create_task(project, title, *, goal="", criteria="", notes="", planner="我", author=None, depends="", status="draft",
+                transform_fields=None, source_todo=None):
     if status not in ("todo", "draft"):
         raise ValueError("新任务只能是待规划或待确认")
     title = one_line(title)
     if not title:
         raise ValueError("请填写任务标题")
+    if author is not None and planner == "我":
+        planner = author
     path_root = Path(project["path"])
     if not path_root.is_dir():
         raise ValueError("项目目录不存在或无法访问")
@@ -493,7 +500,7 @@ def create_task(project, title, *, goal="", criteria="", notes="", author="我",
     fields = {"goal": goal.strip(), "criteria": criteria.strip(), "notes": notes.strip()}
     if transform_fields is not None:
         fields = transform_fields(identifier, fields)
-    text = TEMPLATE.format(id=identifier, title=title, status=status, author=one_line(author), depends=one_line(depends),
+    text = TEMPLATE.format(id=identifier, title=title, status=status, planner=one_line(planner), depends=one_line(depends),
                            created=stamp(), **fields)
     path = folder / f"{identifier}.md"
     with open(path, "x", encoding="utf-8", newline="\n") as handle:
@@ -781,6 +788,7 @@ def edit_feedback(project, identifier, entry_id, body, version=None):
     # Keep the original BOM and line endings outside the edited entry and metadata field.
     raw = path.read_bytes().decode("utf-8")
     newline = "\r\n" if "\r\n" in raw else "\n"
+    raw = migrate_planner_field(raw)
     section = FEEDBACK_SECTION.search(raw)
     content = section["body"] if section else ""
     replacement = feedback_body(body, newline)
@@ -870,6 +878,7 @@ def remove_task_dependencies(project, identifier, identifiers):
     if not selected or not selected.issubset(current):
         raise ValueError("请选择仍存在的依赖")
     remaining = ", ".join(dep for dep in current if dep not in selected)
+    text = migrate_planner_field(text)
     head_end = text.index("\n---", 3)
     head, tail = text[:head_end], text[head_end:]
     for field, value in (("depends", remaining), ("updated", stamp())):
@@ -895,7 +904,26 @@ def replace_section(text, name, content):
     return "\n".join(merged) + "\n"
 
 
+def migrate_planner_field(text):
+    """Rename a legacy frontmatter `author:` line to `planner:` without losing its value."""
+    end = text.find("\n---", 3)
+    if end == -1:
+        return text
+    head, tail = text[:end], text[end:]
+    match = re.search(r"(?m)^author:[^\r\n]*(?:\r?\n)?", head)
+    if not match:
+        return text
+    if re.search(r"(?m)^planner:", head):
+        head = head[:match.start()] + head[match.end():]
+    else:
+        head = head[:match.start()] + match.group(0).replace("author:", "planner:", 1) + head[match.end():]
+    return head + tail
+
+
 def set_field(text, key, value):
+    if key == "author":
+        key = "planner"
+    text = migrate_planner_field(text)
     pattern = re.compile(rf"^{re.escape(key)}:.*$", re.MULTILINE)
     end = text.find("\n---", 3)
     head, tail = text[:end], text[end:]
@@ -943,7 +971,7 @@ FORMAT = """任务文件格式（文件名为 <编号>.md，编号形如 T{day}-
 id: T{day}-01
 title: 一句话标题
 status: draft
-author: {author}
+planner: {planner}
 executor:
 depends: 依赖的任务编号，没有则留空
 created: {now}
@@ -980,6 +1008,7 @@ def task_lines(tasks, *, show_dependencies=False, show_feedback=False):
             groups.append((key, []))
         groups[-1][1].append(task)
     blocks = []
+    earlier = set()
     for (name, path), items in groups:
         lines = [f"- {name}：{path}\\.workbench\\tasks"]
         for task in items:
@@ -988,9 +1017,13 @@ def task_lines(tasks, *, show_dependencies=False, show_feedback=False):
                 note = "（含审核意见/退回）"
             lines.append(f"  - {task['id']} {task['title']}{note}")
             if show_dependencies and task.get("dependencies"):
-                labels = [f"{dep['id']} {dep['label']}" + (f"（{dep['status']}）" if dep["status"] else "")
-                          for dep in task["dependencies"]]
-                lines.append("    - 依赖当前状态：" + "、".join(labels))
+                for dep in task["dependencies"]:
+                    if (path, dep["id"]) in earlier:
+                        lines.append(f"    - 前置依赖 {dep['id']} 在本批次前面，先完成并交付它后继续本项。")
+                    else:
+                        status = f"（{dep['status']}）" if dep["status"] else ""
+                        lines.append(f"    - 依赖当前状态：{dep['id']} {dep['label']}{status}")
+            earlier.add((path, task["id"]))
         blocks.append("\n".join(lines))
     return "\n".join(blocks)
 
@@ -1036,8 +1069,39 @@ def planner_progress_note(projects, tasks):
                             for name, path in found)
 
 
-def planner_prompt(projects, tasks):
+def _has_rework(tasks):
+    return any(
+        task.get("returned_from")
+        or task.get("review_delivery")
+        or (task.get("sections") or {}).get("审核意见", "").strip()
+        or "交付：" in (task.get("sections") or {}).get("执行记录", "")
+        for task in tasks
+    )
+
+
+def _probe_git_state(path, target_branch):
+    """Read-only git probe using --no-optional-locks; falls back conservatively on error."""
+    def run(*args):
+        return subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(path), *args],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, check=False,
+        )
+
+    try:
+        has_commits = run("rev-parse", "--verify", "HEAD").returncode == 0
+        has_target = run("show-ref", "--verify", "--quiet", f"refs/heads/{target_branch}").returncode == 0
+        branch_res = run("symbolic-ref", "--short", "-q", "HEAD")
+        current_branch = branch_res.stdout.strip() if branch_res.returncode == 0 else ""
+        return {"ok": True, "has_commits": has_commits, "has_target": has_target, "current_branch": current_branch}
+    except (OSError, subprocess.SubprocessError):
+        return {"ok": False, "has_commits": False, "has_target": False, "current_branch": ""}
+
+
+def planner_prompt(projects, tasks, mode="gui", agent_name=""):
     day = datetime.now(CHINA).strftime("%y%m%d")
+    is_cli = mode == "cli"
+    planner = one_line(agent_name) if is_cli and one_line(agent_name) else ""
+    planner_hint = f"planner 写 {planner}" if planner else "planner 写规划者名称"
     pending = [task for task in tasks if task["status"] in {"todo", "planning"}]
     review = [task for task in tasks if task["status"] in {"draft", "blocked"}]
     has_feedback = _has_feedback_or_return(tasks)
@@ -1064,26 +1128,35 @@ def planner_prompt(projects, tasks):
 
     if extra:
         create_rule = "- 用户确认新想法后按下方模板新建 draft，执行总结留空。"
-        template_block = "\n\n" + FORMAT.format(day=day, author="你的名称", now=stamp())
+        template_block = "\n\n" + FORMAT.format(day=day, planner=planner or "你的名称", now=stamp())
     else:
         create_rule = f"- 如需拆分或新建任务，先查看目录中已有编号，再按现有任务卡格式与当日（T{day}-xx）递增编号新建 draft，执行总结留空。"
         template_block = ""
 
-    return f"""你是 AI Agent 工作台的规划者。只处理下面明确列出的任务且状态仍符合分组。
-{PROMPT_PRECEDENCE_RULE}
+    precedence = "" if is_cli else f"\n{PROMPT_PRECEDENCE_RULE}"
+    summary_line = (
+        "- " + CLI_COMPLETION["planning"] + "汇总各任务编号、状态变更和待确认/阻塞要点。"
+        if is_cli else
+        "- 汇总各任务编号、标题和待确认事项。"
+    )
+
+    action = "\n立即调用工具读取所列第一张任务卡并开始处理，禁止未调用任何工具直接回复结束本轮。" if is_cli and tasks else ""
+    return f"""你是 AI Agent 工作台的规划者，只处理下列状态相符的任务。{precedence}
 
 {listed}
 
-规划步骤与字段边界：
-- 阅读项目代码、README 和 PROGRESS.md。无人值守，按项目现状处理不明确的细节，在「说明」写「假设：…」；会改变目标的问题写「待确认：…」并给出建议。{planner_progress_note(projects, tasks)}
-- 只补写任务卡的目标、完成标准、说明（保留用户已填写的原始描述及粘贴图片 ![](assets/…)），必要时改 title、depends。完成标准须能由执行者自行验证。尽量把任务拆成可以相互独立执行的任务；depends 只写缺少其产出或存在同一代码冲突时无法开始的任务。
-- 在「说明」中用三级标题「用户原话」「规划回应」区分内容。有明确用户原话时逐字保留，包括图片。历史混合说明整体保留，不推断作者，在其后追加或更新「规划回应」，归纳理解、回应和方案。
-- 完成设 status: draft，author 写规划者名称，更新 updated。{feedback_section}
+步骤与边界：
+- 先读任务卡，按范围定向查代码；README.md 与 PROGRESS.md 仅按需查相关章节/头部决策，避免通读历史。无人值守，细节按现状定并在「说明」写「假设：…」；会改变目标的问题写「待确认：…」并附建议。{planner_progress_note(projects, tasks)}
+- 只补写目标、完成标准、说明（保留原描述与图片 ![](assets/…)），必要时改 title、depends。完成标准须可自验；尽量拆成独立任务，depends 仅写产出依赖或代码冲突。
+- 「说明」用三级标题「用户原话」「规划回应」区分：用户原话逐字保留（含图片）；历史混合说明整体保留，在其后追加/更新「规划回应」。
+- 新写或修订的规划回应（任务理解）、目标和完成标准均按事项使用 Markdown 列表，每点以加粗的完整总结句开头，随后用常规文字说明依据、操作或限制。例：`- **保存后保留筛选条件。** 重新打开页面仍显示上次选择。` 字段名不能代替总结句。
+- 报告任务的目标和完成标准应体现以下通用要求：{REPORT_RULES}
+- 完成设 status: draft，{planner_hint}，更新 updated。{feedback_section}
 
-约束与输出汇总：
+约束与汇总：
 - {PLANNER_RULES}
 {create_rule}
-- 汇总各任务编号、标题和待确认事项。{template_block}"""
+{summary_line}{template_block}{action}"""
 
 
 GIT_DELIVERY_HEADING = "Git 交付与分支规范"
@@ -1119,33 +1192,76 @@ def _classify_executor_projects(tasks):
     return targets, plain
 
 
-def _executor_git_delivery_block(targets):
+def _executor_git_delivery_block(targets, *, tasks=()):
     names = set(targets.values()) or {"dev"}
     branch = next(iter(names)) if len(names) == 1 else "集成分支"
-    bootstrap = ""
-    if "dev" in names:
-        prefix = "集成分支为 dev 的项目，" if len(names) > 1 else ""
-        bootstrap = (
-            f"{prefix}尚无本地 dev 时，先用 git branch dev <基线> 创建。"
-            "基线优先取本地 main、其次 master；两者均缺失时使用当前分支的有效 HEAD。"
-            "若主目录处于分离头指针（detached HEAD）且没有可用的主分支，按「阻塞」交接。"
-        )
-    if names - {"dev"}:
-        bootstrap += "显式配置的其他集成分支不存在时，按「阻塞」交接。"
+    preview = not tasks
 
-    sections = [GIT_DELIVERY_HEADING + "："]
+    states = {key: _probe_git_state(key[1], target) for key, target in targets.items()} if targets else {}
+    need_bootstrap = preview or any(
+        not (s["ok"] and s["has_commits"] and s["has_target"]) for s in states.values()
+    )
+    all_on_target = bool(targets) and not need_bootstrap and all(
+        states[key]["current_branch"] == target for key, target in targets.items()
+    )
+    need_rework = preview or _has_rework(tasks)
+
+    lines = [GIT_DELIVERY_HEADING + "："]
     if targets:
-        sections.append("Git 项目：" + "；".join(f"{name}（{path}）" for name, path in targets) + "。")
+        lines.append("Git 项目：" + "；".join(f"{name}（{path}）" for name, path in targets) + "。")
     if len(names) > 1:
-        sections.append("- 各项目的集成分支：" + "；".join(
+        lines.append("- 各项目的集成分支：" + "；".join(
             f"{name}（{path}）为 {target}" for (name, path), target in targets.items()
         ) + "。")
-    sections.extend(("提交与分支规范：", GIT_COMMIT_RULE,
-                     EXECUTOR_WORKTREE_RULES.format(branch=branch, bootstrap=bootstrap)))
-    return "\n".join(sections).replace("从 集成分支 创建", "从集成分支创建")
+    lines.append(GIT_COMMIT_RULE)
+
+    if need_bootstrap:
+        bootstrap = ""
+        if "dev" in names:
+            prefix = "集成分支为 dev 的项目，" if len(names) > 1 else ""
+            bootstrap = (
+                f"{prefix}尚无本地 dev 时，先用 git branch dev <基线> 创建。"
+                "基线优先取本地 main、其次 master；两者均缺失时使用当前分支的有效 HEAD。"
+                "若主目录处于分离头指针（detached HEAD）且没有可用的主分支，按「阻塞」交接。"
+            )
+        if names - {"dev"}:
+            bootstrap += "显式配置的其他集成分支不存在时，按「阻塞」交接。"
+        lines.append(f"- 仓库尚无提交时按「阻塞」交接。{bootstrap}")
+
+    from_ref = "从集成分支创建" if branch == "集成分支" else f"从 {branch} 创建"
+    lines.append(f"- 保留主目录检出；{from_ref} agent/<任务编号> 分支及 .worktrees/<任务编号> 工作树（依赖须已入 {branch}）。不提交 .workbench/，不得在工作树内新建 .workbench/。")
+    lines.append(f"- 交付前 rebase 到最新 {branch}，压缩为 1 个提交并重验；标题 <emoji> <type>(<scope>): <编号> <标题>。")
+
+    if all_on_target:
+        lines.append(
+            f'- 快进：git -C "<主目录>" merge --ff-only agent/<任务编号>（不切主目录、不用 --force/reset/branch -f；'
+            f'除非任务卡明确要求，否则不要执行 git push）。{branch} 前进则重做 rebase；有未提交改动挡快进则保留并写阻塞。'
+        )
+    else:
+        lines.append(
+            f'- {branch} 在主目录时用 git -C "<主目录>" merge --ff-only agent/<任务编号>；在其他工作树则在该工作树快进；'
+            f'未检出则在任务工作树用 git fetch . agent/<任务编号>:{branch}。'
+            f'不切主目录、不用 --force/reset/branch -f；除非任务卡明确要求，否则不要执行 git push。'
+            f'{branch} 前进则重做 rebase/验证；未提交改动挡快进则保留并在「阻塞」列出。'
+        )
+
+    lines.append(f"- 交付记录（确认已快进，单独一行）：\n交付：仓库 <项目主目录>，分支 agent/<任务编号>，提交 <短 hash>，基于 {branch}@<父提交短 hash>")
+
+    if all_on_target:
+        lines.append("- 清理：记分支名与完整 hash，用 git worktree remove（不加 --force）及 git branch -d，不另建备份。")
+    else:
+        lines.append(
+            f"- 交付或放弃时记分支名与完整 hash，用 git worktree remove（不加 --force）及 git branch -d 清理，不另建备份。"
+            f"主目录分支不含任务提交时用 git -c branch.agent/<任务编号>.remote=. -c branch.agent/<任务编号>.merge=refs/heads/{branch} branch -d agent/<任务编号>。"
+        )
+
+    if need_rework:
+        lines.append(f"- 审核只改状态，在主目录验收。退回后从最新 {branch} 重建同名分支和工作树，追加新提交和交付记录，不 revert。")
+
+    return "\n".join(lines)
 
 
-def _executor_delivery_rules(targets, plain, *, preview=False):
+def _executor_delivery_rules(targets, plain, *, preview=False, tasks=()):
     sections = []
     if plain:
         label = "非 git 项目：" if targets else "目录项目："
@@ -1153,48 +1269,144 @@ def _executor_delivery_rules(targets, plain, *, preview=False):
                         "；".join(f"{name}（{path}）" for name, path in sorted(plain)) + "。\n" +
                         EXECUTOR_FILE_RULES)
     if targets or preview:
-        sections.append(_executor_git_delivery_block(targets))
+        sections.append(_executor_git_delivery_block(targets, tasks=tasks))
     return "\n".join(sections)
 
 
 def executor_worktree_rules(tasks):
     """Return the delivery rules for the listed projects or the default preview."""
     targets, plain = _classify_executor_projects(tasks)
-    return _executor_delivery_rules(targets, plain, preview=not tasks)
+    return _executor_delivery_rules(targets, plain, preview=not tasks, tasks=tasks)
 
 
-def executor_prompt(tasks, app_root=None):
+CLI_COMPLETION = {
+    "planning": "逐张完成规划并回读确认 draft 或 blocked 后再汇报，不能只检查现状就结束。",
+    "execution": (
+        "检查、认领、建树、提交后勿停。重派核对并复用原分支和工作树，保留改动。"
+        "逐项验证交付，受阻继续其余项。回读确认 review/done 或真实阻塞 blocked 后再汇报。"
+    ),
+}
+
+
+def _needs_cli_review(root, identifier):
+    """A dirty, ahead or unreadable checkout needs inspection before reuse."""
+    tree = root / ".worktrees" / identifier
+
+    def git(path, *args):
+        return subprocess.run(["git", "--no-optional-locks", "-C", str(path), *args],
+                              capture_output=True, timeout=4, check=True).stdout.strip()
+
+    try:
+        if tree.exists():
+            return (not (tree / ".git").exists() or bool(git(tree, "status", "--porcelain"))
+                    or bool(git(tree, "rev-list", "-1", "dev..HEAD")))
+        if (root / ".git").exists():
+            ref = f"refs/heads/agent/{identifier}"
+            if git(root, "branch", "--list", f"agent/{identifier}"):
+                return bool(git(root, "rev-list", "-1", f"dev..{ref}"))
+        return False
+    except (OSError, subprocess.SubprocessError):
+        return True
+
+
+def reconcile_cli_cards(project, stage, dispatches, *, stopped_task=None, quota_reason=None):
+    """Caller holds TASK_CHANGES. Keep edits, completed cards and newer dispatches intact."""
+    planning = stage == "planning"
+    expected = {"draft", "blocked"} if planning else {"review", "done", "blocked"}
+    recover = {"planning": "todo"} if planning else {"queued": "approved", "in-progress": "approved"}
+    root = Path(project["path"])
+    issues = []
+    released = {stopped_task} if stopped_task else set()
+    for path, dispatched in dispatches.items():
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+            meta, _ = parse(text)
+            status = meta.get("status")
+            if meta.get("id") != path.stem or not status:
+                issues.append(f"{path.stem} 卡片格式异常")
+                continue
+            if status in expected:
+                released.add(path.stem)
+                continue
+            detail = f"{path.stem} 未交付（{status}）"
+            if (status in recover and meta.get("dispatched", "") == dispatched
+                    and meta.get("archived", "").lower() not in {"yes", "true", "1"}):
+                target = recover[status]
+                now = stamp()
+                if status == "in-progress" and not stopped_task and (quota_reason or _needs_cli_review(root, path.stem)):
+                    target = "blocked"
+                detail += f"，已转为 {target}"
+                if (root / ".worktrees" / path.stem).is_dir():
+                    detail += f"，保留 .worktrees/{path.stem} 供重派接续"
+                updated = set_field(text, "status", target)
+                updated = set_field(updated, "updated", now)
+                updated = set_field(updated, "dispatched", "")
+                updated = append_section(updated, HISTORY_SECTION, operation_line(
+                    now, "unplan" if planning else "halt" if status == "in-progress" else "undispatch", status, target))
+                if target == "blocked":
+                    if "## 阻塞" not in updated.splitlines() and "\n## 执行记录\n" in updated:
+                        updated = updated.replace("\n## 执行记录\n", "\n## 阻塞\n\n## 执行记录\n", 1)
+                    updated = append_section(updated, "阻塞", (
+                        f"- 时间：{now}（执行者：{meta.get('executor') or 'CLI'}）\n"
+                        f"- 原因：{quota_reason or 'CLI 进程已退出但未完成交付'}。{detail}。\n"
+                        "- 需要你做：检查运行日志及分支改动，确认能否接续。\n"
+                        "- 完成后：重新批准并派发，保留原工作树接续验证。"))
+                if not planning:
+                    updated = append_section(updated, "执行记录", f"- {now} CLI 已退出，{detail}。重派前核对已有进度。")
+                if path.read_text(encoding="utf-8-sig") != text:
+                    issues.append(f"{path.stem} 核查期间有修改，保留现场")
+                    continue
+                write_atomic(path, updated)
+                released.add(path.stem)
+            issues.append(detail)
+        except (OSError, ValueError) as exc:
+            issues.append(f"{path.stem} 无法核查或恢复（{type(exc).__name__}）")
+    lock_path = root / ".workbench" / "agent.lock"
+    if released and lock_path.is_file() and not lock_path.is_symlink():
+        try:
+            original = lock_path.read_bytes()
+            lock = project_agent_lock(project, tasks=[])
+            if lock and lock["task_id"] in released and lock_path.read_bytes() == original:
+                lock_path.unlink()
+        except OSError:
+            issues.append("未能清理本批次任务锁，请核对 agent.lock")
+    return "；".join(issues)
+
+
+def executor_prompt(tasks, app_root=None, mode="gui", agent_name=""):
     root = Path(app_root or Path(__file__).resolve().parents[1]).resolve()
+    is_cli = mode == "cli"
+    executor_name = one_line(agent_name) if is_cli and one_line(agent_name) else ""
+    executor_hint = f"executor 写 {executor_name}" if executor_name else "executor 写你的名称"
+    blocker_who = executor_name or "<姓名>"
     targets, plain = _classify_executor_projects(tasks)
     has_git = bool(targets) or not tasks
     has_deps = any(task.get("dependencies") or task.get("depends") for task in tasks)
+    is_single = len(tasks) == 1
 
     if has_git and plain:
         verify_template = "<命令 → 结果；Git 项目另写基于提交 <hash>>"
-        record_rule = "在「执行记录」追加验证命令与结果、产出位置和适用的分支、提交及交付记录，完成后设 review。"
+        record_rule = "「执行记录」追加验证、产出及交付记录。"
         incomplete_delivery = "按项目规则处理未完成工作（Git 项目提交已完成部分、非 git 项目保存已完成部分）"
     elif has_git:
         verify_template = "<命令 → 结果，基于提交 <hash>>"
-        record_rule = "在「执行记录」追加验证命令与结果、产出位置和适用的分支、提交及交付记录，完成后设 review。"
+        record_rule = "「执行记录」追加验证、产出及分支/提交/交付记录。"
         incomplete_delivery = "按项目规则提交已完成的部分"
     else:
         verify_template = "<命令 → 结果>"
-        record_rule = "在「执行记录」追加验证命令与结果、产出位置及交付记录，完成后设 review。"
+        record_rule = "「执行记录」追加验证、产出及交付记录。"
         incomplete_delivery = "按项目规则保存已完成的部分"
     restarts = ""
     if any(path and Path(path).resolve() == root for _, path in targets):
         restarts = (
-            "\n- 工作台自身项目快进到其集成分支并删除任务分支和工作树后，"
-            "若改动涉及服务端（.py、pyproject.toml、uv.lock 或启动脚本），"
-            "在主目录运行 .\\start-workbench.ps1 -Restart，并在执行记录写明结果。"
-            "只修改 web/static/ 或文档时无需重启，在执行总结写「刷新浏览器即可看到」。"
-            "审核前后如需重启，由用户自行操作。"
+            "\n- 工作台自身改服务端（.py/pyproject.toml/uv.lock/启动脚本）交付后在主目录跑"
+            " .\\start-workbench.ps1 -Restart 并记录；仅改 web/static/ 或文档免重启，写「刷新浏览器即可看到」。"
         )
 
     dep_rule = (
-        "1. 读任务卡（.workbench/tasks/<编号>.md）：depends 须为 review、done 或 closed，且交付记录证明产出可用；否则跳过并记录等哪个任务。"
+        "1. 读任务卡：同批前置依赖先按序执行并交付；处理本项时确认 depends 为 review/done/closed 且交付可用，否则跳过并记录。"
         if has_deps else
-        "1. 读任务卡（.workbench/tasks/<编号>.md），确认无阻塞依赖。"
+        "1. 读任务卡，确认无阻塞依赖。"
     )
     claim_parts = []
     if has_git:
@@ -1202,24 +1414,49 @@ def executor_prompt(tasks, app_root=None):
     if plain:
         claim_parts.append(f"按「{FILE_DELIVERY_HEADING}」创建 .workbench/agent.lock")
     claim_hint = "；".join(claim_parts)
+    claim_step = (
+        "2. 认领（不可跳过）：每处理一项 queued 任务，读完任务卡后、创建工作树或修改任何业务代码之前，"
+        "必须先直接改主目录 `.workbench/tasks/<编号>.md` 的 frontmatter："
+        f"status 设 in-progress，{executor_hint}，更新 updated，保留 dispatched；"
+        "禁止 status 仍为 queued 时跳过认领直接写代码或等到收尾才一起改；"
+        f"改完主目录任务卡完成认领后，再{claim_hint}。"
+    )
 
     progress_block = executor_progress_rules([
         task for task in tasks if (task.get("project_name", ""), task.get("project_path", "")) in targets
     ])
-    delivery_block = _executor_delivery_rules(targets, plain, preview=not tasks) + restarts
+    delivery_block = _executor_delivery_rules(targets, plain, preview=not tasks, tasks=tasks) + restarts
 
-    return f"""你是 AI Agent 工作台的执行者，只按顺序处理所列项目与编号且 status 为 queued（已派发）的任务。
-{PROMPT_PRECEDENCE_RULE}
+    precedence = "" if is_cli else f"\n{PROMPT_PRECEDENCE_RULE}"
+    continue_hint = "" if is_single else "，继续下一项"
+    if is_cli:
+        tail = (
+            "\n6. " + CLI_COMPLETION["execution"]
+            + "\n立即调用工具读取所列第一张任务卡，并先修改主目录任务卡设 status: in-progress 与 executor 完成认领，"
+              "再创建工作树/开始实现；禁止未调用任何工具直接回复结束本轮，也禁止跳过认领直接改代码。"
+        )
+    else:
+        tail = "" if is_single else "\n6. 全部处理后简要汇总。"
+
+    quota_hint = "" if is_cli else f"会话额度将尽时，{incomplete_delivery}，把 status 改为 blocked，写「会话额度不足，需要重新批准并派发」。"
+
+    progress_step = (
+        f"3. 按完成标准实现并验证。{progress_block}"
+        if progress_block else
+        "3. 按完成标准实现并验证；只改本任务 progress/<编号>.md 与索引行，勿通读历史。"
+    )
+
+    return f"""你是 AI Agent 工作台执行者，按序处理所列 queued 任务。{precedence}
 
 {task_lines(tasks, show_dependencies=True)}
 
 无人值守执行：
-不要中途提问或等待确认。实现细节按现状决定，在「执行记录」写「假设：…」和理由；失败先试其他可行方法，先完成可独立完成的部分。
+不要中途提问或等待确认；细节按现状定，执行记录写「假设：…」；失败先试其他可行方法，先完成可独立完成的部分。
 {EXECUTOR_RULES}
 
 一、认领与隔离环境
 {dep_rule}
-2. 认领并设 status: in-progress，executor 写你的名称，更新 updated，保留 dispatched（{claim_hint}）。
+{claim_step}
 
 二、实现、验证与进度维护
 {progress_step}
@@ -1229,27 +1466,30 @@ def executor_prompt(tasks, app_root=None):
 {delivery_block}
 
 四、总结、记录与阻塞处理
-4. 交付后重写整个「执行总结」，只留本轮（缺失时加在「说明」后、「阻塞」或「执行记录」前）：
-
-   ## 执行总结
-
-   - 做了什么：<改动简述>
-   - 效果：<可观察结果；界面改动附 ![](assets/<编号>/xxx.png) 相对于任务目录，保存到 .workbench/tasks/assets/<编号>/>
-   - 验证：{verify_template}
-   - 未完成 / 风险：<无或具体事项；阻塞时指向阻塞段落>
-   - 如何验收：<在项目主目录打开哪里、点什么、应看到什么>
-     需额外打开的网页、文件或目录各写一行「打开：<HTTP/HTTPS 网址或项目内相对路径>」。
-     验收文件或目录写绝对路径或项目相对路径，用反引号包起来。
-
-   {record_rule}
-5. 核心目标无法完成，且需要用户本人操作、本机没有且需要用户提供的资料、需要不可撤销或越权操作（含全局规则要求确认），或选择会改变任务目标本身时设 blocked。除以上情况外不要标为 blocked。先更新总结，在「执行记录」前填写：
-
-   ## 阻塞
-
-   - 时间：<当前时间>（执行者：<姓名>）
-   - 原因：<阻塞原因>
-   - 需要你做：<具体操作>
-   - 完成后：<恢复步骤>
-
-   「执行记录」只追加「阻塞，见阻塞段落」，继续下一项。会话额度将尽时，{incomplete_delivery}，把 status 改为 blocked，写「会话额度不足，需要重新批准并派发」。
-6. 全部处理后简要汇总。"""
+4. 交付后重写整个「执行总结」（缺则置于「说明」后）：
+- 各字段下按事项分点，每点首句加粗并独立概括做法或结果，后续补充证据、操作与限制。单项可直接写在字段后，多项用缩进列表，例如：
+  - 做了什么：
+    - **保存后保留筛选条件。** 记录上次选择。
+    - **新增清空筛选按钮。** 点击后恢复默认条件。
+- 效果中的截图按操作顺序逐张说明，先写可见效果的总结句及说明，紧接对应图片 Markdown，再写下一项。例如：
+  - 效果：
+    - **初始页面显示默认条件。** 打开设置可见筛选项。
+      ![](assets/<编号>/initial.png)
+    - **保存后显示成功提示。** 点击保存即可看到反馈。
+      ![](assets/<编号>/saved.png)
+## 执行总结
+- 做了什么：<简述>
+- 效果：<结果；界面附 ![](assets/<编号>/xxx.png)>
+- 验证：{verify_template}
+- 未完成 / 风险：<无或具体项；阻塞指向阻塞段落>
+- 需要你做：<无，或逐条给出明确操作指令；需看文件时先概括要点并指明重点位置>
+- 如何验收：<位置/操作/预期；额外项写「打开：<网址或相对路径>」；路径用反引号包起来>
+{record_rule}
+   必须在该任务的代码快进合并、工作树/分支清理、服务端重启（如需）、进度文档（`PROGRESS.md` / `progress/<编号>.md`）以及任务卡「执行总结」「执行记录」全部写完之后，作为该任务的最后一步才将 `status` 改为 `review`（多任务批次逐项收尾、逐项设 `review`，不得在仍在写文档或未完成清理/重启前提前切为 `review`）。
+5. 仅需要用户本人操作、本机没有且需要用户提供的资料、不可撤销或越权操作，或选择会改变任务目标本身时设 blocked（除以上情况外不要标为 blocked）。先更新总结，在「执行记录」前写：
+## 阻塞
+- 时间：<时间>（执行者：{blocker_who}）
+- 原因：<原因>
+- 需要你做：<操作>
+- 完成后：<恢复步骤>
+「执行记录」只追加「阻塞，见阻塞段落」{continue_hint}。{quota_hint}{tail}"""

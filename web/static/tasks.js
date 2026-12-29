@@ -1733,7 +1733,7 @@ function taskRounds(task, idPrefix = taskDomPrefix(task), editing = null, feedba
           el("span", {class: "task-role-label"},
             el("i", {class: "task-role-dot ai-dot", "aria-hidden": "true"}),
             "规划方案",
-            task.author ? el("span", {class: "muted"}, " · " + task.author) : null),
+            taskPlanner(task) ? el("span", {class: "muted"}, " · " + taskPlanner(task)) : null),
           round.plan_time ? el("time", {class: "task-role-time task-mono", datetime: round.plan_time, title: round.plan_time},
             formatTaskStamp(round.plan_time)) : null),
         el("div", {class: "task-ai-body"}, subs)));
@@ -2180,7 +2180,7 @@ function taskPanel(task, redraw, {withTitle = false} = {}) {
 
   const metaStrip = el("div", {class: "task-meta task-meta-strip"},
     withTitle ? el("span", {}, task.project_name) : null,
-    task.author ? el("span", {}, "规划：", el("strong", {}, task.author)) : null,
+    taskPlanner(task) ? el("span", {}, "规划：", el("strong", {}, taskPlanner(task))) : null,
     task.executor ? el("span", {}, "执行：", el("strong", {}, task.executor)) : null,
     editMode && task.status !== "todo" ? el("label", {class: "task-depends-input"}, "依赖", editorInput("depends", {"aria-label": "依赖"})) :
     task.status !== "todo" && task.depends ? el("span", {}, "依赖：", el("strong", {}, task.depends)) : null,
@@ -2402,7 +2402,7 @@ function showContextMenu(event, items, host = document.body) {
 addEventListener("pointerdown", event => { if (!event.target.closest(".context-menu")) closeContextMenu(); }, true);
 addEventListener("keydown", event => { if (event.key === "Escape") closeContextMenu(); });
 addEventListener("scroll", event => {
-  if (!event.target.closest?.(".context-menu")) closeContextMenu();
+  if (!event.target.closest?.(".context-menu") && !document.querySelector(".agent-run-stop-menu")) closeContextMenu();
 }, true);
 addEventListener("resize", closeContextMenu);
 addEventListener("blur", closeContextMenu);

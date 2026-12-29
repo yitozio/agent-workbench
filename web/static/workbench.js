@@ -2414,8 +2414,8 @@ function convertBoardItems(selected, target, control) {
       reveal: promote,
     });
 }
-async function planBoardItems(selected, control) {
-  await action(control, async () => {
+async function planBoardItems(selected, control, alreadyRunning = false) {
+  const plan = async () => {
     const tasks = [], converted = [], errors = [];
     const eligible = selected.filter(canPlanBoardItem);
     for (const entry of eligible) {
@@ -2434,7 +2434,8 @@ async function planBoardItems(selected, control) {
       (errors.length ? "，转换失败 " + errors.length + " 项（" + errors.join("；") + "）" : "");
     if (!tasks.length) return toast("没有生成规划提示词" + summary, "warning");
     await showTaskPrompt("planner", tasks, [], summary);
-  });
+  };
+  return alreadyRunning ? plan() : action(control, plan);
 }
 function boardExecutionChoices(selected) {
   const tasks = selected.filter(({kind}) => kind === "task").map(({item}) => item);

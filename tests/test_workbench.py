@@ -333,7 +333,7 @@ def test_open_review_checkout(tmp_path, monkeypatch):
     assert opened == [(directory.resolve(), "code")]
     prompt = executor_prompt([])
     assert "merge --ff-only" in prompt
-    assert "交付：仓库 <项目主目录（Git 仓库根目录）>，分支 agent/<任务编号>" in prompt
+    assert "交付：仓库 <项目主目录>，分支 agent/<任务编号>" in prompt
 
 
 def test_open_task_path_resolution(tmp_path, monkeypatch):
@@ -509,7 +509,8 @@ def test_agent_task_handoff_through_files(tmp_path):
 
     # Prompts are role-free: whichever AI the person pastes them into plays the part.
     prompt = client.post("/api/prompts/planner", json={"project_ids": [alpha]}).json()["prompt"]
-    assert str(repos / "alpha") in prompt and "设 status: draft" in prompt and "author 写规划者名称" in prompt
+    assert str(repos / "alpha") in prompt and "设 status: draft" in prompt and "planner 写规划者名称" in prompt
+    assert "author 写" not in prompt
     assert "规划 A" not in prompt
     assert "![](assets/…)" in prompt
 
@@ -530,7 +531,7 @@ def test_agent_task_handoff_through_files(tmp_path):
     assert approved["status"] == "approved"
     dispatch = client.post("/api/prompts/executor", json={"agent_id": executor["id"], "tasks": [ref]}).json()
     prompt = dispatch["prompt"]
-    assert dispatch["dispatched_count"] == 1 and "status 为 queued" in prompt
+    assert dispatch["dispatched_count"] == 1 and "queued 任务" in prompt
     assert "![](assets/" in prompt
     assert dispatch["tasks"][0]["status"] == "queued" and dispatch["tasks"][0]["dispatched"].endswith("+08:00")
     repeated = client.post("/api/prompts/executor", json={"tasks": [ref]}).json()
@@ -630,7 +631,7 @@ def test_planner_prompt_can_be_limited_to_selected_tasks(tmp_path):
     assert body["planning_count"] == 2
     assert all(t["status"] == "planning" and t["dispatched"] and not t["editable"] for t in body["tasks"])
     assert [(t["id"], t["title"]) for t in body["tasks"]] == [(second["task_id"], "选中乙"), (first["task_id"], "选中甲")]
-    assert "只处理下面明确列出的" in body["prompt"]
+    assert "只处理下列状态相符的任务" in body["prompt"]
     assert "选中甲" in body["prompt"] and "选中乙" in body["prompt"] and "未选中任务" not in body["prompt"]
 
     blocked = create("alpha", "阻塞复核", "draft")
@@ -661,7 +662,7 @@ def test_planning_restores_task_file_when_prompt_generation_fails(tmp_path, monk
              for title in ("甲", "乙")]
     originals = {Path(task["file"]): Path(task["file"]).read_bytes() for task in tasks}
 
-    def fail(projects, entries):
+    def fail(projects, entries, **kwargs):
         assert all(entry["status"] == "planning" for entry in entries)
         raise ValueError("生成失败")
 
@@ -1489,10 +1490,10 @@ def test_task_dependencies_and_prompt(tmp_path):
     assert listed()["dependencies"][1]["label"] == "依赖不存在"
     assert client.post("/api/tasks/action", json={**ref, "action": "approve"}).status_code == 200
     prompt = client.post("/api/prompts/executor", json={"tasks": [ref]}).json()
-    assert "review、done 或 closed" in prompt["prompt"]
+    assert "review/done/closed" in prompt["prompt"]
     assert f"{first['id']} 待确认（draft）" in prompt["prompt"]
     assert f"{missing} 依赖不存在" in prompt["prompt"]
-    assert "尽量把任务拆成可以相互独立执行的任务" in client.post(
+    assert "尽量拆成独立任务" in client.post(
         "/api/prompts/planner", json={"project_ids": [project["id"]]}
     ).json()["prompt"]
 
@@ -1851,7 +1852,6 @@ def test_edit_task_feedback_preserves_markdown_and_dependency(tmp_path):
     assert entry["text"] == initial_feedback
     assert "待审核 → 待规划" in entry["prefix"]
     assert "\n  \n  第二段\n  - 正文内还有列表" in rejected.json()["sections"]["审核意见"]
-    client.post("/api/prompts/planner", json={"tasks": [ref]}).raise_for_status()
     image = b"\x89PNG\r\n\x1a\nimage"
     upload = client.post("/api/tasks/image", data={**ref, "feedback_action": "edit"},
                          files={"image": ("feedback.png", image, "image/png")})
@@ -2278,7 +2278,7 @@ def test_executor_prompt_names_the_integration_branch(tmp_path):
 
     prompt = executor_prompt([task(named, "T261201-01")])
     assert "从 feat 创建 agent/<任务编号> 分支" in prompt
-    assert "rebase 到最新的 feat" in prompt
+    assert "rebase 到最新 feat" in prompt
     assert "merge --ff-only" in prompt
     assert "不合并到" not in prompt and "审核通过时工作台会压缩" not in prompt
     assert "基于 feat@<父提交短 hash>" in prompt and "从集成分支创建" not in prompt
@@ -2332,8 +2332,8 @@ def test_executor_delivery_scenarios_default_to_dev(tmp_path):
         if not tasks or tasks[0] == task(main) and task(named) not in tasks:
             assert "从 dev 创建 agent/<任务编号>" in rules
             assert "git branch dev <基线>" in rules
-            assert "rebase 到最新的 dev" in rules and "agent/<任务编号>:dev" in rules
-            assert "worktree remove（不加 --force）" in rules and "设 review" in rules
+            assert "rebase 到最新 dev" in rules and "agent/<任务编号>:dev" in rules
+            assert "worktree remove（不加 --force）" in rules and "设 review" not in rules
         if task(named) in tasks and task(main) in tasks:
             assert f"main-only（{main}）为 dev" in rules and f"named（{named}）为 feat" in rules
         if tasks == [task(plain)]:
@@ -2471,3 +2471,215 @@ def test_runtime_static_version_and_katex_assets(tmp_path):
 
     assert client.get("/static/vendor/katex/katex.min.js").status_code == 200
     assert client.get("/static/vendor/katex/katex.min.css").status_code == 200
+
+
+def test_executor_quota_self_check_only_in_gui():
+    from workbench.tasks import executor_prompt
+
+    for phrase in ("会话额度将尽", "会话额度不足"):
+        assert phrase in executor_prompt([], mode="gui")
+        assert phrase not in executor_prompt([], mode="cli")
+
+
+def test_cli_prompts_require_first_tool_and_explain_batch_dependency(tmp_path):
+    from workbench.tasks import executor_prompt, planner_prompt
+
+    first = {"id": "T01", "title": "first", "project_name": "demo",
+             "project_path": str(tmp_path), "status": "queued"}
+    second = {**first, "id": "T02", "title": "second",
+              "dependencies": [{"id": "T01", "label": "待执行", "status": "approved"}]}
+    prompt = executor_prompt([first, second], mode="cli")
+    assert "前置依赖 T01 在本批次前面" in prompt
+    assert "待执行（approved）" not in prompt
+    action = "禁止未调用任何工具直接回复结束本轮。"
+    claim_first = (
+        "立即调用工具读取所列第一张任务卡，并先修改主目录任务卡设 status: in-progress 与 executor 完成认领，"
+        "再创建工作树/开始实现；禁止未调用任何工具直接回复结束本轮，也禁止跳过认领直接改代码。"
+    )
+    assert prompt.endswith(claim_first)
+    assert planner_prompt([], [{**first, "status": "planning"}], mode="cli").endswith(action)
+    assert action not in executor_prompt([first, second])
+
+
+def test_executor_prompt_requires_claim_before_worktree_or_code(tmp_path):
+    from workbench.tasks import executor_prompt
+
+    task = {"id": "T261226-61", "title": "fixture", "project_name": "demo",
+            "project_path": str(tmp_path), "status": "queued"}
+    for mode in ("gui", "cli"):
+        for tasks in ([], [task]):
+            prompt = executor_prompt(tasks, mode=mode, agent_name="Claude Code")
+            claim = prompt.split("一、认领与隔离环境")[1].split("二、实现、验证与进度维护")[0]
+            assert "不可跳过" in claim
+            assert "每处理一项 queued 任务" in claim
+            assert "读完任务卡后、创建工作树或修改任何业务代码之前，必须先直接改主目录" in claim
+            assert "`.workbench/tasks/<编号>.md` 的 frontmatter" in claim
+            assert "status 设 in-progress" in claim
+            assert "更新 updated，保留 dispatched" in claim
+            assert "禁止 status 仍为 queued 时跳过认领直接写代码或等到收尾才一起改" in claim
+            assert "改完主目录任务卡完成认领后，再" in claim
+            assert "创建工作树" in claim or "agent.lock" in claim
+            if mode == "cli":
+                assert "executor 写 Claude Code" in claim
+                assert "并先修改主目录任务卡设 status: in-progress 与 executor 完成认领，再创建工作树/开始实现" in prompt
+                assert prompt.rstrip().endswith("也禁止跳过认领直接改代码。")
+            else:
+                assert "executor 写你的名称" in claim
+                assert "也禁止跳过认领直接改代码" not in prompt
+
+
+def test_executor_prompt_sets_review_only_after_all_wrap_up(tmp_path):
+    from workbench.tasks import executor_prompt
+
+    task = {"id": "T261226-43", "title": "fixture", "project_name": "demo",
+            "project_path": str(tmp_path), "status": "queued"}
+    for tasks in ([], [task]):
+        for mode in ("gui", "cli"):
+            prompt = executor_prompt(tasks, mode=mode)
+            delivery, summary = prompt.split("四、总结、记录与阻塞处理")
+            cleanup = delivery.split("三、交付、清理与服务重启")[1]
+            assert "设 review" not in cleanup
+            assert "设 `review`" not in cleanup
+            assert "设 review" not in delivery.split("三、交付、清理与服务重启")[0]
+            assert "作为该任务的最后一步" in summary
+            assert "才将 `status` 改为 `review`" in summary
+            assert "代码快进合并、工作树/分支清理、服务端重启（如需）" in summary
+            assert "「执行总结」「执行记录」全部写完之后" in summary
+            assert "不得在仍在写文档或未完成清理/重启前提前切为 `review`" in summary
+
+
+def test_task_planner_field_is_canonical_and_legacy_author_is_compatible(tmp_path):
+    from workbench.tasks import change_status, create_task, planner_prompt, read_task
+
+    project = {"id": "demo", "name": "Demo", "path": str(tmp_path)}
+    created = create_task(project, "规划者字段", planner="Antigravity")
+    card = Path(created["file"])
+    text = card.read_text(encoding="utf-8")
+    assert "\nplanner: Antigravity\n" in text
+    assert "\nauthor:" not in text
+    assert created["planner"] == "Antigravity" and created["author"] == "Antigravity"
+
+    # New tasks created through the workbench API and merged tasks also write planner:.
+    legacy = tmp_path / ".workbench" / "tasks" / "T261226-97.md"
+    legacy.write_text(
+        "---\nid: T261226-97\ntitle: 旧卡\nstatus: todo\nauthor: Claude\n"
+        "executor:\ndepends:\ncreated: 2026-12-26T00:00+08:00\nupdated: 2026-12-26T00:00+08:00\n---\n\n"
+        "## 目标\n\n旧卡\n\n## 完成标准\n\n可验证\n",
+        encoding="utf-8",
+    )
+    old = read_task(legacy)
+    assert old["planner"] == "Claude" and old["author"] == "Claude" and old["status"] == "todo"
+
+    # Editing/saving a legacy card migrates author -> planner without losing the value.
+    moved = change_status(project, "T261226-97", "plan")
+    migrated = legacy.read_text(encoding="utf-8")
+    assert "\nplanner: Claude\n" in migrated and "\nauthor:" not in migrated
+    assert moved["planner"] == "Claude"
+
+    prompt = planner_prompt([{"name": "Demo", "path": str(tmp_path)}], [])
+    assert "planner 写规划者名称" in prompt
+    assert "planner: 你的名称" in prompt
+    assert "author 写" not in prompt
+    cli_prompt = planner_prompt([{"name": "Demo", "path": str(tmp_path)}], [], mode="cli", agent_name="Codex")
+    assert "planner 写 Codex" in cli_prompt and "author 写" not in cli_prompt
+    assert "planner: Codex" in cli_prompt
+
+
+def test_user_request_bubble_version_and_delivery(tmp_path):
+    app_root, repos, _ = make_sources(tmp_path)
+    client = TestClient(create_app(home=app_root))
+    project = next(p for p in client.get("/api/projects").json()["projects"] if p["name"] == "alpha")
+    task = client.post(f"/api/projects/{project['id']}/tasks", json={"title": "需求", "notes": "原文"}).json()
+    ref = {"project_id": project["id"], "task_id": task["id"]}
+    path = repos / "alpha" / ".workbench" / "tasks" / f"{task['id']}.md"
+    path.write_text(set_field(path.read_text(encoding="utf-8"), "status", "todo"), encoding="utf-8")
+    task = next(t for t in client.get("/api/tasks").json()["tasks"] if t["id"] == task["id"])
+    assert not task["editable"] and task["rounds"][0]["request_editable"]
+    url = "/api/tasks/feedback"
+    payload = {**ref, "entry_id": "request", "version": task["content_version"], "text": "新需求\n\n![](assets/a.png)\n![](assets/b.png)"}
+    saved = client.put(url, json=payload)
+    saved.raise_for_status()
+    assert saved.json()["rounds"][0]["request"] == payload["text"]
+    assert client.put(url, json=payload).status_code == 400
+    client.post("/api/prompts/planner", json={"tasks": [ref]}).raise_for_status()
+    assert client.put(url, json={**payload, "version": saved.json()["content_version"]}).status_code == 400
+    added = client.put(url, json={**ref, "text": "新补充"}).json()
+    assert added["feedback_entries"][0]["editable"]
+    client.post("/api/prompts/planner", json={"tasks": [ref]}).raise_for_status()
+    assert client.put(url, json={**ref, "entry_id": added["feedback_entries"][0]["id"], "text": ""}).status_code == 400
+
+
+def test_return_bubble_registered_then_withdrawn(tmp_path):
+    app_root, repos, _ = make_sources(tmp_path)
+    client = TestClient(create_app(home=app_root))
+    project = next(p for p in client.get("/api/projects").json()["projects"] if p["name"] == "alpha")
+    task = client.post(f"/api/projects/{project['id']}/tasks", json={"title": "需求", "notes": "首轮", "status": "todo"}).json()
+    ref = {"project_id": project["id"], "task_id": task["id"]}
+    path = repos / "alpha" / ".workbench" / "tasks" / f"{task['id']}.md"
+    url = "/api/tasks/action"
+    client.post("/api/prompts/planner", json={"tasks": [ref]}).raise_for_status()
+    path.write_text(set_field(path.read_text(encoding="utf-8"), "status", "draft"), encoding="utf-8")
+    returned = client.post(url, json={**ref, "action": "reject", "feedback": "没看懂"}).json()
+    assert returned["rounds"][0]["request_entry"]["editable"]
+    from workbench.tasks import change_status
+    change_status(project, task["id"], "plan", handoff=False)
+    withdrawn = client.post(url, json={**ref, "action": "unplan"}).json()
+    entry = withdrawn["rounds"][0]["request_entry"]
+    assert entry["editable"] and entry["id"] == withdrawn["feedback_entries"][0]["id"]
+    assert not withdrawn["rounds"][1]["request_editable"]
+    feedback = "/api/tasks/feedback"
+    edit = {**ref, "entry_id": entry["id"], "version": withdrawn["content_version"], "text": "修改后"}
+    saved = client.put(feedback, json=edit).json()
+    assert saved["rounds"][0]["request"] == "修改后"
+    deleted = client.put(feedback, json={**edit, "entry_id": saved["rounds"][0]["request_entry"]["id"], "version": saved["content_version"], "text": ""}).json()
+    assert not deleted["rounds"][0]["request"] and not deleted["feedback_entries"]
+    added = client.put(feedback, json={**ref, "text": "准备交付"}).json()
+    entry = added["feedback_entries"][0]
+    assert entry["editable"]
+    client.post("/api/prompts/planner", json={"tasks": [ref]}).raise_for_status()
+    withdrawn = client.post(url, json={**ref, "action": "unplan"}).json()
+    assert not withdrawn["feedback_entries"][0]["editable"]
+    assert withdrawn["feedback_entries"][0]["readonly_reason"] == "该版本已有 AI 交付记录"
+    for text in ("修改", ""):
+        assert client.put(feedback, json={**ref, "entry_id": entry["id"], "version": withdrawn["content_version"], "text": text}).status_code == 400
+
+@pytest.mark.parametrize("project_name", ["alpha", "beta"])
+def test_existing_unhanded_bubbles_survive_status_and_archive(tmp_path, project_name):
+    app_root, _, _ = make_sources(tmp_path)
+    client = TestClient(create_app(home=app_root))
+    project = next(p for p in client.get("/api/projects").json()["projects"] if p["name"] == project_name)
+    task = client.post(f"/api/projects/{project['id']}/tasks", json={"title": "普通任务", "notes": "原需求", "status": "todo"}).json()
+    ref = {"project_id": project["id"], "task_id": task["id"]}
+    action = "/api/tasks/action"
+    feedback = "/api/tasks/feedback"
+    for transition in ("approve", "dispatch", "undispatch", "close", "archive"):
+        task = client.post(action, json={**ref, "action": transition}).json()
+        assert task.get("rounds") and task["rounds"][-1]["request_editable"], (transition, task)
+    assert task["archived"] and task["status"] == "closed"
+    saved = client.put(feedback, json={**ref, "entry_id": "request", "version": task["content_version"], "text": "归档后编辑"})
+    saved.raise_for_status()
+    assert saved.json()["rounds"][-1]["request"] == "归档后编辑"
+    assert saved.json()["archived"]
+    assert client.put(feedback, json={**ref, "text": "新增"}).status_code == 400
+    deleted = client.put(feedback, json={**ref, "entry_id": "request", "version": saved.json()["content_version"], "text": ""})
+    deleted.raise_for_status()
+    assert deleted.json()["rounds"][-1]["request"] == ""
+    assert deleted.json()["archived"] and deleted.json()["status"] == "closed"
+
+
+def test_unhanded_supplement_on_finished_task(tmp_path):
+    app_root, _, _ = make_sources(tmp_path)
+    client = TestClient(create_app(home=app_root))
+    project = next(p for p in client.get("/api/projects").json()["projects"] if p["name"] == "alpha")
+    task = client.post(f"/api/projects/{project['id']}/tasks", json={"title": "普通任务", "notes": "原需求", "status": "todo"}).json()
+    ref = {"project_id": project["id"], "task_id": task["id"]}
+    client.post("/api/prompts/planner", json={"tasks": [ref]}).raise_for_status()
+    added = client.put("/api/tasks/feedback", json={**ref, "text": "交付后的补充"}).json()
+    entry = added["feedback_entries"][0]
+    assert entry["editable"]
+    for transition in ("unplan", "close", "archive"):
+        task = client.post("/api/tasks/action", json={**ref, "action": transition}).json()
+    assert task["feedback_entries"][0]["editable"] and not task["rounds"][-1]["request_editable"]
+    result = client.put("/api/tasks/feedback", json={**ref, "entry_id": entry["id"], "version": task["content_version"], "text": ""})
+    result.raise_for_status()
+    assert not result.json()["feedback_entries"] and result.json()["archived"]
