@@ -71,4 +71,38 @@ def test_api_includes_years_outside_range(tmp_path):
     with TestClient(create_app(home=tmp_path)) as client:
         client.get("/api/projects")
         response = client.get("/api/workload", params={"start": "2026-01-01", "end": "2026-12-31"})
-        assert response.json() == {"entries": [], "years": [2024]}
+        assert response.json() == {"entries": [], "years": [2024], "years_by_kind": {"task": [2024]}}
+
+
+def test_years_by_kind_separates_task_and_old_event_years(tmp_path):
+    from datetime import date, datetime
+    from core.models import CHINA
+    from workbench.workload import workload_entries
+
+    source = tmp_path / "projects"
+    project = source / "demo"
+    project.mkdir(parents=True)
+    info = {"path": str(project), "id": "demo", "name": "demo"}
+    task = create_task(info, "今年任务")
+    path = task_path(info, task["id"])
+    content = set_field(path.read_text(encoding="utf-8"), "status", "done")
+    path.write_text(set_field(content, "completed", "2026-06-15"), encoding="utf-8")
+
+    items = [{
+        "kind": "event",
+        "sync_state": "synced",
+        "start_at": "1904-01-01T00:00:00+08:00",
+        "local_id": "bday-1",
+        "title": "远古生日",
+        "container_id": "cal-1",
+    }]
+    years = set()
+    years_by_kind = {}
+    workload_entries(
+        date(2026, 1, 1), date(2026, 12, 31), datetime(2026, 12, 25, tzinfo=CHINA),
+        [info], [], items, {"calendars": [{"id": "cal-1", "name": "生日"}]},
+        years=years, years_by_kind=years_by_kind,
+    )
+    assert sorted(years) == [1904, 2026]
+    assert sorted(years_by_kind["task"]) == [2026]
+    assert sorted(years_by_kind["event"]) == [1904]

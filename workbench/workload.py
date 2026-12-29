@@ -38,12 +38,15 @@ def workload_range(start, end):
     return bounds
 
 
-def workload_entries(start, end, now, projects, todos, items, catalog, *, years=None):
+def workload_entries(start, end, now, projects, todos, items, catalog, *, years=None, years_by_kind=None):
     rows = []
 
     def add(kind, timestamp, identifier, title, **fields):
-        if timestamp and years is not None:
-            years.add(timestamp.year)
+        if timestamp:
+            if years is not None:
+                years.add(timestamp.year)
+            if years_by_kind is not None:
+                years_by_kind.setdefault(kind, set()).add(timestamp.year)
         if timestamp and start <= timestamp.date() <= end:
             rows.append(dict(kind=kind, date=timestamp.date().isoformat(), time=timestamp.isoformat(),
                              id=identifier, title=title, project_id=None))

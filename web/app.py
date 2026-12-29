@@ -1525,6 +1525,22 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
                 "Content-Disposition": f'attachment; filename="outlook-backup-{identifier}.json"',
             })
 
+    @app.get("/api/workload/tokens")
+    def workload_tokens(start: str, end: str, agent: str | None = None,
+                        project: str | None = None, task: str | None = None):
+        from workbench import token_usage
+        try:
+            return token_usage.query(cli_runs, start, end, agent, project, task)
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+
+    @app.get("/api/workload/quota")
+    def workload_quota(start: str, end: str, agent: str | None = None):
+        try:
+            return quota_history.query(start, end, agent)
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+
     @app.get("/api/workload")
     def workload(start: str, end: str):
         try:
@@ -1534,9 +1550,15 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
         with store.read() as db:
             items, catalog = list_items(db), metadata(db)
         years = set()
+        years_by_kind = {}
         rows = workload_entries(first, last, datetime.now(CHINA), registry.projects(),
-                                registry.todos(status="done"), items, catalog, years=years)
-        return {"entries": rows, "years": sorted(years, reverse=True)}
+                                registry.todos(status="done"), items, catalog, years=years,
+                                years_by_kind=years_by_kind)
+        return {
+            "entries": rows,
+            "years": sorted(years, reverse=True),
+            "years_by_kind": {kind: sorted(values, reverse=True) for kind, values in years_by_kind.items()},
+        }
 
     @app.get("/api/projects")
     def list_projects(activity: bool = True, git: bool = True, scan: bool = True):

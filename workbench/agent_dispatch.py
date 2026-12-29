@@ -1,3 +1,4 @@
+from workbench import token_usage
 """Local CLI dispatch and persistent run metadata."""
 import json
 import os
@@ -934,7 +935,6 @@ class RunStore:
             else:
                 stop_process(process)
             stopping.set()
-            stop_process(process)
 
     def raw_lines(self, run_id, process):
         with (self.log_dir / f"{run_id}.raw").open("rb") as source:

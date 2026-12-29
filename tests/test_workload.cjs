@@ -32,3 +32,15 @@ assert.deepEqual(workloadDayCell("2026-01-04", first), {row: 8, column: 6});
 assert.deepEqual(workloadDayBounds("2026-01-01", "2026-12-31"), ["2025-12-29", "2027-01-03"]);
 assert.deepEqual([0, 1, 42, 99, 100, 250].map(workloadCountLabel), ["", "1", "42", "99", "99+", "99+"]);
 console.log("Workload aggregation and filtering passed");
+
+const {workloadQuotaSeries, workloadMetricRange} = require("../web/static/workload.js");
+assert.deepEqual(workloadMetricRange("today", "2026-12-28"),
+  ["2026-12-28T00:00:00+08:00", "2026-12-29T00:00:00+08:00"]);
+const series = workloadQuotaSeries([
+  {agent:"codex", sampled:"2026-12-27T23:00:00+08:00", windows:[{label:"5h",remaining:20},{label:"week",remaining:30}]},
+  {agent:"codex", sampled:"2026-12-28T01:00:00+08:00", windows:[{label:"5h",remaining:100}]},
+  {agent:"antigravity", sampled:"2026-12-28T01:00:00+08:00", windows:[{label:"5h",remaining:70}]},
+  {agent:"codex", status:"failed", windows:[]}
+]);
+assert.deepEqual(series.map(([key, points]) => [key, points.map(p => p.remaining)]),
+  [["codex · 5h",[20,100]],["codex · week",[30]],["antigravity · 5h",[70]]]);
