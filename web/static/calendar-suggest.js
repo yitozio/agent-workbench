@@ -134,7 +134,7 @@ function openCalendarSuggestions(control) {
         }
         control.setAttribute("aria-expanded", "true");
         editing = el("div", {class: "calendar-suggest-edit"}, editor.node,
-          el("div", {class: "form-actions"},
+          el("div", {class: "form-actions editor-actions"},
             button("取消修改", () => { editing = null; draw(); }),
             button("应用修改", () => {
               try {
@@ -145,6 +145,7 @@ function openCalendarSuggestions(control) {
               } catch (error) { dialogError(error); }
             }, "primary")), row.entries.length > 1 ? el("ul", {},
           row.entries.map(entry => el("li", {}, entry.title, ignoreButton(entry)))) : null);
+        moveEditorActions(editing);
         area.replaceChildren(editing);
         updateWrite();
       }, dialogError);

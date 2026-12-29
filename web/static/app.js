@@ -426,6 +426,22 @@ function bindDialogDismiss(modal, closeButton) {
     requestDialogClose(modal);
   });
 }
+// Board editors share the page scrollport with the sticky navigation and toolbar.
+const editorMasthead = document.querySelector(".masthead");
+const editorPageHeading = document.querySelector(".page-heading");
+function updateEditorPageOffset() {
+  const masthead = editorMasthead?.getBoundingClientRect().bottom || 0;
+  const heading = editorPageHeading && getComputedStyle(editorPageHeading).position === "sticky"
+    ? editorPageHeading.getBoundingClientRect().bottom : 0;
+  document.documentElement.style.setProperty("--editor-page-offset", Math.max(0, masthead, heading) + "px");
+}
+const editorPageResize = new ResizeObserver(updateEditorPageOffset);
+[editorMasthead, editorPageHeading].filter(Boolean).forEach(node => editorPageResize.observe(node));
+window.addEventListener("resize", updateEditorPageOffset);
+window.addEventListener("scroll", updateEditorPageOffset, {passive: true});
+function moveEditorActions(root) {
+  for (const bar of root.querySelectorAll(".editor-actions")) bar.parentElement.prepend(bar);
+}
 function dialog(title, ...parts) {
   const modal = $("dialog");
   const content = $("dialog-content");
@@ -1286,7 +1302,7 @@ function openItem(item, day = state.today, {kind: explicitKind, onClose, tableEd
   }
   const submit = el("button", {class: "primary", type: "submit", "data-save": "", title: saveHint(tableEdit ? "应用到表格" : "保存到本地")},
     tableEdit ? "应用到表格" : "保存到本地");
-  const controls = el("div", {class: "form-actions"}, button("关闭", () => requestDialogClose(modal)),
+  const controls = el("div", {class: locked ? "form-actions" : "form-actions editor-actions"}, button("关闭", () => requestDialogClose(modal)),
     locked ? null : submit);
   if (item && !locked) {
     controls.prepend(button("删除", event => action(event.currentTarget, async () => {
@@ -1358,6 +1374,7 @@ function openItem(item, day = state.today, {kind: explicitKind, onClose, tableEd
     });
   });
   if (item) $("item-dialog-title").textContent = locked ? "条目详情" : "编辑条目";
+  moveEditorActions(form);
   $("item-dialog-content").replaceChildren(form);
   trackDialogChanges(modal, form);
   modal.showModal();

@@ -9,7 +9,7 @@ from core.models import CHINA
 HISTORY_SECTION = "状态变更"
 ACTION_LABELS = {
     "approve": "批准", "withdraw": "撤回批准", "plan": "派发规划", "unplan": "撤回规划",
-    "dispatch": "派发执行", "redispatch": "重新派发", "halt": "中止执行", "undispatch": "撤回派发",
+    "register": "登记派发状态", "deliver": "交付 AI", "dispatch": "派发执行", "redispatch": "重新派发", "halt": "中止执行", "undispatch": "撤回派发",
     "accept": "审核通过", "mark_review": "标为待审核", "mark_done": "标为已完成",
     "reject": "退回重新规划", "unreject": "撤销退回", "close": "放弃", "reopen": "重新打开",
     "archive": "存档", "unarchive": "取消存档",
@@ -133,6 +133,49 @@ def round_snapshot(at, feedback, sections):
                              "fields": {key: sections.get(key, "") for key in ROUND_FIELDS}}, ensure_ascii=False)
 
 
+ROUND_HEADING = re.compile(rf"(?m)^## {ROUND_SECTION}[ \t]*\r?\n")
+NEXT_HEADING = re.compile(r"(?m)^## ")
+
+
+def sync_round_snapshot_feedback(raw, target_time, new_feedback, newline="\n"):
+    """Update or clear ``feedback`` in ``## 轮次归档`` snapshots matching ``target_time``."""
+    target_order = date_order(target_time)
+    if not target_time and target_order is None:
+        return raw
+    heading = ROUND_HEADING.search(raw)
+    if not heading:
+        return raw
+    start = heading.end()
+    next_match = NEXT_HEADING.search(raw, start)
+    end = next_match.start() if next_match else len(raw)
+    body = raw[start:end]
+    lines = body.splitlines(keepends=True)
+    changed = False
+    out = []
+    for line in lines:
+        stripped = line.rstrip("\r\n")
+        line_ending = line[len(stripped):]
+        if stripped.startswith("- {"):
+            try:
+                item = json.loads(stripped[2:])
+            except ValueError:
+                out.append(line)
+                continue
+            item_time = item.get("time", "") if isinstance(item, dict) else ""
+            if isinstance(item, dict) and (
+                item_time == target_time
+                or (target_order is not None and date_order(item_time) == target_order)
+            ):
+                item["feedback"] = new_feedback
+                out.append("- " + json.dumps(item, ensure_ascii=False) + (line_ending or ""))
+                changed = True
+                continue
+        out.append(line)
+    if not changed:
+        return raw
+    return raw[:start] + "".join(out) + raw[end:]
+
+
 def note_parts(notes):
     marker = re.compile(r"(?m)^### (用户原话|规划回应)[ \t]*$")
     headings = list(marker.finditer(notes))
@@ -140,7 +183,7 @@ def note_parts(notes):
     for index, heading in enumerate(headings):
         end = headings[index + 1].start() if index + 1 < len(headings) else len(notes)
         value = notes[heading.end():end].strip()
-        if value:
+        if value or heading[1] == "用户原话":
             parts[heading[1]] = "\n\n".join(filter(None, (parts.get(heading[1]), value)))
     return parts
 
@@ -225,11 +268,11 @@ def round_history(meta, sections):
         plan_text = notes.get("规划回应", "")
         if same_request(plan_text, earlier.get("规划回应", "")):
             plan_text = ""
-        original = notes.get("用户原话", "")
+        original = notes.get("用户原话", notes.get("说明", ""))
+        earlier_original = earlier.get("用户原话", earlier.get("说明", ""))
+        requirement_changed = index > 0 and original != earlier_original
         request = snapshots[index - 1]["feedback"] if index else original
-        if not index and any(same_request(original, item["feedback"]) for item in snapshots):
-            request = ""
-        background = notes.get("说明", "")
+        background = notes.get("说明", "") if "用户原话" in notes else ""
         if same_request(background, earlier.get("说明", "")) or any(
                 same_request(background, item["feedback"]) for item in snapshots):
             background = ""
@@ -301,6 +344,8 @@ def round_history(meta, sections):
             "index": index + 1,
             "time": snapshots[index - 1]["time"] if index else meta.get("created", ""),
             "request": request,
+            "requirement_changed": requirement_changed,
+            "requirement": original if requirement_changed else "",
             "background": background,
             "goal": goal,
             "criteria": criteria,
@@ -315,3 +360,84 @@ def round_history(meta, sections):
         })
         previous = current
     return list(reversed(rounds))
+
+
+def attach_feedback_to_rounds(rounds, feedback_items):
+    """Assign each feedback entry to its owning round and deduplicate return-request entries.
+
+    Round >= 2 matches its initiating feedback entry by exact timestamp first (preferring
+    return/reopen prefixes) so editing the feedback body later never splits it into two boxes;
+    exact-text matching is used as a fallback when timestamps don't match.
+    """
+    if not rounds:
+        return rounds
+    chronological = list(reversed(rounds))
+    for r in chronological:
+        r["request_entry"] = None
+        r["feedback_entries"] = []
+
+    windows = []
+    for idx, r in enumerate(chronological):
+        start = date_order(r.get("time", ""))
+        end = date_order(chronological[idx + 1].get("time", "")) if idx + 1 < len(chronological) else None
+        windows.append((start, end))
+
+    parsed = []
+    for entry in feedback_items or []:
+        prefix = entry.get("prefix", "")
+        text = entry.get("text", "")
+        stamp_match = LEADING_STAMP.match(prefix)
+        entry_order = date_order(stamp_match[1]) if stamp_match else None
+        is_return_prefix = "→ 待规划" in prefix or "重新打开" in prefix
+        parsed.append((entry, entry_order, is_return_prefix, text))
+
+    used = set()
+    # Pass 1: exact timestamp match to round start (even if body was subsequently edited)
+    for r in chronological:
+        if r.get("index", 0) <= 1:
+            continue
+        r_order = date_order(r.get("time", ""))
+        if r_order is None:
+            continue
+        best_i, best_score = None, -1
+        for i, (entry, entry_order, is_return_prefix, text) in enumerate(parsed):
+            if i in used or entry_order != r_order:
+                continue
+            score = 2 if is_return_prefix else 1
+            if same_request(text, r.get("request", "")):
+                score += 1
+            if score > best_score:
+                best_i, best_score = i, score
+        if best_i is not None:
+            used.add(best_i)
+            entry = parsed[best_i][0]
+            r["request_entry"] = entry
+            # Always display the latest edited feedback body instead of the stale snapshot text.
+            r["request"] = entry.get("text", "")
+
+    # Pass 2: fallback exact text match for legacy rounds without matching timestamp
+    for r in chronological:
+        if r.get("index", 0) <= 1 or r["request_entry"] is not None:
+            continue
+        for i, (entry, _order, _is_ret, text) in enumerate(parsed):
+            if i in used:
+                continue
+            if same_request(text, r.get("request", "")):
+                used.add(i)
+                r["request_entry"] = entry
+                break
+
+    # Pass 3: assign remaining entries to the round covering their timestamp
+    for i, (entry, entry_order, _is_ret, _text) in enumerate(parsed):
+        if i in used:
+            continue
+        target = chronological[-1]
+        if entry_order is not None:
+            for idx, r in enumerate(chronological):
+                start, end = windows[idx]
+                if (start is None or entry_order >= start) and (end is None or entry_order < end):
+                    target = r
+                    break
+        target["feedback_entries"].append(entry)
+
+    return rounds

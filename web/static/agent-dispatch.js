@@ -445,6 +445,9 @@ async function dispatchCLIProjects(requests, skipped) {
       ? [requests[index].name + "：" + result.reason.message] : []);
     toast("已启动 " + (results.length - failures.length) + " 个项目 · 跳过 " + skipped + " 项" +
       (failures.length ? " · " + failures.join("；") : ""), failures.length ? "warning" : "info");
+    if (requests.length === 1 && results[0].status === "fulfilled" && requests[0].body.tasks.length === 1) {
+      collapseDispatchedTask({project_id: requests[0].body.project_id, id: requests[0].body.tasks[0]});
+    }
     await refreshTasks();
   } finally {
     keys.forEach(key => cliDispatchInFlight.delete(key));

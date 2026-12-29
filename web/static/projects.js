@@ -1164,7 +1164,7 @@ async function openReviewSettings(project, control) {
     field("验收环境打开目标（每行一个网址或相对路径）", targets),
     field("集成分支（执行者交付时快进到这里）", mergeBranch),
     field("发布到（发布分支，清理分支时保留；发布请新建任务人工完成）", releaseBranch),
-    el("div", {class: "form-actions"}, button("取消", () => requestDialogClose($("dialog"))), save));
+    el("div", {class: "form-actions editor-actions"}, button("取消", () => requestDialogClose($("dialog"))), save));
     dialog(project.name + " · 审核设置", form);
   });
 }

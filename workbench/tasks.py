@@ -16,7 +16,10 @@ from pathlib import Path
 from core.models import CHINA
 from workbench.progress import progress_untracked
 from workbench.review import after_review_switch
-from workbench.task_history import HISTORY_SECTION, ROUND_SECTION, operation_line, round_history, round_snapshot, timeline
+from workbench.task_history import (
+    HISTORY_SECTION, LEADING_STAMP, ROUND_SECTION, TRANSITION, date_order, note_parts, attach_feedback_to_rounds, operation_line, round_history,
+    round_snapshot, sync_round_snapshot_feedback, timeline,
+)
 
 TASK_DIR = Path(".workbench") / "tasks"
 TASK_ID = re.compile(r"^T\d{6}-\d{2,3}$")
@@ -45,7 +48,7 @@ TRANSITIONS = {
 EDITABLE = {"todo", "draft", "blocked"}
 FEEDBACK_EDITABLE = EDITABLE | {"planning"}
 EDIT_SECTIONS = {"goal": "目标", "criteria": "完成标准", "notes": "说明"}
-FIELDS = ("id", "title", "status", "author", "executor", "depends", "created", "updated", "archived", "dispatched", "completed", "returned_from", "review_base", "review_conflict", "review_group")
+FIELDS = ("id", "title", "status", "planner", "author", "executor", "depends", "created", "updated", "archived", "dispatched", "completed", "returned_from", "source_todo", "review_base", "review_conflict", "review_group", "dispatch_identity_at", "dispatch_identity_stage", "dispatch_agent", "dispatch_model", "dispatch_effort")
 FINISHED = {"done", "closed"}
 DEPENDENCY_SATISFIED = FINISHED | {"review"}
 DEPENDENCY_EDITABLE = {"todo", "draft", "approved", "queued", "blocked"}
@@ -82,7 +85,7 @@ updated: {created}
 
 
 def stamp():
-    return datetime.now(CHINA).isoformat(timespec="minutes")
+    return datetime.now(CHINA).isoformat(timespec="microseconds")
 
 
 def one_line(text):
@@ -190,6 +193,7 @@ def resolve_task_path(project, task, value, base=""):
         raise ValueError("路径为空")
     root = Path(project["path"]).resolve()
     candidates = []
+    bare = not re.search(r"[\\/]", value) and "." in value
     if Path(value).is_absolute() or _windows_absolute(value):
         candidates.append(Path(value))
     else:
@@ -198,7 +202,8 @@ def resolve_task_path(project, task, value, base=""):
             raise ValueError("只能打开项目目录内的文件")
         folders = []
         if base and (Path(base).is_absolute() or _windows_absolute(base)):
-            folders.append(Path(base))
+            folder = Path(base)
+            folders.append(folder.parent if folder.is_file() else folder)
         if task:
             if task.get("review_checkout"):
                 folders.append(Path(task["review_checkout"]["directory"]))
@@ -206,6 +211,36 @@ def resolve_task_path(project, task, value, base=""):
                 folders.append(Path(task["review_delivery"]["repository"]))
             folders.append(root / ".worktrees" / task["id"])
         folders.append(root)
+        if bare:
+            # A preceding explicit directory is authoritative when the file exists there.
+            contexts = [Path(base)] if base and (Path(base).is_absolute() or _windows_absolute(base)) else [
+                folder / base.replace("\\", "/") for folder in folders if base
+            ]
+            for context in contexts:
+                context = context.resolve()
+                if context.is_file():
+                    context = context.parent
+                match = (context / relative).resolve()
+                if _inside(root, match) and match.is_file():
+                    return match
+            # Search each delivery scope independently. Never silently pick among duplicates.
+            for folder in dict.fromkeys(folders):
+                folder = folder.resolve()
+                if not _inside(root, folder) or not folder.is_dir():
+                    continue
+                matches = set()
+                for directory, dirs, files in os.walk(folder):
+                    dirs[:] = [name for name in dirs if not name.startswith(".") and name != "node_modules"]
+                    for name in files:
+                        if os.path.normcase(name) == os.path.normcase(value):
+                            match = (Path(directory) / name).resolve()
+                            if _inside(root, match) and match.is_file():
+                                matches.add(match)
+                    if len(matches) > 1:
+                        raise ValueError("文件名有歧义，请使用明确路径：" + "；".join(map(str, sorted(matches))))
+                if matches:
+                    return next(iter(matches))
+            raise ValueError(f"找不到 {value}")
         candidates += [folder / relative for folder in folders]
     outside = False
     for candidate in candidates:
@@ -252,9 +287,88 @@ def _copy_task(task):
         **task,
         "sections": dict(task["sections"]),
         "feedback_entries": [dict(entry) for entry in task["feedback_entries"]],
-        "rounds": [dict(item) for item in task["rounds"]],
+        "rounds": [
+            {
+                **item,
+                "request_entry": dict(item["request_entry"]) if item.get("request_entry") else None,
+                "feedback_entries": [dict(entry) for entry in item.get("feedback_entries", ())],
+            }
+            for item in task["rounds"]
+        ],
         "timeline": {group: [dict(entry) for entry in entries] for group, entries in task["timeline"].items()},
     }
+
+
+def user_content_permissions(meta, sections, rounds, feedback):
+    archived = meta.get("archived", "").lower() in ("yes", "true", "1")
+    status = meta.get("status", "draft")
+    enabled = not archived and status not in FINISHED
+    transitions = [match for line in sections.get(HISTORY_SECTION, "").splitlines()
+                   if (match := TRANSITION.fullmatch(line))]
+    registered = {date_order(match[1]) for match in transitions if match[2] == "register"}
+    confirmed = {date_order(match[1]) for match in transitions if match[2] == "deliver"}
+    deliveries = [at for at in confirmed if at is not None]
+    uncertain = []
+    for match in transitions:
+        at = date_order(match[1])
+        if at is None or match[2] not in {"plan", "dispatch", "redispatch"}:
+            continue
+        if at in registered and at not in confirmed:
+            continue
+        if at in confirmed:
+            deliveries.append(at)
+        else:
+            uncertain.append(at)
+    dispatched = date_order(meta.get("dispatched", ""))
+    if dispatched is not None and dispatched not in registered and dispatched not in confirmed:
+        uncertain.append(dispatched)
+    # External agents can claim or complete a registered dispatch by editing the card.
+    # Once there is evidence of that work, the registration is no longer reversible.
+    for at in registered:
+        if at is None:
+            continue
+        later = [match for match in transitions if date_order(match[1]) is not None
+                 and date_order(match[1]) > at]
+        if later and later[0][3] in {"draft", "in-progress", "review", "blocked", "done"}:
+            deliveries.append(at)
+        elif not later and status in {"draft", "in-progress", "review", "blocked", "done"}:
+            deliveries.append(at)
+    last_delivery = max(deliveries, default=None)
+    last_uncertain = max(uncertain, default=None)
+    cutoff = max(deliveries + uncertain, default=None)
+    created = date_order(meta.get("created", ""))
+    notes = note_parts(sections.get("说明", ""))
+    # A user-created card can be approved, scheduled, registered or closed before
+    # any handoff. Planning output and external-agent claims remain evidence.
+    pristine = (len(rounds) == 1 and not meta.get("returned_from")
+        and not sections.get("执行记录") and not sections.get("执行总结")
+        and not notes.get("规划回应") and not meta.get("executor")
+        and (status in {"todo", "approved", "closed"}
+             or (status == "draft" and meta.get("planner", "") == "我")
+             or (status in {"queued", "planning"} and bool(registered))))
+    legacy_unknown = cutoff is None and not registered and not pristine
+
+    def readonly_reason(at):
+        if at is not None and last_delivery is not None and at <= last_delivery:
+            return "该版本已有 AI 交付记录"
+        if at is None or (last_uncertain is not None and at <= last_uncertain) or legacy_unknown:
+            return "历史交付情况无法确认"
+        return "历史交付情况无法确认"
+
+    latest_return = rounds[0].get("request_entry") if len(rounds) > 1 else None
+    # A known return entry or newly recorded supplement supplies its own creation evidence.
+    for entry in feedback:
+        match = LEADING_STAMP.match(entry["prefix"])
+        at = date_order(match[1]) if match else None
+        entry["editable"] = bool(at is not None and
+            (cutoff is None or at > cutoff) and
+            (not legacy_unknown or entry is latest_return or bool(match and "." in match[1])))
+        entry["readonly_reason"] = "" if entry["editable"] else readonly_reason(at)
+    first = rounds[-1] if rounds else None
+    if first is not None:
+        first["request_editable"] = bool(pristine and cutoff is None and created is not None)
+        first["request_readonly_reason"] = "" if first["request_editable"] else readonly_reason(created)
+    return enabled
 
 
 def read_task(path):
@@ -265,7 +379,7 @@ def read_task(path):
         with _TASK_CACHE_LOCK:
             _TASK_CACHE.pop(key, None)
         return None
-    stamp_key = (st.st_mtime_ns, st.st_size)
+    stamp_key = (st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns)
     with _TASK_CACHE_LOCK:
         hit = _TASK_CACHE.get(key)
         if hit and hit[0] == stamp_key:
@@ -282,19 +396,24 @@ def read_task(path):
     if status == "reviewing":
         status = "review"
     feedback = FEEDBACK_SECTION.search(text)
+    fb_items = [
+        {"id": entry_id, "prefix": match["prefix"][2:], "text": re.sub(r"\n  ", "\n", match["body"])}
+        for entry_id, match in feedback_entries(feedback["body"] if feedback else "")
+    ]
+    parsed_rounds = attach_feedback_to_rounds(round_history(meta, sections), fb_items)
+    feedback_allowed = user_content_permissions(meta, sections, parsed_rounds, fb_items)
+    planner = meta.get("planner", "")
     parsed = {
         **{key: meta.get(key, "") for key in FIELDS}, "id": identifier,
         "status": status if status in STATUSES else "draft",
         "archived": meta.get("archived", "").lower() in ("yes", "true", "1"),
-        "editable": (status if status in STATUSES else "draft") in EDITABLE,
-        "feedback_editable": status in FEEDBACK_EDITABLE and meta.get("archived", "").lower() not in ("yes", "true", "1"),
+        "editable": status in EDITABLE - {"todo"},
+        "content_version": sha256(text.encode()).hexdigest(),
+        "feedback_editable": feedback_allowed,
         "feedback_unparsed": FEEDBACK_ENTRY.sub("", feedback["body"]).strip() if feedback else "",
-        "feedback_entries": [
-            {"id": entry_id, "prefix": match["prefix"][2:], "text": re.sub(r"\n  ", "\n", match["body"])}
-            for entry_id, match in feedback_entries(feedback["body"] if feedback else "")
-        ],
+        "feedback_entries": fb_items,
         "timeline": timeline(meta, sections, STATUSES),
-        "rounds": round_history(meta, sections),
+        "rounds": parsed_rounds,
         "review_delivery": parse_review_delivery(sections.get("执行记录", "")),
         "review_checkout": parse_review_checkout(sections.get("执行记录", "")),
         **parse_review_conflict(meta.get("review_conflict", "")),
@@ -353,6 +472,9 @@ def write_atomic(path, text):
     temporary = path.with_suffix(".md.tmp")
     temporary.write_text(text, encoding="utf-8", newline="\n")
     os.replace(temporary, path)
+    # Atomic replacement can retain a same-size, same-timestamp cache key on Windows.
+    with _TASK_CACHE_LOCK:
+        _TASK_CACHE.pop(str(path), None)
 
 
 def create_task(project, title, *, goal="", criteria="", notes="", author="我", depends="", status="draft",
@@ -530,7 +652,7 @@ def clear_stale_agent_lock(project, task_id, started_at):
     (Path(project["path"]) / ".workbench" / "agent.lock").unlink()
 
 
-def change_status(project, identifier, action, feedback="", *, schedule_review=None):
+def change_status(project, identifier, action, feedback="", *, schedule_review=None, handoff=True):
     if action in ("archive", "unarchive"):
         return set_archived(project, identifier, action == "archive")
     if action not in TRANSITIONS:
@@ -593,13 +715,15 @@ def change_status(project, identifier, action, feedback="", *, schedule_review=N
     if action == "reject" and task["status"] == "review" and not feedback:
         feedback = "退回重新规划"
     if feedback:
-        entry = f"- {stamp()}（{STATUSES[task['status']]} → {STATUSES[target]}）：{feedback_body(feedback)}"
+        entry = f"- {now}（{STATUSES[task['status']]} → {STATUSES[target]}）：{feedback_body(feedback)}"
         text = append_section(text, "审核意见", entry)
     if action == "reject":
         text = append_section(text, ROUND_SECTION, round_snapshot(now, feedback, task["sections"]))
     elif action == "unreject" and len(task["rounds"]) > 1:
         text = append_section(text, ROUND_SECTION, "- 撤销最近退回")
     text = append_section(text, HISTORY_SECTION, operation_line(now, action, task["status"], target))
+    if action in {"plan", "dispatch", "redispatch"}:
+        text = append_section(text, HISTORY_SECTION, operation_line(now, "deliver" if handoff else "register", target, target))
     write_atomic(path, text)
     saved = read_task(path)
     if event:
@@ -614,14 +738,46 @@ def change_status(project, identifier, action, feedback="", *, schedule_review=N
     return saved
 
 
+def record_task_delivery(path):
+    """Record repeat handoffs without changing scheduling or the task status."""
+    text = path.read_text(encoding="utf-8-sig")
+    meta, _ = parse(text)
+    now = stamp()
+    text = append_section(text, HISTORY_SECTION, operation_line(now, "deliver", meta["status"], meta["status"]))
+    if meta.get("dispatch_identity_at"):
+        text = set_field(text, "dispatch_identity_at", "")
+    write_atomic(path, set_field(text, "updated", now))
+    return read_task(path)
+
+
 def require_feedback_editable(task):
     if not task or not task["feedback_editable"]:
-        raise ValueError("只有未归档且处于待规划、规划中、待确认或阻塞的任务可以编辑审核意见")
+        raise ValueError("任务已结束或归档，不能编辑审核意见")
 
 
-def edit_feedback(project, identifier, entry_id, body):
+def edit_feedback(project, identifier, entry_id, body, version=None):
     path = task_path(project, identifier)
-    require_feedback_editable(read_task(path))
+    task = read_task(path)
+    if not task or entry_id is None:
+        require_feedback_editable(task)
+    if version is not None and version != task["content_version"]:
+        raise ValueError("内容或派发状态已变化，请刷新后重试")
+    if entry_id == "request":
+        if re.search(r"(?m)^## |^### (?:用户原话|规划回应)[ \t]*$", body):
+            raise ValueError("需求正文不能包含任务卡的章节标题，请使用三级或更低级标题")
+        if version != task["content_version"] or not task["rounds"][-1].get("request_editable"):
+            raise ValueError("内容或派发状态已变化，请刷新后重试")
+        raw = path.read_text(encoding="utf-8-sig")
+        notes = task["sections"]["说明"]
+        if re.search(r"(?m)^### 用户原话[ \t]*$", notes):
+            notes = re.sub(r"(?ms)(^### 用户原话[ \t]*\n).*?(?=^### 规划回应|\Z)",
+                           lambda m: m[1] + "\n" + body.strip() + "\n\n", notes, count=1)
+        else:
+            notes = body.strip()
+        write_atomic(path, set_field(replace_section(raw, "说明", notes), "updated", stamp()))
+        return read_task(path)
+    if entry_id is not None and not any(entry["id"] == entry_id and entry["editable"] for entry in task["feedback_entries"]):
+        raise ValueError("审核意见已交付或发生变化，请刷新后重试")
     # Keep the original BOM and line endings outside the edited entry and metadata field.
     raw = path.read_bytes().decode("utf-8")
     newline = "\r\n" if "\r\n" in raw else "\n"
@@ -644,6 +800,8 @@ def edit_feedback(project, identifier, entry_id, body):
         match = dict(feedback_entries(content)).get(entry_id)
         if match is None:
             raise ValueError("审核意见已变更，请刷新后重试")
+        stamp_match = LEADING_STAMP.match(match["prefix"])
+        entry_stamp = stamp_match[1] if stamp_match else ""
         start, end = match.span()
         if replacement:
             content = content[:start] + match["prefix"] + replacement + content[end:]
@@ -654,6 +812,11 @@ def edit_feedback(project, identifier, entry_id, body):
     if section:
         start, end = section.span("body")
         raw = raw[:start] + content + raw[end:]
+    if entry_id is not None and entry_stamp:
+        request_round = next((round_ for round_ in task["rounds"]
+                              if (round_.get("request_entry") or {}).get("id") == entry_id), None)
+        raw = sync_round_snapshot_feedback(raw, request_round["time"] if request_round else entry_stamp,
+                                           body.strip(), newline)
     head, marker, tail = raw.partition(newline + "---")
     # The first delimiter starts at offset zero; partition finds the closing delimiter.
     head, updated = re.subn(r"(?m)^updated:[^\r\n]*", lambda _: f"updated: {stamp()}", head, count=1)
@@ -666,8 +829,8 @@ def edit_feedback(project, identifier, entry_id, body):
 def editable_task_path(project, identifier):
     path = task_path(project, identifier)
     task = read_task(path)
-    if task["status"] not in EDITABLE:
-        raise ValueError(f"任务当前为「{STATUSES[task['status']]}」，只有待规划、待确认或阻塞的任务可以编辑")
+    if task["status"] not in EDITABLE - {"todo"}:
+        raise ValueError(f"任务当前为「{STATUSES[task['status']]}」，只有待确认或阻塞的任务可以编辑")
     return path
 
 
@@ -678,6 +841,11 @@ def edit_task(project, identifier, *, title, goal="", criteria="", notes="", dep
         raise ValueError("请填写任务标题")
     text = path.read_text(encoding="utf-8-sig")
     _, sections = parse(text)
+    if notes.strip() != sections.get("说明", ""):
+        old = note_parts(sections.get("说明", ""))
+        new = note_parts(notes)
+        if any(old.get(key, "") != new.get(key, "") for key in ("用户原话", "说明")):
+            raise ValueError("请在对应用户气泡内编辑需求说明")
     for key, value in (("title", title), ("depends", one_line(depends)), ("updated", stamp())):
         text = set_field(text, key, value)
     for key, value in (("goal", goal), ("criteria", criteria), ("notes", notes)):
@@ -759,8 +927,14 @@ PROMPT_PRECEDENCE_RULE = (
 
 PLANNER_RULES = """仅在所列项目内读写 .workbench/tasks/ 任务卡（图片 ![](assets/…) 相对于任务目录），不修改项目代码、不维护进度、不提交 Git，不批量删除。"""
 
-EXECUTOR_RULES = """仅在所列项目内工作，遵守全局 Agent 规则并维护进度，不批量删除。
-执行者只改 status、executor、updated 和「执行总结」「执行记录」「阻塞」，保留「审核意见」。"""
+EXECUTOR_RULES = """仅在所列项目内工作，遵守全局 Agent 规则并维护进度，不批量删除；只改 status、executor、updated 和「执行总结」「执行记录」「阻塞」，保留「审核意见」。"""
+
+REPORT_RULES = (
+    "各项目新写或修订报告时（含退回重派），主标题应直接说明报告对象与主题或待解决的问题，"
+    "标题后第一部分必须是独立的「结论」章节，逐问直接给出判断、依据与限制；目录、背景、方法及过程放在结论之后。"
+    "正文每段及解释性列表每项以完整的主旨句开头，再展开证据与细节。保留项目专有的证据及格式要求。"
+    "仅在任务要求生成或修订报告时适用，普通任务无需额外生成报告。"
+)
 
 GIT_COMMIT_RULE = "- 提交信息不得包含 Co-Authored-By、Claude-Session、Generated with 等 AI 署名行，footer 只写 Agent: 标识。"
 
@@ -1048,7 +1222,8 @@ def executor_prompt(tasks, app_root=None):
 2. 认领并设 status: in-progress，executor 写你的名称，更新 updated，保留 dispatched（{claim_hint}）。
 
 二、实现、验证与进度维护
-3. 按完成标准实现并验证。{progress_block}
+{progress_step}
+- 报告通用要求：{REPORT_RULES}
 
 三、交付、清理与服务重启
 {delivery_block}

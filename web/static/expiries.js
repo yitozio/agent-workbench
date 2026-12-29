@@ -552,7 +552,7 @@ function openExpiryDialog(entry) {
       field("重复周期", repeat),
       field("同步到日历", syncCalendar)),
     field("本期备注", notes),
-    el("div", {class: "dialog-actions"}, renewBtn, remove,
+    el("div", {class: "dialog-actions editor-actions"}, renewBtn, remove,
       button("取消", () => $("dialog").close()),
       el("button", {type: "submit", class: "primary", "data-save": "", title: saveHint("保存")}, "保存"))),
     entry ? renderPeriodsSection(entry) : null);

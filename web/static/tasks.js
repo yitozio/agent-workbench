@@ -411,10 +411,10 @@ function predictTaskChange(task, name) {
   if (!rule || !rule[0].includes(task.status)) return null;
   const status = name === "unreject" ? task.returned_from : rule[1];
   if (!status || (name === "unreject" && (task.archived || !["draft", "review"].includes(status)))) return null;
-  const patch = {status, editable: ["todo", "draft", "blocked"].includes(status),
+  const patch = {status, editable: ["draft", "blocked"].includes(status),
     returned_from: name === "reject" && ["draft", "review"].includes(task.status) ?
       (task.status === "draft" ? "draft" : "review") : ""};
-  patch.feedback_editable = patch.editable || status === "planning";
+  patch.feedback_editable = !["done", "closed"].includes(status);
   if (!["done", "closed"].includes(status)) patch.archived = false;
   return patch;
 }
@@ -463,6 +463,7 @@ function upsertLocalTasks(updatedTasks, {removeTodoId = null} = {}) {
   scheduleTaskRefresh();
 }
 function redrawTasks() {
+  if (inlineFeedbackState?.host.isConnected) return;
   if (["home", "board"].includes(view)) renderWorkbench();
 }
 // Sends a status change after redrawing it locally. A rejected change is rolled back.
@@ -560,7 +561,7 @@ function askFeedback(task, actionName, title) {
     }, dialogError);
   }, "primary", {"data-save": "", title: saveHint(label)});
   dialog(title, notice(task.id + " · " + task.title), field(reopening ? "重新打开意见" : "退回意见（可选）", text),
-    el("div", {class: "form-actions"}, button("取消", () => $("dialog").close()), submit));
+    el("div", {class: "form-actions editor-actions"}, button("取消", () => $("dialog").close()), submit));
 }
 
 const taskActionLabels = {
@@ -585,7 +586,7 @@ function taskNextActions(task) {
     done: ["archive", "reopen"],
     closed: ["archive", "reopen"],
   }[task.status] || []);
-  return names.filter(name => name !== "edit" || task.editable).map((name, index) => ({
+  return names.filter(name => name !== "edit" || (task.editable && !taskActiveSchedule(task))).map((name, index) => ({
     name, label: name === "toTodo" ? taskActionLabels.toTodo + "（1）" : name === "approve" && task.status === "blocked" ? "重新批准" :
       taskActionLabels[name],
     kind: name === "close" ? "danger" : index === 0 && task.status !== "in-progress" ? "primary" : "normal",
@@ -615,7 +616,9 @@ async function runTaskAction(task, name, label, control = null) {
     if (["home", "board"].includes(view) && await openTaskInline(task, "view")) {
       wb.editing.feedback = {name, label};
       renderWorkbench();
-      $(view + "-view").querySelector(".task-panel [data-focus]")?.focus();
+      const input = $(view + "-view").querySelector(".task-panel .task-feedback-input");
+      input?.focus({preventScroll: true});
+      input?.closest(".task-feedback-draft").scrollIntoView({block: "center"});
     } else askFeedback(task, name, label + "任务");
   } else if (name === "edit") editTask(task);
   else if (name === "close") {
@@ -630,6 +633,7 @@ function openTask(task) {
   openTaskInline(task, "view");
 }
 function editTask(task) {
+  if (task.status === "todo" || taskActiveSchedule(task)) return openTask(task);
   if (!task.editable || task.archived) {
     toast("「" + (task.archived ? "存档" : taskLabels[task.status]) + "」的任务不能编辑，先拖回待确认", "warning");
     return;
@@ -769,9 +773,88 @@ function withoutLegacyImageMarkers(text) {
   return text.replace(/[⁢-⁤]/g, "");
 }
 
+function openImageLightbox(src, alt = "图片") {
+  const preview = el("dialog", {class: "task-image-preview", "aria-label": "大图查看"},
+    button("关闭", () => preview.close(), "outline"),
+    el("img", {src, alt}));
+  preview.addEventListener("click", event => { if (event.target === preview) preview.close(); });
+  preview.addEventListener("close", () => preview.remove(), {once: true});
+  document.body.append(preview);
+  preview.showModal();
+}
+
+function attachEditorImagePreview(control, options) {
+  const {kind, projectId} = options || {};
+  if (!kind || !projectId || !imageFolders[kind]) return null;
+  const strip = el("div", {class: "editor-image-preview-strip", hidden: "", "aria-label": "已粘贴图片预览"});
+  control._imagePreviewStrip = strip;
+
+  const ensureMounted = () => {
+    if (control.isConnected && strip.previousElementSibling !== control) {
+      control.insertAdjacentElement("afterend", strip);
+    }
+  };
+
+  const removeImageRef = (start, end) => {
+    const val = control.value;
+    let from = start, to = end;
+    if (val[to] === "\n" && (from === 0 || val[from - 1] === "\n")) to += 1;
+    else if (from > 0 && val[from - 1] === "\n" && (to === val.length || val[to] === "\n")) from -= 1;
+    control.setRangeText("", from, to, "preserve");
+    control.dispatchEvent(new Event("input", {bubbles: true}));
+  };
+
+  const renderPreview = () => {
+    ensureMounted();
+    const text = withoutLegacyImageMarkers(control.value || "");
+    const cards = [];
+    const uploadingRe = /（图片上传中 \d+…）/g;
+    let m;
+    while ((m = uploadingRe.exec(text)) !== null) {
+      cards.push(el("div", {class: "editor-image-thumb is-uploading", title: m[0]},
+        el("span", {class: "editor-image-spinner", "aria-hidden": "true"}),
+        el("span", {class: "editor-image-label"}, "上传中…")));
+    }
+    const imgRe = /!\[([^\]]*)\]\(([^\s)]+)\)/g;
+    while ((m = imgRe.exec(text)) !== null) {
+      const alt = m[1] || "图片";
+      const path = m[2];
+      const start = m.index;
+      const end = m.index + m[0].length;
+      const url = imageMarkdownUrl(kind, {project_id: projectId}, path);
+      if (!url) continue;
+      const img = el("img", {src: url, alt, loading: "lazy"});
+      const thumb = el("div", {class: "editor-image-thumb", title: alt + " · 点击放大"}, img);
+      img.addEventListener("click", event => {
+        event.preventDefault();
+        event.stopPropagation();
+        openImageLightbox(url, alt);
+      });
+      img.addEventListener("error", () => {
+        img.replaceWith(el("span", {class: "editor-image-missing"}, "图片不存在"));
+      });
+      const removeBtn = button("×", event => {
+        event.preventDefault();
+        event.stopPropagation();
+        removeImageRef(start, end);
+      }, "editor-image-remove", {"aria-label": "移除图片 " + alt, title: "移除图片引用"});
+      thumb.append(removeBtn);
+      cards.push(thumb);
+    }
+    strip.replaceChildren(...cards);
+    strip.hidden = cards.length === 0;
+  };
+
+  control.addEventListener("input", renderPreview);
+  control.addEventListener("focus", renderPreview);
+  queueMicrotask(renderPreview);
+  return {strip, render: renderPreview};
+}
+
 function attachImageInput(control, options) {
   control.value = withoutLegacyImageMarkers(control.value);
   const {currentControl, uploads, uploadFile = file => uploadImage(file, options)} = options;
+  const preview = attachEditorImagePreview(control, options);
   control.addEventListener("contextmenu", event => event.stopPropagation());
   const upload = async event => {
     const transfer = event.clipboardData || event.dataTransfer;
@@ -799,9 +882,26 @@ function attachImageInput(control, options) {
         const field = currentControl();
         const offset = field?.value.indexOf(marker) ?? -1;
         if (offset >= 0) {
-          field.setRangeText(reference, offset, offset + marker.length, "preserve");
+          const markerEnd = offset + marker.length;
+          const prevStart = field.selectionStart;
+          const prevEnd = field.selectionEnd;
+          const caretInOrAtMarker = prevStart >= offset && prevEnd <= markerEnd;
+          if (caretInOrAtMarker) {
+            field.setRangeText(reference, offset, markerEnd, "end");
+            const endPos = offset + reference.length;
+            field.setSelectionRange(endPos, endPos);
+          } else {
+            const delta = reference.length - marker.length;
+            field.setRangeText(reference, offset, markerEnd, "preserve");
+            if (prevStart >= markerEnd) {
+              field.setSelectionRange(prevStart + delta, prevEnd + delta);
+            } else {
+              field.setSelectionRange(prevStart, prevEnd);
+            }
+          }
           field.dispatchEvent(new Event("input", {bubbles: true}));
         }
+        preview?.render();
       }
     }
   };
@@ -821,7 +921,8 @@ function imageEndpoint(kind) {
 function attachFeedbackImages(control, moves, uploads,
   currentControl = () => control.isConnected ? control : null) {
   const batchPaths = new Map();
-  attachImageInput(control, {uploads, currentControl, uploadFile: async file => {
+  const first = moves[0]?.task;
+  attachImageInput(control, {kind: "task", projectId: first?.project_id, id: first?.id, uploads, currentControl, uploadFile: async file => {
     const paths = new Map();
     for (const {task, name} of moves) {
       const path = await uploadImage(file, {kind: "task", projectId: task.project_id, id: task.id, feedbackAction: name});
@@ -844,7 +945,7 @@ function askBatchFeedback(title, moves, reopening, apply) {
   const uploads = new Set();
   const feedbackFor = attachFeedbackImages(input, moves, uploads);
   dialog(title, field(label + (reopening ? "" : "（可选）"), input),
-    el("div", {class: "form-actions"}, button("取消", () => $("dialog").close()),
+    el("div", {class: "form-actions editor-actions"}, button("取消", () => $("dialog").close()),
       button("确认", () => {
         if (uploads.size) return dialogError(new Error("请等图片上传完成后再提交"));
         const text = input.value;
@@ -857,17 +958,150 @@ function askBatchFeedback(title, moves, reopening, apply) {
 function taskMarkdown(text, task) {
   return withPathLinks(imageMarkdown(text, "task", task, {paths: true}), task);
 }
-// Paths in task text open on this computer: folders in Explorer, files with their default program.
+// `planner` is the canonical frontmatter field; older cards returned the same value as `author`.
+function taskPlanner(task) {
+  return task?.planner || task?.author || "";
+}
+function pathBaseName(path) {
+  const raw = String(path || "");
+  const trailing = (/[\\/]+$/.exec(raw) || [""])[0];
+  const trimmed = raw.replace(/[\\/]+$/, "");
+  const name = trimmed.slice(Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\")) + 1);
+  return (name || trimmed) + trailing;
+}
+// Use the same server resolver for copying, hovering and opening.
+function resolveDisplayedPath(link, task) {
+  if (!task?.project_id) return Promise.reject(new Error("无法定位文件：缺少项目信息"));
+  return api("/tasks/resolve-path", "POST", {project_id: task.project_id, task_id: task.id,
+    path: link.dataset.path || "", base: link.dataset.base || ""})
+    .then(result => {
+      link.title = pathHint(result.path);
+      return result.path;
+    });
+}
+function copyTaskPath(link, task) {
+  return resolveDisplayedPath(link, task).then(copyPathToClipboard)
+    .catch(error => toast(error.message, "error"));
+}
+function copyPathToClipboard(path) {
+  if (!path) return;
+  const fallback = () => {
+    const area = el("textarea", {readonly: true, "aria-label": "路径"});
+    area.value = path;
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.append(area);
+    area.select();
+    let copied = false;
+    try { copied = document.execCommand("copy"); } catch {}
+    area.remove();
+    if (copied) toast("已复制路径：" + path, "success");
+    else toast("无法写入剪贴板，请手动复制：" + path, "warning");
+  };
+  if (!navigator.clipboard?.writeText) return fallback();
+  navigator.clipboard.writeText(path).then(() => toast("已复制路径：" + path, "success"), fallback);
+}
+function openTaskPath(task, link) {
+  if (!task?.project_id) {
+    toast("无法打开文件：缺少项目信息", "warning");
+    return Promise.resolve();
+  }
+  return api("/tasks/open-path", "POST", {project_id: task.project_id, task_id: task.id,
+    path: link.dataset.path || "", base: link.dataset.base || ""})
+    .then(result => toast((result.opened === "selected" ? "已在资源管理器中选中 " : "已打开 ") + result.path))
+    .catch(error => toast(error.message, "error"));
+}
+function taskFilePath(task, className = "open-path") {
+  const path = task.file || "";
+  return withPathLinks(el("a", {href: "#", class: className, draggable: "false", "data-path": path, title: pathHint(path)},
+    pathBaseName(path)), task);
+}
+const pathLinkSelector = "a.md-path, a.open-path";
+const pathSelectRoots = new Set();
+let pathSelectBound = false;
+// While Shift is held, drop href from path links so Chromium lets a drag start inside the link text
+// and select it natively; the href is restored when Shift is released or the window loses focus.
+function setPathLinksSelectable(root, selectable) {
+  for (const link of root.querySelectorAll(pathLinkSelector)) {
+    link.draggable = false;
+    if (selectable) {
+      if (link.hasAttribute("href")) {
+        link.dataset.pathHref = link.getAttribute("href");
+        link.removeAttribute("href");
+      }
+      link.classList.add("path-select");
+    } else if (link.dataset.pathHref !== undefined) {
+      link.setAttribute("href", link.dataset.pathHref);
+      delete link.dataset.pathHref;
+      link.classList.remove("path-select");
+    }
+  }
+}
+function setAllPathLinksSelectable(selectable) {
+  for (const root of pathSelectRoots) {
+    if (!root.isConnected) { pathSelectRoots.delete(root); continue; }
+    setPathLinksSelectable(root, selectable);
+  }
+}
+function bindPathLinkSelection() {
+  if (pathSelectBound) return;
+  pathSelectBound = true;
+  document.addEventListener("keydown", event => {
+    if (event.key === "Shift") setAllPathLinksSelectable(true);
+  });
+  document.addEventListener("keyup", event => {
+    if (event.key === "Shift") setAllPathLinksSelectable(false);
+  });
+  window.addEventListener("blur", () => setAllPathLinksSelectable(false));
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) setAllPathLinksSelectable(false);
+  });
+}
+// The configured click mode determines opening or copying; Ctrl/Cmd reverses it.
+// Shift+drag selects text, right click keeps both actions.
 function withPathLinks(content, task) {
+  const findLink = target => target.closest?.(pathLinkSelector) || null;
+  const hasSelection = () => (window.getSelection?.()?.toString() || "").length > 0;
+  bindPathLinkSelection();
+  pathSelectRoots.add(content);
+  for (const link of content.querySelectorAll(pathLinkSelector)) link.draggable = false;
+  content.addEventListener("mouseover", event => {
+    const link = findLink(event.target);
+    if (link && !link.contains(event.relatedTarget)) {
+      resolveDisplayedPath(link, task).catch(error => { link.title = error.message; });
+    }
+  });
+  content.addEventListener("mousedown", event => {
+    if (event.shiftKey) setAllPathLinksSelectable(true);
+  });
+  content.addEventListener("dragstart", event => {
+    if (findLink(event.target)) event.preventDefault();
+  });
   content.addEventListener("click", event => {
-    const link = event.target.closest?.(".md-path");
+    const link = findLink(event.target);
+    if (!link) return;
+    if (event.shiftKey || hasSelection()) {
+      if (link.matches('a[href="#"]')) event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    const modified = event.ctrlKey || event.metaKey;
+    if (modified === (taskPathClickMode() === "copy")) {
+      openTaskPath(task, link);
+      return;
+    }
+    copyTaskPath(link, task);
+  });
+  content.addEventListener("contextmenu", event => {
+    const link = findLink(event.target);
     if (!link) return;
     event.preventDefault();
     event.stopPropagation();
-    api("/tasks/open-path", "POST", {project_id: task.project_id, task_id: task.id,
-      path: link.dataset.path, base: link.dataset.base || ""})
-      .then(result => toast((result.opened === "selected" ? "已在资源管理器中选中 " : "已打开 ") + result.path))
-      .catch(error => toast(error.message, "error"));
+    const items = [{label: "复制路径", run: () => copyTaskPath(link, task)}];
+    if (task?.project_id) items.push({label: "打开文件 / 在资源管理器中显示", run: () => openTaskPath(task, link)});
+    showContextMenu(event, items);
   });
   return content;
 }
@@ -908,40 +1142,135 @@ function imageMarkdown(text, kind, item, options = {}) {
 const planningFeedbackChanged = new Set();
 
 async function saveTaskFeedback(task, entry, text, close = null) {
-  const saved = await api("/tasks/feedback", "PUT", {...taskRef(task), entry_id: entry?.id ?? null, text});
+  const saved = await api("/tasks/feedback", "PUT", {...taskRef(task), entry_id: entry?.id ?? null, version: task.content_version, text});
   const planning = saved.status === "planning";
   if (planning) planningFeedbackChanged.add(taskKey(task));
   close?.();
-  const message = planning ? "已保存。规划提示词已复制过，如规划者已开始，请重新复制规划提示词" : "已保存";
+  const message = "已保存";
   toast(message, "success", null, planning ? 9000 : 3000);
   await refreshTasks().catch(error => toast("已保存，刷新失败：" + error.message, "warning"));
 }
 
 async function deleteTaskFeedback(task, entry, control) {
-  if (!await askConfirm({title: "删除审核意见", message: "确定删除这条审核意见？",
+  if (!await askConfirm({title: "删除用户内容", message: "确定删除这条用户内容？",
     confirmLabel: "删除", danger: true})) return;
   return action(control, () => saveTaskFeedback(task, entry, ""));
 }
 
-function openTaskFeedbackEditor(task, entry = null) {
-  const modal = $("dialog");
-  const editor = el("textarea", {rows: 6, "aria-label": "审核意见"}, entry?.text ?? "");
+let inlineFeedbackState = null;
+
+function clearInlineFeedbackState() {
+  if (inlineFeedbackState?.cleanup) inlineFeedbackState.cleanup();
+  inlineFeedbackState = null;
+  if (wb.editing?.inlineFeedback) {
+    wb.editing.inlineFeedback = null;
+    wb.editing.dirty = Boolean(wb.editing.mode === "edit" && wb.editing.dirty);
+  }
+}
+
+async function openInlineFeedbackEditor(task, entry, host, {onDone = null, placeholder = "输入审核意见，支持粘贴/拖入图片…"} = {}) {
+  if (!host) return;
+  if (inlineFeedbackState && inlineFeedbackState.entryId === (entry?.id ?? "__new__") && inlineFeedbackState.host === host) {
+    inlineFeedbackState.editor?.focus();
+    return;
+  }
+  if (inlineFeedbackState?.dirty && !await confirmDiscard()) return;
+  clearInlineFeedbackState();
+
+  const originalNodes = [...host.childNodes];
+  const initialText = entry?.text ?? "";
+  const originalTask = {...task};
+  const editor = el("textarea", {
+    rows: 3,
+    "aria-label": entry?.id === "request" ? "需求说明" : "审核意见",
+    placeholder: entry?.id === "request" ? "输入需求说明，支持粘贴/拖入图片…" : placeholder,
+  }, initialText);
   const uploads = new Set();
-  attachImageInput(editor, {kind: "task", projectId: task.project_id, id: task.id, feedbackAction: "edit", uploads,
-    currentControl: () => modal.open && editor.isConnected ? editor : null});
-  const save = button("保存", event => action(event.currentTarget, async () => {
-    if (uploads.size) throw new Error("请等图片上传完成后再保存");
+  const state = {
+    entryId: entry?.id ?? "__new__",
+    host,
+    editor,
+    dirty: false,
+    cleanup() {
+      if (host.isConnected) host.replaceChildren(...originalNodes);
+    },
+  };
+  inlineFeedbackState = state;
+  if (wb.editing) {
+    wb.editing.inlineFeedback = state;
+  }
+
+  const syncDirty = () => {
+    state.dirty = editor.value !== initialText;
+    if (wb.editing) wb.editing.dirty = state.dirty;
+  };
+  const grow = () => {
+    if (typeof autoGrow === "function") autoGrow(editor);
+    else {
+      editor.style.height = "auto";
+      editor.style.height = Math.max(68, editor.scrollHeight) + "px";
+    }
+  };
+  editor.addEventListener("input", () => { syncDirty(); grow(); });
+  attachImageInput(editor, {
+    kind: "task", projectId: task.project_id, id: task.id, feedbackAction: "edit", uploads,
+    currentControl: () => editor.isConnected ? editor : null,
+  });
+
+  const cancel = async () => {
+    if (state.dirty && !await confirmDiscard()) return;
+    clearInlineFeedbackState();
+    onDone?.();
+    redrawTasks();
+  };
+  const submit = async control => {
+    if (uploads.size) return toast("请等图片上传完成后再保存", "warning");
     const text = editor.value;
     if (!text.trim()) {
-      if (!entry) throw new Error("请填写补充审核意见");
-      if (!await askConfirm({title: "删除审核意见", message: "正文为空，确定删除这条审核意见？",
+      if (!entry) return toast("请填写审核意见", "warning");
+      if (!await askConfirm({title: "删除用户内容", message: "正文为空，确定删除这条用户内容？",
         confirmLabel: "删除", danger: true})) return;
     }
-    await saveTaskFeedback(task, entry, text, () => modal.close());
-  }, dialogError), "primary", {"data-save": ""});
-  dialog((entry ? "编辑审核意见 · " : "补充审核意见 · ") + task.id, field("审核意见", editor),
-    el("div", {class: "form-actions"}, button("取消", () => requestDialogClose(modal), "outline"), save));
-  editor.focus();
+    return action(control, async () => {
+      await saveTaskFeedback(originalTask, entry, text, clearInlineFeedbackState);
+      onDone?.();
+    });
+  };
+  const saveBtn = button("保存", event => { event.stopPropagation(); submit(event.currentTarget); }, "task-btn-xs primary",
+    {"data-save": "", title: "Ctrl/⌘+S 或 Ctrl/⌘+Enter 保存"});
+  const cancelBtn = button("取消", event => { event.stopPropagation(); cancel(); }, "task-btn-xs outline",
+    {"data-cancel": "", title: "Esc 取消"});
+  const wrap = el("div", {class: "task-inline-feedback-editor task-feedback-field"},
+    editor,
+    el("div", {class: "form-actions editor-actions"}, cancelBtn, saveBtn));
+  moveEditorActions(wrap);
+  wrap.addEventListener("click", event => event.stopPropagation());
+  wrap.addEventListener("dblclick", event => event.stopPropagation());
+  wrap.addEventListener("keydown", async event => {
+    if (!event.isComposing && (event.ctrlKey || event.metaKey) &&
+        (event.key === "Enter" || event.key.toLowerCase() === "s")) {
+      event.preventDefault();
+      event.stopPropagation();
+      await submit(saveBtn);
+    } else if (event.key === "Escape" && !event.isComposing) {
+      event.preventDefault();
+      event.stopPropagation();
+      await cancel();
+    }
+  });
+  host.replaceChildren(entry ? wrap : el("div", {class: "task-user-bubble user-surface"},
+    el("div", {class: "task-role-head"}, el("span", {class: "task-user-badge"}, "我 · 审核意见")), wrap));
+  grow();
+  wrap.scrollIntoView({block: "center"});
+  editor.focus({preventScroll: true});
+  editor.setSelectionRange(editor.value.length, editor.value.length);
+}
+
+function openTaskFeedbackEditor(task, entry = null, host = null) {
+  if (host) return openInlineFeedbackEditor(task, entry, host);
+  const fallbackHost = document.querySelector(".task-panel .task-round-feedback-slot") ||
+    document.querySelector(".task-panel .task-feedback");
+  if (fallbackHost) return openInlineFeedbackEditor(task, entry, fallbackHost);
 }
 
 function formatTaskStamp(raw) {
@@ -949,6 +1278,9 @@ function formatTaskStamp(raw) {
   const text = String(raw).trim();
   const match = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})/.exec(text);
   return match ? match[1] + " " + match[2] : text.replace("T", " ");
+}
+function formatFeedbackPrefix(prefix) {
+  return String(prefix || "").replace(/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?/, formatTaskStamp);
 }
 function formatShortStamp(raw) {
   const full = formatTaskStamp(raw);
@@ -967,7 +1299,7 @@ function parseBlockMeta(text) {
 }
 
 function taskFeedbackSection(task, idPrefix = taskDomPrefix(task)) {
-  const entries = task.feedback_entries || [];
+  const entries = task.rounds?.length ? [] : (task.feedback_entries || []);
   const legacy = task.feedback_unparsed ?? (entries.length ? "" : task.sections["审核意见"]);
   const hasContent = entries.length > 0 || Boolean(legacy);
   if (!hasContent && !task.feedback_editable) return null;
@@ -984,17 +1316,17 @@ function taskFeedbackSection(task, idPrefix = taskDomPrefix(task)) {
   }
 
   const rows = entries.map(entry => {
-    const edit = () => openTaskFeedbackEditor(task, entry);
-    const content = taskMarkdown(entry.text, task);
-    const controls = task.feedback_editable ? el("div", {class: "task-feedback-controls"},
-      button("编辑", edit, "plain"),
-      button("删除", event => deleteTaskFeedback(task, entry, event.currentTarget), "plain task-feedback-delete")) : null;
+    const contentWrap = el("div", {class: "task-feedback-content"}, taskMarkdown(entry.text, task));
+    const edit = () => openInlineFeedbackEditor(task, entry, contentWrap);
+    const controls = entry.editable ? el("div", {class: "task-feedback-controls"},
+      button("编辑", event => { event.stopPropagation(); edit(); }, "plain"),
+      button("删除", event => { event.stopPropagation(); deleteTaskFeedback(task, entry, event.currentTarget); }, "plain task-feedback-delete")) : el("span", {class: "todo-meta task-feedback-controls"}, entry?.readonly_reason || "历史交付情况无法确认");
     const header = el("div", {class: "task-feedback-header"},
-      el("span", {class: "todo-meta task-mono"}, entry.prefix), controls);
-    const row = el("li", {class: "task-feedback-entry"}, header, content);
-    if (task.feedback_editable) {
-      content.addEventListener("dblclick", event => {
-        if (event.target.closest("a, button, .md-image")) return;
+      el("span", {class: "todo-meta task-mono"}, formatFeedbackPrefix(entry.prefix)), controls);
+    const row = el("li", {class: "task-feedback-entry"}, header, contentWrap);
+    if (entry.editable) {
+      contentWrap.addEventListener("dblclick", event => {
+        if (event.target.closest("a, button, .md-image, textarea")) return;
         event.stopPropagation();
         edit();
       });
@@ -1006,15 +1338,20 @@ function taskFeedbackSection(task, idPrefix = taskDomPrefix(task)) {
     }
     return row;
   });
+  const addSlot = el("div", {class: "task-round-feedback-slot task-user-bubble-wrap"});
   return el("section", {id: sectionId, class: "task-section task-feedback scroll-target user-surface"},
     el("div", {class: "task-feedback-head"},
       el("span", {class: "task-role-label user-text"},
         el("i", {class: "task-role-dot user-dot", "aria-hidden": "true"}),
         "审核意见"),
       !entries.length && task.feedback_editable
-        ? button("编辑", () => openTaskFeedbackEditor(task, null), "plain task-feedback-edit-btn") : null),
-    legacy ? taskMarkdown(legacy, task) : null,
-    rows.length ? el("ul", {}, rows) : null);
+        ? button("编辑", event => {
+            event.stopPropagation();
+            openInlineFeedbackEditor(task, null, addSlot);
+          }, "plain task-feedback-edit-btn") : null),
+    legacy ? el("div", {}, el("span", {class: "todo-meta"}, "历史交付情况无法确认"), taskMarkdown(legacy, task)) : null,
+    rows.length ? el("ul", {}, rows) : null,
+    addSlot);
 }
 
 function taskBlockCard(text, {title, time = "", actor = "", id = "", task}) {
@@ -1070,28 +1407,180 @@ function taskPlanningFields(fields, open = false) {
 }
 
 function taskRoundDelivery(text) {
-  const sections = {execution: [], outcome: [], acceptance: []};
+  const sections = {execution: [], outcome: [], acceptance: [], userAction: []};
   const labels = {
     "做了什么": "execution", "执行": "execution", "效果": "outcome", "执行结果": "outcome",
     "验证": "outcome", "未完成 / 风险": "outcome", "如何验收": "acceptance",
+    "需要你做": "userAction", "需要我做什么": "userAction",
   };
-  let current = "outcome", fence = "";
+  let current = "outcome", fence = "", fieldIndent = false;
   for (const line of (text || "").split("\n")) {
     const marker = /^ {0,3}(\x60{3,}|~{3,})(.*)$/.exec(line);
-    const field = !fence && /^(?:[-*] |#{3,6} )?(做了什么|执行|效果|执行结果|验证|未完成 \/ 风险|如何验收)[ \t]*(?:[：:][ \t]*(.*)|$)/.exec(line);
+    const field = !fence && /^(?:[-*] |#{3,6} )?(做了什么|执行|效果|执行结果|验证|未完成 \/ 风险|如何验收|需要你做|需要我做什么)[ \t]*(?:[：:][ \t]*(.*)|$)/.exec(line);
     if (field) {
       current = labels[field[1]];
-      if (field[2]) sections[current].push(current === "outcome" ? "- " + field[1] + "：" + field[2] : field[2]);
+      fieldIndent = !field[2] && current !== "outcome";
+      if (current === "outcome") sections[current].push("- " + field[1] + "：" + (field[2] || ""));
+      else if (field[2]) sections[current].push(field[2]);
     } else {
-      sections[current].push(line);
+      // A field's nested list becomes the top-level list in its own subsection.
+      sections[current].push(fieldIndent ? line.replace(/^(?:  |\t)/, "") : line);
     }
     if (marker && !fence) fence = marker[1];
     else if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) fence = "";
   }
-  return Object.fromEntries(Object.entries(sections).map(([key, lines]) => [key, lines.join("\n").trim()]));
+  const delivery = Object.fromEntries(Object.entries(sections).map(([key, lines]) => [key, lines.join("\n").trim()]));
+  delivery.userAction ||= "无";
+  return delivery;
 }
 
-function taskRounds(task, idPrefix = taskDomPrefix(task)) {
+function todoRequestParts(notes) {
+  const original = /^### 用户原话[ \t]*\n+/.exec(notes);
+  const start = original ? original.index + original[0].length : 0;
+  const plan = /^### 规划回应[ \t]*$/gm;
+  const lastSource = [...notes.matchAll(/^### (T\d+-\d+) .*\n+来源：[ \t]*\1[ \t]*$/gm)].at(-1);
+  plan.lastIndex = lastSource ? lastSource.index + lastSource[0].length : start;
+  const end = plan.exec(notes)?.index ?? notes.length;
+  const body = notes.slice(start, end);
+  const sources = [...body.matchAll(/^### (T\d+-\d+) (.*)\n+来源：[ \t]*\1[ \t]*\n*/gm)];
+  const parts = [];
+  if (!sources.length) parts.push({prefix: "", text: body.trim(), suffix: body.slice(body.trimEnd().length)});
+  else {
+    if (sources[0].index) parts.push({prefix: "", text: body.slice(0, sources[0].index).trim(), suffix: "\n\n"});
+    sources.forEach((source, index) => {
+      const rest = body.slice(source.index + source[0].length, sources[index + 1]?.index ?? body.length);
+      const description = /^#### 说明[ \t]*\n+/m.exec(rest);
+      const prefix = source[0] + (description ? rest.slice(0, description.index + description[0].length) : rest);
+      const content = description ? rest.slice(description.index + description[0].length) : "";
+      const nested = /^### 用户原话[ \t]*\n+/m.exec(content);
+      const nestedStart = nested ? nested.index + nested[0].length : 0;
+      const response = /^### 规划回应[ \t]*$/m.exec(content);
+      const request = content.slice(nestedStart, response?.index ?? content.length);
+      parts.push({label: source[2], missingDescription: !description, prefix: prefix + content.slice(0, nestedStart), text: request.trim(),
+        suffix: request.slice(request.trimEnd().length) + (response ? content.slice(response.index) : "")});
+    });
+  }
+  return {parts, prefix: notes.slice(0, start), suffix: notes.slice(end), notes};
+}
+
+function todoRequestBubble(task, editing = null, id = null) {
+  const model = todoRequestParts(editing?.values.notes ?? task.sections["说明"] ?? "");
+  const uploads = editing ? (editing.imageUploads ??= new Set()) : null;
+  if (editing) editing.requestInvalid = false;
+  const area = el("div", {class: "todo-request-content md", contenteditable: editing ? "true" : null,
+    role: editing ? "textbox" : null, "aria-label": "需求说明", "aria-multiline": editing ? "true" : null});
+  const renderText = (text, host) => {
+    let offset = 0;
+    for (const match of text.matchAll(/!\[([^\]]*)\]\(([^\s)]+)\)/g)) {
+      host.append(document.createTextNode(text.slice(offset, match.index)));
+      const img = el("img", {src: imageMarkdownUrl("task", task, match[2]), alt: match[1] || "图片",
+        class: "todo-request-image", contenteditable: "false"});
+      img.dataset.reference = match[0];
+      if (!editing) img.addEventListener("click", event => { event.stopPropagation(); openImageLightbox(img.src, img.alt); });
+      host.append(img);
+      offset = match.index + match[0].length;
+    }
+    if (text.length > offset) host.append(document.createTextNode(text.slice(offset)));
+  };
+  const parts = model.parts.map((part, index) => {
+    const host = el("div", {class: "todo-request-part", "data-request-part": String(index)});
+    if (part.label) {
+      const label = el("span", {class: "todo-request-source", contenteditable: "false", "data-source-label": ""});
+      renderText(part.label, label);
+      host.append(label);
+    }
+    if (editing) renderText(part.text, host);
+    else if (part.text) host.append(taskMarkdown(part.text, task));
+    area.append(host);
+    return host;
+  });
+  function read(node) {
+    if (node.nodeType === Node.TEXT_NODE) return node.data;
+    if (node.nodeType !== Node.ELEMENT_NODE || node.hasAttribute("data-source-label")) return "";
+    if (node.dataset.reference) return node.dataset.reference;
+    if (node.tagName === "BR") return "\n";
+    return [...node.childNodes].map((child, index) =>
+      (index && child.nodeType === Node.ELEMENT_NODE && ["DIV", "P"].includes(child.tagName) ? "\n" : "") + read(child)).join("");
+  }
+  function sync() {
+    if (!editing) return;
+    editing.dirty = true;
+    if (parts.length === 1 && !model.parts[0].label && !area.contains(parts[0])) {
+      const content = [...area.childNodes];
+      parts[0].replaceChildren(...content);
+      area.replaceChildren(parts[0]);
+    }
+    if (parts.some(host => !area.contains(host)) || [...area.childNodes].some((node, index) => node !== parts[index])) {
+      editing.requestInvalid = true;
+      return;
+    }
+    editing.requestInvalid = false;
+    if (model.parts.every((part, i) => read(parts[i]) === part.text)) { editing.values.notes = model.notes; return; }
+    editing.values.notes = model.prefix + model.parts.map((part, i) => {
+      const text = read(parts[i]);
+      return part.prefix + (part.missingDescription && text ? "\n\n#### 说明\n\n" : "") + text + part.suffix;
+    }).join("") + model.suffix;
+  }
+  if (editing) {
+    area.addEventListener("input", sync);
+    // Insert plain clipboard text and image nodes at the selection, without browser HTML.
+    const insert = (node, replaceSelection = true) => {
+      const selection = getSelection();
+      if (!selection.rangeCount || !area.contains(selection.anchorNode)) return false;
+      const range = selection.getRangeAt(0);
+      if (replaceSelection) range.deleteContents();
+      else range.collapse(false);
+      range.insertNode(node);
+      range.setStartAfter(node);
+      range.collapse(true);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      sync();
+      return true;
+    };
+    area.addEventListener("keydown", event => {
+      if (event.key === "Enter" && !event.ctrlKey && !event.metaKey && !event.isComposing) {
+        event.preventDefault(); insert(document.createTextNode("\n"));
+      }
+    });
+    area.addEventListener("paste", async event => {
+      event.preventDefault();
+      const files = [...event.clipboardData.files];
+      if (!files.length) return insert(document.createTextNode(event.clipboardData.getData("text/plain")));
+      for (const file of files) {
+        const pending = el("span", {contenteditable: "false", "data-source-label": ""}, "图片上传中…");
+        if (!insert(pending, false)) return;
+        uploads.add(pending);
+        try {
+          if (file.size > 10 * 1024 * 1024) throw new Error("图片不能超过 10 MB");
+          const path = await uploadImage(file, {kind: "task", projectId: task.project_id, id: task.id});
+          const image = el("img", {src: imageMarkdownUrl("task", task, path), alt: "图片",
+            class: "todo-request-image", contenteditable: "false"});
+          image.dataset.reference = "![图片](" + path + ")";
+          pending.replaceWith(image);
+        } catch (error) {
+          pending.remove();
+          toast(error.message, "error");
+        } finally {
+          uploads.delete(pending);
+          sync();
+        }
+      }
+    });
+  } else if (!model.parts.some(part => part.text || part.label)) {
+    area.replaceChildren(button("点击输入需求说明", () => editTask(task), "plain"));
+  }
+  return el("section", {id, class: "task-section task-user-bubble-wrap scroll-target"},
+    el("div", {class: "task-user-bubble user-surface"},
+      el("div", {class: "task-role-head"}, el("span", {class: "task-user-badge"}, "我 · 需求说明")), area));
+}
+
+function todoRequestRound(task) {
+  return task.rounds?.find(round => round.requirement_changed)?.index
+    ?? task.rounds?.find(round => round.index === 1)?.index;
+}
+
+function taskRounds(task, idPrefix = taskDomPrefix(task), editing = null, feedbackDraft = null, draftAction = null) {
   if (!task.rounds?.length) return {node: null, groups: []};
   const groups = [];
   const subSection = (label, content) => el("div", {class: "task-ai-sub"},
@@ -1106,8 +1595,9 @@ function taskRounds(task, idPrefix = taskDomPrefix(task)) {
     const execText = delivery.execution || (!round.result ? round.execution : "");
     const outcomeText = delivery.outcome;
     const acceptanceText = delivery.acceptance;
-    const hasPlanContent = Boolean(round.goal || round.criteria || round.plan);
-    const hasExecContent = Boolean(execText || outcomeText || acceptanceText);
+    const todo = task.status === "todo";
+    const hasPlanContent = Boolean(((!todo || !isLatest) && (round.goal || round.criteria)) || round.plan);
+    const hasExecContent = Boolean(round.result || execText || outcomeText || acceptanceText);
 
     const divider = el("div", {id: rid, class: "task-round-divider scroll-target"},
       el("span", {class: "task-round-divider-line", "aria-hidden": "true"}),
@@ -1116,22 +1606,118 @@ function taskRounds(task, idPrefix = taskDomPrefix(task)) {
       el("span", {class: "task-round-divider-line", "aria-hidden": "true"}));
 
     const parts = [];
+    const draftFirst = isLatest && feedbackDraft && draftAction === "reject";
+    if (draftFirst) parts.push(el("div", {class: "task-user-bubble-wrap"}, feedbackDraft));
 
-    // User bubble (Blue theme, right-aligned)
-    if (round.request || round.background) {
-      const userId = rid + "-user";
-      const label = round.index === 1 ? "我 · 需求说明" : "我 · 退回意见";
-      navItems.push({id: userId, label: round.index === 1 ? "需求说明" : "退回意见", dot: "user-dot"});
-      const bubble = el("div", {class: "task-user-bubble user-surface"},
-        el("div", {class: "task-role-head"},
-          el("span", {class: "task-user-badge"}, label),
-          round.time ? el("time", {class: "task-role-time user-time task-mono", datetime: round.time, title: round.time},
-            formatTaskStamp(round.time)) : null),
-        round.request ? taskMarkdown(round.request, task) : null,
-        round.background ? el("div", {class: "task-user-extra"},
-          el("span", {class: "task-user-extra-label"}, "补充说明："),
-          taskMarkdown(round.background, task)) : null);
-      parts.push(el("section", {id: userId, class: "task-section task-user-bubble-wrap scroll-target"}, bubble));
+    const roundFeedback = round.feedback_entries || [];
+    const renderFeedbackItem = (entry, fallbackText = "", fallbackTime = "") => {
+      const text = entry ? entry.text : fallbackText;
+      const timeLabel = entry?.prefix ? formatFeedbackPrefix(entry.prefix) : formatTaskStamp(fallbackTime);
+      const contentWrap = el("div", {class: "task-feedback-content"}, taskMarkdown(text, task));
+      const edit = entry && entry.editable ? () => openInlineFeedbackEditor(task, entry, contentWrap) : null;
+      const controls = edit ? el("div", {class: "task-feedback-controls"},
+        button("编辑", event => { event.stopPropagation(); edit(); }, "plain"),
+        button("删除", event => { event.stopPropagation(); deleteTaskFeedback(task, entry, event.currentTarget); }, "plain task-feedback-delete")) : el("span", {class: "todo-meta task-feedback-controls"}, entry?.readonly_reason || "历史交付情况无法确认");
+      const item = el("div", {class: "task-feedback-merged-item"},
+        (timeLabel || controls) ? el("div", {class: "task-feedback-header"},
+          timeLabel ? el("span", {class: "todo-meta task-mono"}, timeLabel) : el("span", {}),
+          controls) : null,
+        contentWrap);
+      if (edit) {
+        contentWrap.addEventListener("dblclick", event => {
+          if (event.target.closest("a, button, .md-image, textarea")) return;
+          event.stopPropagation();
+          edit();
+        });
+        item.addEventListener("contextmenu", event => {
+          event.stopPropagation();
+          showContextMenu(event, [{label: "编辑审核意见", run: edit},
+            {label: "删除审核意见", run: () => deleteTaskFeedback(task, entry)}]);
+        });
+      }
+      return item;
+    };
+
+    if (round.index === 1) {
+      // Round 1 keeps the initial requirement bubble independent
+      if (round.request || round.background || round.request_editable || (todo && todoRequestRound(task) === 1)) {
+        const userId = rid + "-user";
+        navItems.push({id: userId, label: "需求说明", dot: "user-dot"});
+        const requestEntry = {id: "request", text: round.request || "", editable: round.request_editable, readonly_reason: round.request_readonly_reason};
+        const requestContent = renderFeedbackItem(requestEntry);
+        const bubble = el("div", {class: "task-user-bubble user-surface"},
+          el("div", {class: "task-role-head"},
+            el("span", {class: "task-user-badge"}, "我 · 需求说明"),
+            round.time ? el("time", {class: "task-role-time user-time task-mono", datetime: round.time, title: round.time},
+              formatTaskStamp(round.time)) : null),
+          requestContent,
+          round.background && !todo ? el("div", {class: "task-user-extra"},
+            el("span", {class: "task-user-extra-label"}, "补充说明 · 历史交付情况无法确认"),
+            taskMarkdown(round.background, task)) : null);
+        parts.push(el("section", {id: userId, class: "task-section task-user-bubble-wrap scroll-target"}, bubble));
+      }
+      if (roundFeedback.length) {
+        const fbId = rid + "-feedback";
+        navItems.push({id: fbId, label: "审核意见", dot: "user-dot"});
+        parts.push(el("section", {id: fbId, class: "task-section task-round-feedback user-surface scroll-target"},
+          el("div", {class: "task-feedback-head"},
+            el("span", {class: "task-role-label user-text"},
+              el("i", {class: "task-role-dot user-dot", "aria-hidden": "true"}),
+              "审核意见")),
+          el("div", {class: "task-feedback-merged-list"}, roundFeedback.map(e => renderFeedbackItem(e)))));
+      }
+    } else {
+      // Round >= 2: merge initiating return opinion and all feedback entries into ONE unified box & nav item
+      const mergedItems = [];
+      if (round.request_entry) mergedItems.push(renderFeedbackItem(round.request_entry));
+      else if (round.request) mergedItems.push(renderFeedbackItem(null, round.request, round.time));
+      for (const entry of roundFeedback) mergedItems.push(renderFeedbackItem(entry));
+      if (mergedItems.length || (!todo && round.background)) {
+        const userId = rid + "-user";
+        navItems.push({id: userId, label: "审核意见", dot: "user-dot"});
+        const showSingleHeader = mergedItems.length === 1;
+        const singleEntry = showSingleHeader ? (round.request_entry || roundFeedback[0] || null) : null;
+        const bubble = el("div", {class: "task-user-bubble user-surface"},
+          el("div", {class: "task-role-head"},
+            el("span", {class: "task-user-badge"}, "我 · 审核意见"),
+            round.time && !showSingleHeader ? el("time", {class: "task-role-time user-time task-mono", datetime: round.time, title: round.time},
+              formatTaskStamp(round.time)) : null,
+            round.time && showSingleHeader && !singleEntry ? el("time", {class: "task-role-time user-time task-mono", datetime: round.time, title: round.time},
+              formatTaskStamp(round.time)) : null),
+          mergedItems.length ? el("div", {class: "task-feedback-merged-list"}, mergedItems) : null,
+          round.background && !todo ? el("div", {class: "task-user-extra"},
+            el("span", {class: "task-user-extra-label"}, "补充说明 · 历史交付情况无法确认"),
+            taskMarkdown(round.background, task)) : null);
+        parts.push(el("section", {id: userId, class: "task-section task-user-bubble-wrap scroll-target"}, bubble));
+      }
+    }
+
+    if (round.index > 1 && round.requirement_changed) {
+      const requirementId = rid + "-requirement";
+      const currentEditor = todo && editing && todoRequestRound(task) === round.index;
+      if (currentEditor || (round.requirement && round.requirement !== round.request)) {
+        navItems.push({id: requirementId, label: "修改后的需求说明", dot: "user-dot"});
+        parts.push(currentEditor ? todoRequestBubble(task, editing, requirementId) :
+          el("section", {id: requirementId, class: "task-section task-user-bubble-wrap scroll-target"},
+            el("div", {class: "task-user-bubble user-surface"},
+              el("div", {class: "task-role-head"}, el("span", {class: "task-user-badge"}, "我 · 修改后的需求说明"),
+                el("span", {class: "todo-meta"}, "历史交付情况无法确认")),
+              taskMarkdown(round.requirement, task))));
+      }
+    }
+
+    if (isLatest && feedbackDraft && !draftFirst) {
+      parts.push(el("div", {class: "task-user-bubble-wrap"}, feedbackDraft));
+    }
+
+    // Compact inline "添加审核意见" entry inside the latest round
+    if (isLatest && task.feedback_editable && !feedbackDraft) {
+      const addSlot = el("div", {class: "task-round-feedback-slot task-user-bubble-wrap"});
+      const addBtn = button("+ 添加审核意见", event => {
+        event.stopPropagation();
+        openInlineFeedbackEditor(task, null, addSlot, {placeholder: "补充审核意见，支持粘贴/拖入图片…"});
+      }, "plain task-feedback-edit-btn");
+      parts.push(el("div", {class: "task-round-add-feedback"}, addBtn), addSlot);
     }
 
     // Planner card (Neutral gray/white)
@@ -1140,8 +1726,8 @@ function taskRounds(task, idPrefix = taskDomPrefix(task)) {
       navItems.push({id: planId, label: "规划方案", dot: "ai-dot"});
       const subs = [];
       if (round.plan) subs.push(subSection("规划回应", round.plan));
-      if (round.goal) subs.push(subSection("目标", round.goal));
-      if (round.criteria) subs.push(subSection("计划验收标准", round.criteria));
+      if ((!todo || !isLatest) && round.goal) subs.push(subSection("目标", round.goal));
+      if ((!todo || !isLatest) && round.criteria) subs.push(subSection("计划验收标准", round.criteria));
       parts.push(el("section", {id: planId, class: "task-section task-ai-card scroll-target"},
         el("div", {class: "task-ai-head"},
           el("span", {class: "task-role-label"},
@@ -1166,6 +1752,11 @@ function taskRounds(task, idPrefix = taskDomPrefix(task)) {
       const execId = rid + "-exec";
       navItems.push({id: execId, label: "执行与结果", dot: "ai-dot-exec"});
       const subs = [];
+      if (round.result) {
+        const action = subSection("需要我做什么", delivery.userAction);
+        action.classList.add(delivery.userAction === "无" ? "task-user-action-none" : "task-user-action");
+        subs.push(action);
+      }
       if (execText) subs.push(subSection("做了什么", execText));
       if (outcomeText) subs.push(subSection("执行结果", outcomeText));
       if (acceptanceText) subs.push(subSection("如何验收", acceptanceText));
@@ -1218,14 +1809,36 @@ function taskTimeline(task, idPrefix = taskDomPrefix(task)) {
       " · ", entry.title)))) : null;
 }
 
+function singleTaskDispatchItem(task) {
+  const status = columnOf(task);
+  const entry = {kind: "task", item: task};
+  let primaryItem = null;
+  if (typeof buildSchemeADispatchItem === "function") {
+    if (status === "todo") {
+      primaryItem = buildSchemeADispatchItem("planning", "规划任务", [entry], 0, {primary: true});
+    } else if (status === "planning") {
+      primaryItem = buildSchemeADispatchItem("planning", "再次规划", [entry], 0, {primary: true});
+    } else if (status === "draft" && !task.waiting_on?.length) {
+      primaryItem = buildSchemeADispatchItem("execution", "批准并执行", [entry], 0, {approveFirst: true, primary: true});
+    } else if (status === "approved" && !task.waiting_on?.length) {
+      primaryItem = buildSchemeADispatchItem("execution", "执行任务", [entry], 0, {primary: true});
+    } else if (status === "queued" && !task.waiting_on?.length) {
+      primaryItem = buildSchemeADispatchItem("execution", "再次派发执行", [entry], 0, {primary: true});
+    } else if (status === "blocked" && !task.waiting_on?.length) {
+      primaryItem = buildSchemeADispatchItem("execution", "恢复并继续执行", [entry], 0, {approveFirst: true, primary: true});
+    }
+  }
+  return primaryItem;
+}
+
 function splitTaskActions(task) {
-  const all = taskNextActions(task);
+  const all = taskNextActions(task).filter(item => !["plan", "repeatPlan", "execute", "repeat", "approveCopy"].includes(item.name));
   const danger = all.filter(item => item.kind === "danger");
   const nonDanger = all.filter(item => item.kind !== "danger");
   const preferredByStatus = {
-    blocked: ["approve", "approveCopy", "reject", "edit"],
-    draft: ["approve", "approveCopy", "reject", "edit"],
-    todo: ["unreject", "plan", "edit", "approve"],
+    blocked: ["approve", "reject", "edit"],
+    draft: ["approve", "reject", "edit"],
+    todo: ["unreject", "edit", "approve"],
   };
   const preferred = preferredByStatus[task.status];
   let primary, secondary;
@@ -1253,7 +1866,7 @@ function makeTaskActionButton(task, item, extraClass = "") {
 function jumpToTaskSection(panel, id) {
   const target = panel.querySelector("#" + CSS.escape(id));
   if (!target) return;
-  target.scrollIntoView({behavior: "smooth", block: "start"});
+  target.scrollIntoView({behavior: "instant", block: "start"});
   target.classList.remove("flash-highlight");
   void target.offsetWidth;
   target.classList.add("flash-highlight");
@@ -1273,7 +1886,7 @@ function renderTaskNav(groups, panel) {
   })));
   const desktopGroups = groups.map(g => el("div", {class: "task-toc-group"},
     g.title ? (g.titleId
-      ? el("button", {type: "button", class: "task-toc-group-label task-toc-group-btn",
+      ? el("button", {type: "button", class: "task-toc-group-label task-toc-group-btn", "data-nav-target": g.titleId,
         onclick: event => { event.stopPropagation(); jumpToTaskSection(panel, g.titleId); }}, g.title)
       : el("div", {class: "task-toc-group-label"}, g.title)) : null,
     el("div", {class: "task-toc-items"}, g.items.map((it, i) =>
@@ -1300,23 +1913,84 @@ function renderTaskNav(groups, panel) {
 }
 
 function attachTaskScrollSpy(panel) {
-  if (panel._tocObserver) {
-    panel._tocObserver.disconnect();
-    panel._tocObserver = null;
-  }
-  const setup = () => {
-    if (!panel.isConnected || typeof IntersectionObserver === "undefined") return;
-    const targets = panel.querySelectorAll(".task-main-content section[id]");
-    if (!targets.length) return;
-    const observer = new IntersectionObserver(entries => {
-      const visible = entries.filter(e => e.isIntersecting)
-        .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
-      if (visible.length) setActiveTaskNav(panel, visible[0].target.id);
-    }, {rootMargin: "-18% 0px -65% 0px", threshold: 0.01});
-    targets.forEach(t => observer.observe(t));
-    panel._tocObserver = observer;
-  };
-  queueMicrotask(setup);
+  queueMicrotask(() => {
+    if (!panel.isConnected) return;
+    const head = panel.querySelector(".task-sticky-head");
+    const mobileBar = panel.querySelector(".task-mobile-toc");
+    const masthead = document.querySelector(".masthead");
+    const heading = document.querySelector(".page-heading");
+    const targets = [...panel.querySelectorAll(".task-main-content .scroll-target[id]")]
+      .filter(target => panel.querySelector('[data-nav-target="' + CSS.escape(target.id) + '"]'));
+    const scrollRoot = () => {
+      for (let node = panel.parentElement; node && node !== document.body; node = node.parentElement) {
+        if (/auto|scroll|hidden/.test(getComputedStyle(node).overflowY)) return node;
+      }
+      return document.scrollingElement;
+    };
+    let frame = 0;
+    const update = () => {
+      frame = 0;
+      if (!panel.isConnected) return;
+      const root = scrollRoot();
+      const page = root === document.scrollingElement;
+      const rootTop = page ? 0 : root.getBoundingClientRect().top + root.clientTop;
+      const mastHeight = masthead?.getBoundingClientRect().height || 0;
+      document.documentElement.style.setProperty("--masthead-height", mastHeight + "px");
+      let offset = 0;
+      if (page) {
+        offset = mastHeight;
+        if (heading && getComputedStyle(heading).position === "sticky") {
+          offset += heading.getBoundingClientRect().height;
+        }
+      }
+      const headHeight = head.getBoundingClientRect().height;
+      const mobileHeight = mobileBar?.getBoundingClientRect().height || 0;
+      panel.style.setProperty("--td-sticky-top", offset + "px");
+      panel.style.setProperty("--td-head-h", headHeight + "px");
+      panel.style.setProperty("--td-mobile-nav-h", mobileHeight + "px");
+      panel.style.setProperty("--td-scroll-height", (page ? innerHeight : root.clientHeight) + "px");
+      const line = rootTop + offset + headHeight + mobileHeight + 14;
+      let current = targets[0];
+      for (const target of targets) {
+        if (target.getBoundingClientRect().top <= line) current = target;
+        else break;
+      }
+      if (targets.length && root.scrollTop + root.clientHeight >= root.scrollHeight - 2) {
+        current = targets[targets.length - 1];
+      }
+      if (current) {
+        setActiveTaskNav(panel, current.id);
+        for (const btn of panel.querySelectorAll('[data-nav-target="' + CSS.escape(current.id) + '"]')) {
+          const nav = btn.closest(".task-nav-inner, .task-mobile-toc");
+          if (!nav || !nav.clientHeight) continue;
+          const bounds = nav.getBoundingClientRect();
+          const rect = btn.getBoundingClientRect();
+          if (rect.top < bounds.top) nav.scrollTop += rect.top - bounds.top;
+          else if (rect.bottom > bounds.bottom) nav.scrollTop += rect.bottom - bounds.bottom;
+          if (rect.left < bounds.left) nav.scrollLeft += rect.left - bounds.left;
+          else if (rect.right > bounds.right) nav.scrollLeft += rect.right - bounds.right;
+        }
+      }
+    };
+    const schedule = () => {
+      if (!frame) frame = requestAnimationFrame(update);
+    };
+    const resize = new ResizeObserver(schedule);
+    [head, mobileBar, masthead, heading, scrollRoot(), panel].filter(Boolean)
+      .forEach(node => resize.observe(node));
+    const removal = new MutationObserver(() => {
+      if (panel.isConnected) return;
+      resize.disconnect();
+      removal.disconnect();
+      document.removeEventListener("scroll", schedule, true);
+      window.removeEventListener("resize", schedule);
+      cancelAnimationFrame(frame);
+    });
+    removal.observe(document.body, {childList: true, subtree: true});
+    document.addEventListener("scroll", schedule, {capture: true, passive: true});
+    window.addEventListener("resize", schedule);
+    update();
+  });
 }
 
 function taskPanel(task, redraw, {withTitle = false} = {}) {
@@ -1326,7 +2000,9 @@ function taskPanel(task, redraw, {withTitle = false} = {}) {
   const idPrefix = taskDomPrefix(task);
   const uploads = editMode ? (editing.imageUploads ??= new Set()) : null;
 
-  // Edit mode & feedback-input mode preserve single-column form interaction
+  let activeActions = null;
+  let activeSections = [];
+  let dismissFeedback;
   if (active) {
     const heading = withTitle ? el("header", {class: "task-panel-head"}, taskPill(task.status),
       task.archived ? taskPill("archived") : null,
@@ -1343,7 +2019,7 @@ function taskPanel(task, redraw, {withTitle = false} = {}) {
     const core = new Map([["目标", "goal"], ["完成标准", "criteria"], ["说明", "notes"]]);
     const shown = [...[...core.keys()].map(name => [name, task.sections[name] || ""]),
       ...Object.entries(task.sections).filter(([name, text]) => text && !["执行总结", "阻塞", "执行记录", "审核意见"].includes(name) && !core.has(name))];
-    const sections = editMode ? shown.map(([name, text]) => {
+    const sections = editMode && !simpleEdit ? shown.map(([name, text]) => {
       const content = editMode && core.has(name)
         ? editorInput(core.get(name), {class: "task-section-input", "aria-label": name}, true)
         : text ? taskMarkdown(text, task) : el("p", {class: "task-empty"}, task.editable ? "未填写，双击这里或点「编辑」补充" : "未填写");
@@ -1357,10 +2033,8 @@ function taskPanel(task, redraw, {withTitle = false} = {}) {
       return el("section", {class: "task-section"}, el("h3", {}, name === "说明" ? "描述" : name),
         content, editMode && name === "说明" ? el("small", {}, "可用三级标题「用户原话」「规划回应」区分内容。") : null);
     }) : [];
-    const body = simpleEdit ? [sections[2], taskPlanningFields([sections[0], sections[1], depends],
-      Boolean(editing.values.goal || editing.values.criteria || editing.values.depends)), ...sections.slice(3)] :
-      [sections[2], ...sections.slice(0, 2), ...sections.slice(3)];
-    const dismissFeedback = () => {
+    activeSections = sections;
+    dismissFeedback = () => {
       Object.assign(editing, {feedback: null, dirty: false});
       editing.values.feedback = "";
       redraw();
@@ -1391,12 +2065,16 @@ function taskPanel(task, redraw, {withTitle = false} = {}) {
           returnToast(task.id + (name === "reject" ? " 已回到待规划" : " 已回到待确认"), [{...task, ...saved}]);
         });
       }, "primary", {"data-save": "", title: saveHint("确认" + label)});
-      actions = [field(name === "reject" ? "退回意见（可选）" : "重新打开意见", text), el("div", {class: "form-actions"},
-        button("取消" + label, dismissFeedback, "outline", {"data-cancel": ""}),
-        confirm)];
+      actions = el("div", {class: "task-user-bubble user-surface task-feedback-draft"},
+        el("div", {class: "task-role-head"}, el("span", {class: "task-user-badge"}, "我 · " + (name === "reject" ? "退回意见" : "重新打开意见"))),
+        el("div", {class: "task-feedback-field"},
+          el("div", {class: "form-actions editor-actions"},
+          button("取消" + label, dismissFeedback, "outline", {"data-cancel": ""}),
+          confirm), text));
     } else {
       const save = button("保存", event => action(event.currentTarget, async () => {
         if (uploads.size) return toast("请等图片上传完成后再保存", "warning");
+        if (editing.requestInvalid) return toast("请保留合并需求的来源分隔，或取消后重新编辑", "warning");
         const {title, goal, criteria, notes, depends} = wb.editing.values;
         const saved = await api("/tasks/edit", "POST", {project_id: task.project_id, task_id: task.id, title, goal, criteria, notes, depends});
         await showSavedBoardItem(taskEditorValues(saved));
@@ -1404,23 +2082,12 @@ function taskPanel(task, redraw, {withTitle = false} = {}) {
       actions = el("div", {class: "form-actions task-panel-actions"},
         button("取消", () => leaveEditMode(), "outline", {"data-cancel": ""}), save);
     }
-    const panel = el("div", {class: "board-editor task-panel editing", "data-editor": "", tabindex: "-1"},
-      heading, actions, meta, editMode ? body : taskRounds(task, idPrefix).node,
-      el("p", {class: "open-path"}, task.file));
-    panel.addEventListener("keydown", async event => {
-      if (event.key !== "Escape" || event.isComposing) return;
-      event.preventDefault();
-      event.stopPropagation();
-      if (!editing.feedback) return closeEditor();
-      if (!editing.dirty || await confirmDiscard()) dismissFeedback();
-    });
-    panel.addEventListener("contextmenu", event => event.stopPropagation());
-    panel.addEventListener("dblclick", event => event.stopPropagation());
-    return panel;
+    activeActions = actions;
   }
 
   // View mode: Scheme C (Compact sticky header, full-height sticky left nav, 3-tone role cards, zero collapse)
   const {primary, secondary, danger} = splitTaskActions(task);
+  const dispatch = singleTaskDispatchItem(task);
   const repository = reviewRepositoryAction(task);
   const calendarActions = task.status === "done" ? calendarRecordMenu(calendarSourceKey(task, "task")) : [];
   const moreMenuItems = [
@@ -1440,25 +2107,43 @@ function taskPanel(task, redraw, {withTitle = false} = {}) {
     showContextMenu({clientX: rect.left, clientY: rect.bottom + 4, preventDefault() {}}, moreMenuItems);
   }, "task-btn-xs outline task-more-btn", {"aria-haspopup": "menu"}) : null;
 
+  const stickyTop = el("div", {class: "task-sticky-top", title: "点击收起，右键打开任务菜单"},
+    el("div", {class: "task-sticky-title-group"},
+      taskPill(displayedTaskStatus(task)),
+      task.archived ? taskPill("archived") : null,
+      editMode ? inlineTitleInput("任务标题") : el("h3", {class: "task-sticky-title"}, task.title),
+      el("span", {class: "task-number-group task-sticky-id"}, taskNumber(task, true))),
+    el("div", {class: "task-sticky-right"},
+      el("span", {class: "task-sticky-hint muted"}, "点击收起 · 右键菜单"),
+      button("收起", event => { event.stopPropagation(); closeEditor(); }, "task-btn-xs outline task-close-btn",
+        {"data-cancel": "", title: "也可以再次单击或按 Esc"}),
+      ...(!active ? danger.map(item => makeTaskActionButton(task, item)) : [])));
+  stickyTop.addEventListener("click", event => {
+    if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    if (event.target.closest("button, a, input, select, textarea, .task-number, .task-number-group")) return;
+    const selection = getSelection();
+    if (selection && !selection.isCollapsed && selection.toString().trim()) return;
+    event.stopPropagation();
+    closeEditor();
+  });
   const stickyHead = el("header", {class: "task-sticky-head", title: "右键打开任务菜单"},
-    el("div", {class: "task-sticky-top"},
-      el("div", {class: "task-sticky-title-group"},
-        taskPill(task.status),
-        task.archived ? taskPill("archived") : null,
-        el("h3", {class: "task-sticky-title"}, task.title),
-        el("span", {class: "task-number-group task-sticky-id"}, taskNumber(task, true))),
-      el("div", {class: "task-sticky-right"},
-        el("span", {class: "task-sticky-hint muted"}, "右键标题栏可打开菜单"),
-        button("收起", event => { event.stopPropagation(); closeEditor(); }, "task-btn-xs outline task-close-btn",
-          {"data-cancel": "", title: "也可以再次单击或按 Esc"}),
-        ...danger.map(item => makeTaskActionButton(task, item)))),
-    el("div", {class: "form-actions task-panel-actions task-sticky-actions"},
+    stickyTop,
+    active ? (editMode ? activeActions : null) : el("div", {class: "form-actions task-panel-actions task-sticky-actions"},
       task.status === "in-progress" ? el("span", {class: "task-status-note muted"}, "AI 正在处理") : null,
       task.review_delivery && task.status === "review" && !task.archived
         ? el("span", {class: "task-status-note task-mono muted"}, "交付：" + task.review_delivery.branch + "@" + task.review_delivery.commit) : null,
       repository ? button(repository.label, event => { event.stopPropagation(); repository.run(event.currentTarget); },
         "task-btn-xs outline", {title: repository.title}) : null,
-      ...primary.map(item => makeTaskActionButton(task, item)),
+      dispatch ? button(dispatch.label + " · " + dispatch.badge, event => {
+        event.stopPropagation(); dispatch.run();
+      }, "task-btn-xs primary") : null,
+      dispatch ? button("▾", async event => {
+        event.stopPropagation();
+        const rect = event.currentTarget.getBoundingClientRect();
+        const choices = await dispatch.children();
+        showContextMenu({clientX: rect.left, clientY: rect.bottom, preventDefault() {}}, choices);
+      }, "task-btn-xs outline", {"aria-label": "切换派发方式", "aria-haspopup": "menu"}) : null,
+      ...primary.map(item => makeTaskActionButton(task, dispatch ? {...item, kind: "normal"} : item)),
       moreBtn));
   stickyHead.addEventListener("contextmenu", event => {
     if (event.target.closest(".task-number")) return;
@@ -1466,17 +2151,18 @@ function taskPanel(task, redraw, {withTitle = false} = {}) {
     taskMenu(event, task);
   });
 
-  // Top-pinned feedback & current block
-  const feedbackNode = taskFeedbackSection(task, idPrefix);
+  // Top-pinned feedback only when unparsed legacy text exists or there are no rounds
+  const hasRounds = Boolean(task.rounds?.length);
+  const feedbackNode = (!hasRounds || task.feedback_unparsed) ? taskFeedbackSection(task, idPrefix) : null;
   const blockNode = taskPinnedBlockSection(task, idPrefix);
-  const roundsResult = taskRounds(task, idPrefix);
+  const roundsResult = taskRounds(task, idPrefix, editMode ? editing : null, editing.feedback ? activeActions : null, editing.feedback?.name);
   const timelineNode = taskTimeline(task, idPrefix);
   const recordText = task.sections["执行记录"];
   const recordNode = recordText ? el("section", {id: idPrefix + "-records", class: "task-section task-execution-record task-appendix-card scroll-target"},
     el("h3", {class: "task-appendix-title"}, "执行记录"),
     taskMarkdown(recordText, task),
-    el("p", {class: "open-path task-mono"}, task.file))
-    : el("p", {class: "open-path task-mono"}, task.file);
+    taskFilePath(task, "open-path task-mono"))
+    : taskFilePath(task, "open-path task-mono");
 
   const appendixItems = [];
   if (timelineNode) appendixItems.push({id: idPrefix + "-timeline", label: "状态操作", dot: "ai-dot"});
@@ -1496,7 +2182,9 @@ function taskPanel(task, redraw, {withTitle = false} = {}) {
     withTitle ? el("span", {}, task.project_name) : null,
     task.author ? el("span", {}, "规划：", el("strong", {}, task.author)) : null,
     task.executor ? el("span", {}, "执行：", el("strong", {}, task.executor)) : null,
-    task.depends ? el("span", {}, "依赖：", el("strong", {}, task.depends)) : null,
+    editMode && task.status !== "todo" ? el("label", {class: "task-depends-input"}, "依赖", editorInput("depends", {"aria-label": "依赖"})) :
+    task.status !== "todo" && task.depends ? el("span", {}, "依赖：", el("strong", {}, task.depends)) : null,
+    scheduleMeta,
     taskDispatchMarker(task) ? el("span", {class: "muted"}, taskDispatchMarker(task)) : null,
     task.created ? el("span", {class: "task-meta-created task-mono muted"}, "创建于 " + formatTaskStamp(task.created)) : null);
 
@@ -1508,12 +2196,15 @@ function taskPanel(task, redraw, {withTitle = false} = {}) {
     timelineNode,
     recordNode);
 
-  const panel = el("div", {class: "board-editor task-panel task-panel-v2" + (withTitle ? " task-panel-standalone" : ""), tabindex: "-1"});
+  const panel = el("div", {class: "board-editor task-panel task-panel-v2" + (active ? " editing" : "") + (withTitle ? " task-panel-standalone" : ""), "data-editor": active ? "" : null, tabindex: "-1"});
   const {rail, mobileBar} = renderTaskNav(navGroups, panel);
 
   const mainContent = el("div", {class: "task-main-content"},
+    editing.feedback && !hasRounds ? el("div", {class: "task-user-bubble-wrap"}, activeActions) : null,
+    editMode && activeSections.length ? el("section", {class: "task-ai-card"}, el("div", {class: "task-ai-head"}, "编辑规划方案"), el("div", {class: "task-ai-body"}, activeSections)) : null,
     feedbackNode,
     blockNode,
+    task.status === "todo" && !task.rounds?.length ? todoRequestBubble(task, editMode ? editing : null) : null,
     roundsResult.node,
     appendixWrap);
 
@@ -1525,10 +2216,13 @@ function taskPanel(task, redraw, {withTitle = false} = {}) {
     if (event.key !== "Escape" || event.isComposing) return;
     event.preventDefault();
     event.stopPropagation();
-    closeEditor();
+    if (editing.feedback) {
+      if (!editing.dirty) dismissFeedback();
+      else confirmDiscard().then(ok => { if (ok) dismissFeedback(); });
+    } else closeEditor();
   });
   panel.addEventListener("contextmenu", event => event.stopPropagation());
-  if (task.editable && !task.archived) editOnDouble(panel, () => editTask(task));
+  if (!active && task.editable && !task.archived && !taskActiveSchedule(task)) editOnDouble(panel, () => editTask(task));
   else panel.addEventListener("dblclick", event => event.stopPropagation());
   attachTaskScrollSpy(panel);
   return panel;
@@ -1738,7 +2432,7 @@ function boardTitleMenu(selected) {
   ];
 }
 function taskMenu(event, task) {
-  if (view === "board" || view === "home") {
+  if ((view === "board" || view === "home") && !event.target.closest(".task-sticky-head")) {
     pickContextRow(event.target.closest(".task-card, .task-row"));
     const selected = selectedBoardTitles();
     if (selected.length > 1) return showBoardBatchMenu(event, selected);
@@ -2031,6 +2725,96 @@ function currentTaskSelection() {
     .map(row => row.boardItem.kind === "task" ? row.boardItem.item : null)
     .filter(Boolean);
 }
+const CLI_SILENT_THRESHOLD_MS = 5 * 60 * 1000;
+const cliAgentNames = {codex: "Codex", antigravity: "Antigravity", claude: "Claude"};
+const cliBadgePreferenceKey = "wb-board-cli-badge";
+const cliBadgeModes = {agent: "仅 Agent", both: "Agent 和模型", model: "仅模型"};
+
+function cliBadgeMode() {
+  const value = readStored(cliBadgePreferenceKey, "agent");
+  return typeof value === "string" && Object.hasOwn(cliBadgeModes, value) ? value : "agent";
+}
+
+function cliBadgeIdentity(agentName, model, mode = cliBadgeMode(), fallback = "CLI 默认", effort = "") {
+  const strength = String(effort || "").trim();
+  const modelName = (String(model || "").trim() || fallback) + (strength ? ` (${strength})` : "");
+  if (!agentName) return mode === "agent" ? "" : modelName;
+  if (mode === "both") return `${agentName} · ${modelName}`;
+  if (mode === "model") return modelName;
+  return agentName;
+}
+
+// Active (running) workbench-managed CLI run that currently owns this task, if any.
+function activeCLIRunForTask(task) {
+  if (typeof agentStatsData === "undefined" || !agentStatsData || !task) return null;
+  const taskId = String(task.id || "");
+  if (!taskId) return null;
+  const normalizePath = value => String(value || "").replace(/[\\/]+$/, "").replaceAll("/", "\\").toLowerCase();
+  const projectPath = (typeof tk !== "undefined" && tk.projects?.find(item => item.id === task.project_id)?.path)
+    || (typeof wb !== "undefined" && wb.projects?.find(item => item.id === task.project_id)?.path) || "";
+  const pathKey = normalizePath(projectPath);
+  for (const agent of agentStatsData.agents || []) {
+    for (const run of agent.active_runs || []) {
+      if (run.result !== "running") continue;
+      if (run.stage && task.status && !(
+        run.stage === "planning" ? task.status === "planning" : ["queued", "in-progress"].includes(task.status)
+      )) continue;
+      if (!(run.tasks || []).map(String).includes(taskId)) continue;
+      if (run.dispatches && task.dispatched) {
+        const dispatched = JSON.parse(run.dispatches)[taskId];
+        if (dispatched && dispatched !== task.dispatched) continue;
+      }
+      const runPath = normalizePath(run.cwd);
+      if ((task.project_id && run.project === task.project_id) || (pathKey && runPath && runPath === pathKey)) {
+        return {agent, run};
+      }
+    }
+  }
+  return null;
+}
+
+function formatCLIOutputAge(ms) {
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  if (seconds < 60) return seconds + " 秒";
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return minutes + " 分钟";
+  return Math.floor(minutes / 60) + " 小时" + (minutes % 60 ? " " + minutes % 60 + " 分钟" : "");
+}
+
+function activeCLIRunBadge(task) {
+  const found = activeCLIRunForTask(task);
+  if (!found) return null;
+  const {agent, run} = found;
+  const agentName = agent?.name || (typeof agentStatsData !== "undefined" &&
+    agentStatsData.agents?.find(item => item.id === run.agent)?.name) || cliAgentNames[run.agent] || run.agent || "CLI";
+  const identity = cliBadgeIdentity(agentName, run.model, cliBadgeMode(), "CLI 默认", run.effort);
+  const fullIdentity = cliBadgeIdentity(agentName, run.model, "both", "CLI 默认", run.effort);
+  const lastAt = Date.parse(run.last_output_at || run.started || "");
+  const ageMs = Number.isFinite(lastAt) ? Math.max(0, Date.now() - lastAt) : 0;
+  const quiet = ageMs >= CLI_SILENT_THRESHOLD_MS;
+  const minutes = Math.max(1, Math.floor(ageMs / 60000));
+  const title = quiet
+    ? `${fullIdentity} 进程仍在运行但已 ${minutes} 分钟无新输出，点击查看日志或手动中止`
+    : `${fullIdentity} 进程运行中 · 最近输出于 ${formatCLIOutputAge(ageMs)}前 · 点击查看实时日志`;
+  const label = quiet
+    ? (cliBadgeMode() === "agent" ? "" : identity + " ") + "CLI 静默 " + (minutes < 60 ? minutes + "m" : Math.floor(minutes / 60) + "h" + (minutes % 60 ? " " + minutes % 60 + "m" : ""))
+    : identity + " 运行中";
+  return el("button", {
+    type: "button",
+    class: "task-dispatch-mark is-cli" + (quiet ? " is-quiet" : ""),
+    title,
+    "aria-label": title,
+    "data-run": run.id,
+    "data-agent": run.agent,
+    "data-output-age": String(Math.floor(ageMs / 1000)),
+    onclick: event => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (typeof openCLIRuns === "function") openCLIRuns(run.agent, run.id);
+    },
+  }, label);
+}
+
 function taskDispatchMarker(task) {
   if (task.status === "in-progress" && task.updated && Date.now() - Date.parse(task.updated) > 7200000) {
     return el("span", {class: "task-dispatch-mark overdue", title: "超过 2 小时未更新，可中止并重新派发。请先确认执行者已经停止"},
@@ -2082,16 +2866,18 @@ async function promptResult(title, prompt, target, summary = "", dispatched, tas
       title + "已复制" + count + "，粘贴到 AI 即可") + summary;
     const warning = waiting.length ? "。其中 " + waiting.length + " 个任务依赖未满足，执行者会跳过" : "";
     toast(message + warning, waiting.length ? "warning" : "success", button(waiting.length ? "查看" : "查看提示词", show, "toast-action"), 4000);
+    return true;
   };
-  await copy();
+  return copy();
 }
 async function showTaskPrompt(mode, tasks, projects = [], summary = "") {
   const config = taskPromptOptions[mode];
   const body = mode === "planner" ? {project_ids: projects} : {};
   if (tasks.length || projects.length) body.tasks = tasks.map(taskRef);
   const result = await api("/prompts/" + mode, "POST", body);
-  await promptResult(config.title, result.prompt, config.target, summary, result.dispatched_count || 0, result.tasks || [],
+  const copied = await promptResult(config.title, result.prompt, config.target, summary, result.dispatched_count || 0, result.tasks || [],
     () => showTaskPrompt(mode, result.tasks || tasks, projects, summary));
+  if (copied && tasks.length === 1 && !tasks[0].waiting_on?.length) collapseDispatchedTask(tasks[0]);
   if (result.tasks?.length) upsertLocalTasks(result.tasks);
   else scheduleTaskRefresh();
 }
@@ -2236,7 +3022,7 @@ async function openNewTask(projectId = "", todo = null, editing = null) {
       Boolean(goal.value || criteria.value || depends.value)),
     editing ? null : notice("保存后在详情中粘贴图片。"),
     notice("任务会写入项目目录下的 .workbench/tasks/，供 AI App 中的 Agent 读取。"),
-    el("div", {class: "form-actions"}, button("取消", () => $("dialog").close()), save));
+    el("div", {class: "form-actions editor-actions"}, button("取消", () => $("dialog").close()), save));
 }
 
 function bindTasks() {

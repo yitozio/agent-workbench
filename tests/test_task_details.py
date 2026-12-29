@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from workbench.tasks import change_status, create_task, edit_task, planner_prompt, read_task
+from workbench.tasks import change_status, create_task, edit_task, executor_prompt, planner_prompt, read_task
 
 
 def test_task_notes_round_trip_through_edit_and_return(tmp_path):
@@ -26,3 +26,19 @@ def test_task_notes_round_trip_through_edit_and_return(tmp_path):
     assert "assets/record.png" in updated["sections"]["执行记录"]
     prompt = planner_prompt([], [{**updated, "project_path": project["path"], "project_name": project["name"]}])
     assert "用户原话" in prompt and "规划回应" in prompt
+    assert "**保存后保留筛选条件。**" in prompt
+
+
+def test_new_and_returned_planning_and_execution_have_summary_examples(tmp_path):
+    project = {"path": str(tmp_path), "id": "fixture", "name": "示例"}
+    task = {**create_task(project, "标题", status="todo"),
+            "project_path": project["path"], "project_name": project["name"]}
+    for mode in ("gui", "cli"):
+        for candidate in (task, {**task, "returned_from": "review"}):
+            prompt = planner_prompt([], [candidate], mode=mode)
+            assert "每点以加粗的完整总结句开头" in prompt
+            assert "**保存后保留筛选条件。**" in prompt
+        execution = executor_prompt([{**task, "status": "queued"}], mode=mode)
+        assert "每点首句加粗" in execution
+        assert "**初始页面显示默认条件。**" in execution
+        assert "initial.png" in execution and "saved.png" in execution

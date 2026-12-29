@@ -53,8 +53,8 @@ from workbench.review_launch import ReviewLaunch, ReviewSettings, read_settings 
 from workbench.tasks import STATUSES as TASK_STATUSES, TRANSITIONS, clear_stale_agent_lock, project_agent_lock
 from workbench.folder import read_todos
 from workbench.tasks import (
-    change_status, create_task, edit_feedback, edit_task, editable_task_path, executor_prompt, list_tasks, merge_tasks, move_task_to_todo,
-    planner_prompt, read_task, remove_task_dependencies, resolve_task_path, require_feedback_editable, task_dir, task_fields_from_todo, task_path, write_atomic,
+    CLI_COMPLETION, reconcile_cli_cards, change_status, set_field, append_section, create_task, edit_feedback, edit_task, record_task_delivery, editable_task_path, executor_prompt, list_tasks, merge_tasks, move_task_to_todo,
+    dependency_ids, order_execution_batch, planner_prompt, read_task, remove_task_dependencies, resolve_task_path, require_feedback_editable, task_dir, task_fields_from_todo, task_path, write_atomic,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -505,6 +505,7 @@ class TaskPath(TaskRef):
 
 class TaskFeedback(TaskRef):
     entry_id: str | None = None
+    version: str | None = None
     text: str
 
 
@@ -1961,6 +1962,12 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
         open_folder(directory, "code")
         return {"ok": True}
 
+    @app.post("/api/tasks/resolve-path")
+    def resolve_displayed_task_path(body: TaskPath):
+        project = project_of(body.project_id)
+        task = read_task(task_path(project, body.task_id))
+        return {"path": str(resolve_task_path(project, task, body.path, body.base))}
+
     @app.post("/api/tasks/open-path")
     def open_task_path(body: TaskPath):
         project = project_of(body.project_id)
@@ -1982,7 +1989,9 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
         with TASK_CHANGES:
             if feedback_action == "edit":
                 task = read_task(task_path(project, task_id))
-                require_feedback_editable(task)
+                if not (task and (any(entry["editable"] for entry in task["feedback_entries"])
+                                  or any(r.get("request_editable") for r in task["rounds"]))):
+                    require_feedback_editable(task)
             elif feedback_action:
                 if feedback_action not in {"reject", "reopen"}:
                     raise ValueError("未知的图片审核操作")
@@ -1991,7 +2000,7 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
                     raise ValueError("任务当前状态不能为此操作添加图片")
             else:
                 task = read_task(editable_task_path(project, task_id))
-            if task["archived"]:
+            if task["archived"] and feedback_action != "edit":
                 raise ValueError("已归档任务不能添加图片")
             relative, _ = write_attachment(project, "task", task_id, data, extension)
         return {"path": relative}
@@ -2018,8 +2027,32 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
     @app.put("/api/tasks/feedback")
     def task_feedback(body: TaskFeedback):
         project = project_of(body.project_id)
-        with TASK_CHANGES:
-            return edit_feedback(project, body.task_id, body.entry_id, body.text)
+        with lock, TASK_CHANGES:
+            path = task_path(project, body.task_id)
+            original = path.read_bytes()
+            before = read_task(path)
+            old_snapshot = [before.get("status"), before.get("updated"), before.get("dispatched"),
+                            hashlib.sha256(original).hexdigest()]
+            rows = schedules.read()
+            reservations = [row for row in rows if row["status"] in {"pending", "missed"}
+                            and row["dispatch"]["project_id"] == body.project_id
+                            and body.task_id in row["dispatch"]["tasks"]
+                            and (snapshot := row["snapshots"].get(body.task_id))
+                            and snapshot == old_snapshot[:len(snapshot)]]
+            saved = edit_feedback(project, body.task_id, body.entry_id, body.text, body.version)
+            if reservations:
+                updated = path.read_bytes()
+                snapshot = [saved.get("status"), saved.get("updated"), saved.get("dispatched"),
+                            hashlib.sha256(updated).hexdigest()]
+                for row in reservations:
+                    row["snapshots"][body.task_id] = snapshot
+                try:
+                    schedules.save(rows)
+                except OSError:
+                    if path.read_bytes() == updated:
+                        write_atomic(path, original.decode("utf-8"))
+                    raise
+            return saved
 
     @app.post("/api/tasks/edit")
     def task_edit(body: TaskEdit):
@@ -2056,14 +2089,17 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
             if not tasks and not extra:
                 raise ValueError("没有待规划的任务。先在看板把待办「转为任务」，或勾选要讨论的项目")
             changed = []
+            planning_count = 0
             try:
                 for entry in tasks:
-                    if not mutate or entry["status"] != "todo":
+                    if not mutate:
                         continue
                     project = project_of(entry["project_id"])
                     path = task_path(project, entry["id"])
                     original = path.read_text(encoding="utf-8-sig")
-                    result = change_status(project, entry["id"], "plan")
+                    planning_count += entry["status"] == "todo"
+                    result = (change_status(project, entry["id"], "plan") if entry["status"] == "todo"
+                              else record_task_delivery(path))
                     changed.append((path, original))
                     entry.update(result)
                 prompt = planner_prompt(extra, tasks)
@@ -2071,7 +2107,7 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
                 for path, original in reversed(changed):
                     write_atomic(path, original)
                 raise
-            return {"prompt": prompt, "tasks": tasks, "planning_count": len(changed)}
+            return {"prompt": prompt, "tasks": tasks, "planning_count": planning_count}
 
     @app.post("/api/prompts/executor")
     def get_executor_prompt(body: ExecutorPrompt):
@@ -2100,12 +2136,15 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
                 entry = {**task, "project_id": project["id"], "project_name": project["name"],
                          "project_path": project["path"]}
                 tasks.append(entry)
-                if mutate and task["status"] == "approved":
+                if mutate:
                     pending.append((project, path, entry, path.read_text(encoding="utf-8-sig")))
             changed = []
+            dispatched_count = 0
             try:
                 for project, path, entry, original in pending:
-                    result = change_status(project, entry["id"], "dispatch")
+                    dispatched_count += entry["status"] == "approved"
+                    result = (change_status(project, entry["id"], "dispatch") if entry["status"] == "approved"
+                              else record_task_delivery(path))
                     changed.append((path, original))
                     entry.update(result)
                 by_project = {}

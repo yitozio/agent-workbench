@@ -77,7 +77,7 @@ function openContact(item, onClose) {
   const notes = el("textarea", {rows: 3}, item?.notes || "");
   const errorBox = el("div", {role: "status"});
   const submit = el("button", {class: "primary", type: "submit"}, "保存到本地");
-  const controls = el("div", {class: "form-actions"},
+  const controls = el("div", {class: locked ? "form-actions" : "form-actions editor-actions"},
     button("关闭", dismissDrawer), locked ? null : submit);
   if (item && !locked) {
     controls.prepend(button("删除", event => action(event.currentTarget, async () => {
@@ -96,6 +96,7 @@ function openContact(item, onClose) {
     el("div", {class: "form-grid"}, details.map(([, label, control]) => field(label, control))),
     listDetails.map(([, label, control]) => field(label, control)),
     field("备注", notes), item?.sync_error ? notice(item.sync_error, "alert") : null, controls);
+  moveEditorActions(form);
   if (locked) {
     for (const control of form.querySelectorAll("input, select, textarea")) control.disabled = true;
   }

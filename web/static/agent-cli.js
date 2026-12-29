@@ -205,11 +205,9 @@ function agentCLIStageButton(stage, label, choice) {
       renderAgentCLI();
       focusTrigger();
     };
-    popup.replaceChildren(el("strong", {}, caption), fields,
-      index < 0 ? null : el("label", {class: "agent-cli-stage-check"}, makeDefault, "设为默认"),
-      index < 0 || options.length < 2 ? null : el("label", {}, "备选顺序", position),
+    popup.replaceChildren(el("strong", {}, name),
       el("div", {class: "agent-cli-stage-actions"},
-        button("移除", remove), button("取消", close), button("应用", apply, "primary")));
+        button("移除", remove), button("取消", close), button("应用", applyDraft, "primary")), fields);
   });
   const place = () => {
     const anchor = trigger.getBoundingClientRect();

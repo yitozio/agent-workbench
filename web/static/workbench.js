@@ -208,7 +208,10 @@ async function loadWorkbench({background = false, refresh = false} = {}) {
 }
 
 function renderWorkbench() {
-  const titles = {home: "今天", board: "项目看板", projects: "项目管理", workload: "工作量", "agent-config": "Agent 配置"};
+  if (["home", "board"].includes(view) && inlineFeedbackState?.host.isConnected && wb.editing?.inlineFeedback === inlineFeedbackState) return;
+  const anchor = pendingTaskCollapse || captureTaskTitleAnchor();
+  pendingTaskCollapse = null;
+  const titles = {home: "今天", board: "项目看板", projects: "项目管理", workload: "工作量", "agent-config": "配置"};
   document.title = titles[view] + " · AI Agent 工作台";
   if (view === "home") renderHome();
   else if (view === "board") renderBoard();
@@ -221,6 +224,7 @@ function renderWorkbench() {
     renderWorkload();
   }
   else renderProjects();
+  restoreTaskTitleAnchor(anchor);
 }
 
 function panel(title, extra, ...body) {
@@ -513,7 +517,9 @@ async function showSavedBoardItem(values) {
   toast("已保存", "success");
 }
 async function closeEditor() {
+  const anchor = captureTaskTitleAnchor();
   if (!await leaveEditor()) return;
+  pendingTaskCollapse = anchor;
   renderWorkbench();
 }
 let unsavedHintTimer = null;
@@ -565,6 +571,53 @@ function closeInlineDetailOnEscape(event) {
   closeEditor();
 }
 
+let pendingTaskCollapse = null;
+let lastCollapsedTaskRow = null;
+function captureTaskTitleAnchor() {
+  if (!["home", "board"].includes(view)) return null;
+  const detail = wb.editing?.kind === "task" ? currentBoardDetail() : null;
+  const board = $(view + "-view");
+  const row = detail?.row || (!wb.editing && lastCollapsedTaskRow?.view === view
+    ? board.querySelector('[data-key="' + CSS.escape(lastCollapsedTaskRow.key) + '"]') : null);
+  const title = detail?.panel.querySelector(".task-sticky-title") || row?.querySelector(".task-row-title");
+  if (!row?.dataset.key || !title) return null;
+  const rowTitle = row.querySelector(".task-row-title");
+  const visibleTitle = rowTitle?.getClientRects().length && rowTitle.getBoundingClientRect().top >= 56
+    ? rowTitle : title;
+  const top = visibleTitle.getBoundingClientRect().top;
+  const neighbors = [...board.querySelectorAll(".task-row[data-key]")].filter(node => node !== row)
+    .map(node => ({key: node.dataset.key, top: node.querySelector(".task-row-title")?.getBoundingClientRect().top}))
+    .filter(item => item.top >= 0 && item.top < innerHeight)
+    .sort((a, b) => Math.abs(a.top - top) - Math.abs(b.top - top));
+  return {view, key: row.dataset.key, top, neighbors, panelTop: detail?.panel.getBoundingClientRect().top};
+}
+function restoreTaskTitleAnchor(anchor) {
+  if (!anchor || anchor.view !== view) return;
+  const board = $(view + "-view");
+  for (const target of [anchor, ...anchor.neighbors]) {
+    const row = board.querySelector('[data-key="' + CSS.escape(target.key) + '"]');
+    const title = row?.querySelector(".task-row-title");
+    if (!title || (!title.getClientRects().length && !row.nextElementSibling?.querySelector(".task-sticky-title"))) continue;
+    const sticky = wb.editing?.kind === "task" && row.classList.contains("editing")
+      ? row.nextElementSibling?.querySelector(".task-sticky-title") : null;
+    const panel = sticky ? row.nextElementSibling : null;
+    const node = panel && anchor.panelTop != null ? panel : title;
+    const desiredTop = panel && anchor.panelTop != null ? anchor.panelTop : target.top;
+    // Use the normal row position when collapsed, including after status regrouping.
+    let scroller = node.parentElement;
+    while (scroller && !/(auto|scroll)/.test(getComputedStyle(scroller).overflowY)) scroller = scroller.parentElement;
+    scroller = scroller || document.scrollingElement;
+    scroller.scrollTop += node.getBoundingClientRect().top - desiredTop;
+    if (!wb.editing) lastCollapsedTaskRow = {view, key: target.key};
+    break;
+  }
+}
+function collapseDispatchedTask(task) {
+  if (!editorOpen("task", taskKey(task)) || wb.editing.mode !== "view") return;
+  pendingTaskCollapse = captureTaskTitleAnchor();
+  wb.editing = null;
+}
+
 function currentBoardDetail() {
   if (!["home", "board"].includes(view)) return null;
   const board = $(view + "-view");
@@ -575,6 +628,7 @@ function currentBoardDetail() {
 }
 
 function dismissBoardDetail(detail) {
+  const anchor = captureTaskTitleAnchor();
   wb.editing = null;
   if (!detail) return;
   const {panel, row} = detail;
@@ -588,6 +642,7 @@ function dismissBoardDetail(detail) {
     todoTitle.hidden = false;
     todoTitle.setAttribute("aria-expanded", "false");
   }
+  restoreTaskTitleAnchor(anchor);
 }
 
 function fitTextarea(control) {
@@ -633,7 +688,8 @@ function inlineTitleInput(label, editing = wb.editing) {
 function editorForm(fields, onSave, onCancel = leaveEditMode, onEscape = closeEditor) {
   const save = button("保存", event => action(event.currentTarget, onSave), "primary", {"data-save": "", title: saveHint()});
   const form = el("div", {class: "board-editor", "data-editor": ""}, fields,
-    el("div", {class: "form-actions"}, button("取消", onCancel, "outline", {"data-cancel": ""}), save));
+    el("div", {class: "form-actions editor-actions"}, button("取消", onCancel, "outline", {"data-cancel": ""}), save));
+  moveEditorActions(form);
   form.addEventListener("keydown", event => {
     if (event.key === "Escape") {
       event.preventDefault();
@@ -2885,7 +2941,7 @@ function openTaskMerge(tasks) {
       el("fieldset", {}, el("legend", {}, "原任务"), el("label", {}, keep, "保留"), el("label", {}, close, "放弃")),
       dependents.length ? notice("以下任务依赖被合并的任务，请检查", "alert") : null,
       dependents.length ? taskList(dependents) : null,
-      el("div", {class: "form-actions"}, button("取消", () => $("dialog").close()), save));
+      el("div", {class: "form-actions editor-actions"}, button("取消", () => $("dialog").close()), save));
   });
 }
 function boardBatchActions(selected, {includeStatus = false} = {}) {

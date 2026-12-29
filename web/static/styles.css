@@ -725,6 +725,10 @@ textarea.auto-grow, .board-editor textarea.auto-grow {
 .task-execution-summary-hint { color: var(--muted); font-size: 13px; margin: 0; }
 .task-execution-record > summary { color: var(--muted); font-size: 12px; font-weight: 650; cursor: pointer; }
 .task-panel .open-path { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; margin: 0; }
+.task-panel a.open-path { display: block; color: var(--muted); text-decoration: none; cursor: pointer; }
+.task-panel a.open-path:hover { color: var(--brand); text-decoration: underline; }
+.md-path, a.open-path { cursor: pointer; user-select: text; -webkit-user-select: text; -webkit-user-drag: none; }
+.md-path.path-select, a.open-path.path-select { cursor: text; }
 .task-panel-actions .spacer { flex: 1; }
 .task-panel-actions { align-items: center; }
 /* 按状态 view: the selected task's detail sits beside the columns. */

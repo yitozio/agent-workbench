@@ -383,6 +383,36 @@ def test_open_task_path_resolution(tmp_path, monkeypatch):
     assert "用反引号包起来" in executor_prompt([])
 
 
+def test_bare_task_path_resolution(tmp_path, monkeypatch):
+    app_root, repos, _ = make_sources(tmp_path)
+    client = TestClient(create_app(home=app_root))
+    alpha = next(p["id"] for p in client.get("/api/projects").json()["projects"] if p["name"] == "alpha")
+    task = client.post(f"/api/projects/{alpha}/tasks", json={"title": "bare paths"}).json()
+    root = repos / "alpha"
+    delivery = root / "delivery"
+    delivery.mkdir()
+    csv = delivery / "audit.csv"
+    csv.write_text("result,PASS", encoding="utf-8")
+    (delivery / "audit.py").touch()
+    opened = []
+    monkeypatch.setattr("web.app.open_path", lambda path, **_: opened.append(path) or "file")
+
+    def resolve(name, base="", route="resolve-path"):
+        return client.post(f"/api/tasks/{route}", json={"project_id": alpha, "task_id": task["id"],
+                                                      "path": name, "base": base})
+
+    assert resolve("audit.csv").json()["path"] == str(csv.resolve())
+    (root / "audit.csv").touch()
+    assert resolve("audit.csv").status_code == 400
+    assert resolve("audit.csv", "delivery").json()["path"] == str(csv.resolve())
+    assert resolve("audit.csv", "delivery", "open-path").json()["path"] == str(csv.resolve())
+    assert opened == [csv.resolve()]
+    assert opened[0].read_text(encoding="utf-8") == "result,PASS"
+    assert resolve("audit.py").json()["path"] == str((delivery / "audit.py").resolve())
+    assert resolve("missing.csv").status_code == 400
+    assert resolve("../beta/audit.csv").status_code == 400
+
+
 def test_open_path_selects_runnable_files(tmp_path):
     from workbench.projects import open_path
 
@@ -538,6 +568,41 @@ def test_agent_task_handoff_through_files(tmp_path):
     assert client.delete(f"/api/agents/{planner['id']}").json() == {"ok": True}
 
 
+def test_report_rules_across_projects_and_redispatch(tmp_path):
+    from workbench.tasks import executor_prompt, planner_prompt, REPORT_RULES
+
+    app_root, repos, _ = make_sources(tmp_path)
+    client = TestClient(create_app(home=app_root))
+    projects = {p["name"]: p for p in client.get("/api/projects").json()["projects"]}
+    for name, title in [("alpha", "编写测量报告"), ("beta", "修订分析报告"), ("beta", "整理目录")]:
+        project = projects[name]
+        task = client.post(f"/api/projects/{project['id']}/tasks", json={
+            "title": title, "notes": "原始要求 ![](assets/example.png)",
+        }).json()
+        ref = {"project_id": project["id"], "task_id": task["id"]}
+        path = Path(task["file"])
+        original = path.read_text(encoding="utf-8")
+        for returned in (False, True):
+            planning = client.post("/api/prompts/planner", json={"project_ids": [project["id"]]}).json()
+            assert REPORT_RULES in planning["prompt"]
+            path.write_text(path.read_text(encoding="utf-8").replace("status: planning", "status: draft"), encoding="utf-8")
+            assert client.post("/api/tasks/action", json={**ref, "action": "approve"}).is_success
+            dispatch = client.post("/api/prompts/executor", json={"tasks": [ref]}).json()
+            assert REPORT_RULES in dispatch["prompt"]
+            assert task["id"] in dispatch["prompt"]
+            assert REPORT_RULES in executor_prompt(dispatch["tasks"], mode="cli")
+            assert REPORT_RULES in planner_prompt([project], dispatch["tasks"], mode="cli")
+            assert "普通任务无需额外生成报告" in dispatch["prompt"]
+            current = path.read_text(encoding="utf-8")
+            assert "原始要求 ![](assets/example.png)" in current
+            if returned:
+                assert "补充限制与证据" in current
+            else:
+                path.write_text(current.replace("status: queued", "status: review"), encoding="utf-8")
+                assert client.post("/api/tasks/action", json={**ref, "action": "reject", "feedback": "补充限制与证据"}).is_success
+        assert "原始要求 ![](assets/example.png)" in original
+
+
 def test_planner_prompt_can_be_limited_to_selected_tasks(tmp_path):
     app_root, _, _ = make_sources(tmp_path)
     client = TestClient(create_app(home=app_root))
@@ -574,7 +639,7 @@ def test_planner_prompt_can_be_limited_to_selected_tasks(tmp_path):
     mixed = client.post("/api/prompts/planner", json={"tasks": [first, draft, blocked]})
     assert mixed.status_code == 200
     assert "复核并完善" in mixed.json()["prompt"] and "待规划（todo）" in mixed.json()["prompt"]
-    assert [t["status"] for t in mixed.json()["tasks"]] == ["planning", "draft", "blocked"]
+    assert [t["status"] for t in mixed.json()["tasks"]] == ["planning", "blocked", "draft"]
     assert mixed.json()["planning_count"] == 0
     assert mixed.json()["tasks"][0]["dispatched"] == body["tasks"][1]["dispatched"]
     assert "选中甲" in mixed.json()["prompt"]
@@ -668,10 +733,10 @@ def test_draft_tasks_can_be_edited_and_closed(tmp_path):
     ref = {"project_id": alpha, "task_id": task["id"]}
 
     edited = client.post("/api/tasks/edit", json={**ref, "title": " 新标题 ", "goal": "第一行\n第二行",
-                                                  "criteria": "测试通过", "depends": "T000000-01"}).json()
+                                                  "criteria": "测试通过", "depends": "T000000-01", "notes": "保留"}).json()
     assert edited["title"] == "新标题" and edited["status"] == "draft" and edited["depends"] == "T000000-01"
     assert edited["sections"]["目标"] == "第一行\n第二行" and edited["sections"]["完成标准"] == "测试通过"
-    assert edited["sections"]["说明"] == "" and "## 执行记录" in open(edited["file"], encoding="utf-8").read()
+    assert edited["sections"]["说明"] == "保留" and "## 执行记录" in open(edited["file"], encoding="utf-8").read()
     assert edited["editable"] is True
 
     rejected = client.post("/api/tasks/action", json={**ref, "action": "reject"}).json()
@@ -718,8 +783,8 @@ def test_todo_to_planner_to_executor_summaries(tmp_path):
     assert client.post("/api/tasks/action", json={"project_id": ids["beta"], "task_id": converted[1]["id"],
                                                  "action": "unplan"}).status_code == 200
     edited = client.post("/api/tasks/edit", json={"project_id": ids["beta"], "task_id": converted[1]["id"],
-                                                  "title": "修首页标题"}).json()
-    assert edited["status"] == "todo" and edited["title"] == "修首页标题"
+                                                  "title": "修首页标题"})
+    assert edited.status_code == 400
 
     result = client.post("/api/prompts/executor", json={}).json()
     assert "执行 B" not in result["prompt"] and "executor 写你的名称" in result["prompt"]
@@ -1815,15 +1880,19 @@ def test_edit_task_feedback_preserves_markdown_and_dependency(tmp_path):
     assert dependent["dependencies"][0]["returned"]
     assert client.put(url, json={**ref, "entry_id": entry["id"], "text": "过期"}).status_code == 400
 
+    client.post("/api/prompts/planner", json={"tasks": [ref]}).raise_for_status()
+    assert client.put(url, json={**ref, "entry_id": changed["id"], "text": "已派发"}).status_code == 400
+    # A status transition normalizes the card; subsequent bubble edits preserve its bytes.
+    post_dispatch = path.read_bytes()
     appended = client.put(url, json={**ref, "text": "补充一行\n补充第二行"})
     appended.raise_for_status()
     origin, supplement = appended.json()["feedback_entries"]
-    assert origin == changed
+    assert origin == {**changed, "editable": False, "readonly_reason": "该版本已有 AI 交付记录"}
     assert supplement["prefix"].endswith("（补充）：") and supplement["text"] == "补充一行\n补充第二行"
     deleted = client.put(url, json={**ref, "entry_id": supplement["id"], "text": " \n "})
     deleted.raise_for_status()
-    assert deleted.json()["feedback_entries"] == [changed]
-    assert path.read_bytes().endswith(tail.replace("\n", "\r\n").encode("utf-8"))
+    assert deleted.json()["feedback_entries"] == [origin]
+    assert path.read_bytes().split("## 自定义存档".encode())[1] == post_dispatch.split("## 自定义存档".encode())[1]
     client.post("/api/tasks/action", json={**ref, "action": "close"}).raise_for_status()
     denied = client.put(url, json={**ref, "entry_id": changed["id"], "text": ""})
     assert denied.status_code == 400 and "审核意见" in denied.json()["detail"]

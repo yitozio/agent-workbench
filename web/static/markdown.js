@@ -7,25 +7,29 @@ function escapeHtml(text) {
 }
 
 // Local paths written in task text become links (options.paths): Windows absolute paths, and
-// relative paths that contain a slash and end with a known extension or a slash.
+// relative paths and standalone filenames with known extensions.
 const pathExtensions = "md|markdown|txt|log|csv|tsv|json|jsonl|ya?ml|toml|ini|cfg|conf|xml|html?|css|s[ac]ss|" +
   "c?js|mjs|tsx?|jsx|vue|py|pyi|ipynb|r|m|c|h|cpp|hpp|cs|java|kt|go|rs|rb|php|sql|sh|ps1|bat|cmd|wsf|vbs|" +
   "tex|bib|sty|cls|pdf|docx?|xlsx?|xlsm|pptx?|odt|rtf|png|jpe?g|gif|svg|webp|bmp|ico|mp4|mp3|wav|zip|7z|" +
   "drawio|vsdx|dwg|step|stp|stl|mat|fig|slx|npy|npz|h5|pkl|db|sqlite|exe|msi|lnk|whl";
 // Ends at whitespace, Chinese punctuation, quotes, brackets or the end of the line.
-const pathEnd = "(?=$|[\\s，。；：、）」』】》,;!?)\\]]|[.:](?:\\s|$)|&(?:#39|quot|lt|gt);)";
+const pathEnd = "(?=$|[\\s，。；：、）」』】》,;!?)*~\\]]|[.:](?:\\s|$)|&(?:#39|quot|lt|gt);)";
 const absolutePath = "[A-Za-z]:[\\\\/][^\\s，。；：、（）「」『』【】《》<>\"|?*`&]*";
 const relativePath = "(?:[\\w\\u3400-\\u9fff.@+-]+[\\\\/])+(?:[\\w\\u3400-\\u9fff.@+-]*\\.(?:" + pathExtensions + ")" +
   ")?";
+const fileName = "[\\w\\u3400-\\u9fff][\\w\\u3400-\\u9fff.@+-]*\\.(?:" + pathExtensions + ")";
 const inlineToken = new RegExp(
   "`([^`]+)`" +                                   // 1: code
   "|(!?\\[[^\\]]*\\]\\([^)\\s]+\\))" +             // 2: image or link markup, left as is
-  "|(https?:\\/\\/[^\\s<]+)" +                      // 3: bare web address, left as is
+  "|(https?:\\/\\/[^\\s<]+|[\\w.+-]+@[\\w.-]+\\.[a-z]{2,})" +                      // 3: web address or email, left as is
   "|(?<![\\w\\u3400-\\u9fff.:/\\\\@-])(" + absolutePath + ")" +  // 4: absolute path
-  "|(?<![\\w\\u3400-\\u9fff.:/\\\\@&#-])(" + relativePath + ")" + pathEnd,  // 5: relative path
+  "|(?<![\\w\\u3400-\\u9fff.:/\\\\@&#-])(" + relativePath + ")" + pathEnd +  // 5: relative path
+  "|(?<![\\w\\u3400-\\u9fff./\\\\@&#-])(" + fileName + ")" + pathEnd, // 6: bare filename
   "giu");
 const wholeAbsolute = new RegExp("^" + absolutePath.replace("[^\\s", "[^") + "$", "iu");
 const wholeRelative = new RegExp("^" + relativePath + "$", "iu");
+// A bare filename with a known extension.
+const standaloneFile = new RegExp("^" + fileName + "$", "iu");
 
 function trimPath(path) {
   const trimmed = path.replace(/[.,;:!?)\]]+$/, "");
@@ -33,14 +37,37 @@ function trimPath(path) {
 }
 function isLocalPath(text) {
   return wholeAbsolute.test(text) || (wholeRelative.test(text) && /[\\/]/.test(text) &&
-    (/[\\/]$/.test(text) || new RegExp("\\.(?:" + pathExtensions + ")$", "i").test(text)));
+    (/[\\/]$/.test(text) || new RegExp("\\.(?:" + pathExtensions + ")$", "i").test(text))) ||
+    standaloneFile.test(text);
 }
-function pathLink(path, base, inner) {
+// The link text is only the last segment; a trailing slash on a directory path stays visible.
+function pathBaseName(raw) {
+  const trailing = (/[\\/]+$/.exec(raw) || [""])[0];
+  const trimmed = raw.replace(/[\\/]+$/, "");
+  const name = trimmed.slice(Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\")) + 1);
+  return (name || trimmed) + trailing;
+}
+// Hover text keeps the full path first and adds the unified interaction hint.
+function taskPathClickMode() {
+  try {
+    return localStorage.getItem("task-path-click-mode") === "copy" ? "copy" : "open";
+  } catch {
+    return "open";
+  }
+}
+function pathHint(full) {
+  const actions = taskPathClickMode() === "copy" ? "点击复制路径 · Ctrl+点击打开" : "点击打开 · Ctrl+点击复制路径";
+  return (full || "") + "\n" + actions + " · Shift+拖拽选择";
+}
+function pathLink(path, base, code) {
   const raw = path.replace(/&amp;/g, "&").replace(/&#39;/g, "'");
   const absolute = /^[A-Za-z]:[\\/]/.test(raw);
-  return '<a href="#" class="md-path" data-path="' + escapeHtml(raw) + '"' +
+  const label = escapeHtml(pathBaseName(raw));
+  const full = (base && !absolute ? base.replace(/[\\/]+$/, "") + "\\" : "") + raw;
+  return '<a href="#" class="md-path" draggable="false" data-path="' + escapeHtml(raw) + '"' +
     (base && !absolute ? ' data-base="' + escapeHtml(base) + '"' : "") +
-    ' title="' + escapeHtml((base && !absolute ? base.replace(/[\\/]+$/, "") + "\\" : "") + raw) + '">' + inner + "</a>";
+    ' title="' + escapeHtml(pathHint(full)) + '">' +
+    (code ? "<code>" + label + "</code>" : label) + "</a>";
 }
 
 let katexMissingWarned = false;
@@ -107,9 +134,18 @@ function inlineMarkdown(text, imageUrl, options = {}) {
     return "\u0000" + (fragments.length - 1) + "\u0000";
   };
   let base = "";
-  const link = (path, inner) => {
-    const html = pathLink(path, base, inner);
-    if (/^[A-Za-z]:[\\/]/.test(path)) base = path.replace(/&amp;/g, "&");
+  let relativeFolder = "";
+  const link = (path, code) => {
+    const bare = standaloneFile.test(path);
+    const html = pathLink(path, bare ? relativeFolder || base : base, code);
+    if (!bare && !/^[A-Za-z]:[\\/]/.test(path) && /[\\/]/.test(path)) {
+      relativeFolder = path.replace(/[^\\/]*$/, "").replace(/[\\/]+$/, "");
+      if (base && relativeFolder) relativeFolder = base.replace(/[\\/]+$/, "") + "\\" + relativeFolder;
+    }
+    if (/^[A-Za-z]:[\\/]/.test(path)) {
+      base = path.replace(/&amp;/g, "&");
+      relativeFolder = "";
+    }
     return html;
   };
   const protectedText = text.replace(mathToken, (match, displayDollars, displayBrackets, parens, dollars, escapedDollar) => {
@@ -123,15 +159,19 @@ function inlineMarkdown(text, imageUrl, options = {}) {
     if (escapedDollar !== undefined) return hold("$");
     return match;
   });
-  let html = escapeHtml(protectedText).replace(inlineToken, (match, code, markup, web, absolute, relative) => {
+  let html = escapeHtml(protectedText).replace(inlineToken, (match, code, markup, web, absolute, relative, bare) => {
     if (code !== undefined) {
       const path = code.trim();
-      return hold(options.paths && isLocalPath(path) ? link(path, "<code>" + code + "</code>") : "<code>" + code + "</code>");
+      return hold(options.paths && isLocalPath(path) ? link(path, true) : "<code>" + code + "</code>");
+    }
+    if (markup !== undefined && options.paths && !markup.startsWith("!")) {
+      const destination = /\]\(([^)]+)\)$/.exec(markup)?.[1];
+      if (destination && isLocalPath(destination)) return hold(link(destination, false));
     }
     if (markup !== undefined || web !== undefined || !options.paths) return match;
-    const [path, rest] = trimPath(absolute ?? relative);
+    const [path, rest] = trimPath(absolute ?? relative ?? bare);
     if (!path || (relative !== undefined && !isLocalPath(path))) return match;
-    return hold(link(path, path)) + rest;
+    return hold(link(path, false)) + rest;
   });
   if (imageUrl) {
     html = html.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (original, alt, path) => {

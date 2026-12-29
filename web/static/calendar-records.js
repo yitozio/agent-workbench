@@ -364,7 +364,7 @@ function openScheduleTodos(items) {
     dialog("安排到日历",
       ...(items.length > keys.length ? [notice("已跳过 " + (items.length - keys.length) + " 条有关联日程的待办")] : []),
       el("div", {class: "calendar-record-inputs"}, editors.map(editor => editor.node)),
-      el("div", {class: "form-actions"}, button("取消", () => $("dialog").close()), save));
+      el("div", {class: "form-actions editor-actions"}, button("取消", () => $("dialog").close()), save));
   });
 }
 
