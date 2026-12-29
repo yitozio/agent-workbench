@@ -55,7 +55,66 @@ function eventCalendarColor(item) {
   return calendarColors.get(eventCalendarId(item)) || calendarPalette[0];
 }
 
+const calendarHiddenKey = "calendar-hidden-groups";
+let hiddenCalendars = null;
+
+function getHiddenCalendars() {
+  if (hiddenCalendars === null) {
+    const raw = typeof readStored === "function" ? readStored(calendarHiddenKey, []) : [];
+    hiddenCalendars = new Set(Array.isArray(raw) ? raw : []);
+  }
+  return hiddenCalendars;
+}
+
+function saveHiddenCalendars(next) {
+  hiddenCalendars = new Set([...next].filter(id => calendarEntries.has(id)));
+  writeStored(calendarHiddenKey, [...hiddenCalendars]);
+  if (selectedCalendars) {
+    selectedCalendars = new Set([...selectedCalendars].filter(id => !hiddenCalendars.has(id)));
+    writeStored("calendar-filter-selection", [...selectedCalendars]);
+  }
+  refreshCalendarChoices();
+  render();
+}
+
+function hideCalendarGroup(id) {
+  const next = new Set(getHiddenCalendars());
+  next.add(id);
+  saveHiddenCalendars(next);
+}
+
+function openCalendarGroupsManager() {
+  const all = [...calendarEntries.values()];
+  const pendingHidden = new Set(getHiddenCalendars());
+  const rows = all.map(({id, name, writable}) => {
+    const box = input("checkbox", id, {"aria-label": "显示 " + name});
+    box.checked = !pendingHidden.has(id);
+    box.addEventListener("change", () => {
+      if (box.checked) pendingHidden.delete(id);
+      else pendingHidden.add(id);
+    });
+    const swatch = filterDot({color: calendarColors.get(id)});
+    const lock = writable === false ? el("span", {role: "img", "aria-label": "只读", title: "只读"}, "🔒") : null;
+    return el("label", {class: "calendar-manage-row"},
+      box, swatch, el("span", {class: "calendar-manage-name"}, name), lock);
+  });
+  dialog("管理显示的日历组",
+    el("p", {class: "muted"}, "取消勾选可将该日历组从左侧栏隐藏（不影响远端 Outlook 日历，也不被「全选」误勾选）。"),
+    all.length ? el("div", {class: "calendar-manage-list"}, rows) : notice("暂无日历组"),
+    el("div", {class: "form-actions editor-actions"},
+      button("全部显示", () => {
+        saveHiddenCalendars(new Set());
+        if ($("dialog").open) $("dialog").close();
+      }, "outline"),
+      button("取消", () => $("dialog").close(), "outline"),
+      button("保存", () => {
+        saveHiddenCalendars(pendingHidden);
+        if ($("dialog").open) $("dialog").close();
+      }, "primary")));
+}
+
 function calendarIsSelected(id) {
+  if (getHiddenCalendars().has(id)) return false;
   return selectedCalendars === null || selectedCalendars.has(id);
 }
 
@@ -64,9 +123,19 @@ function singleSelectedCalendar() {
 }
 
 function updateCalendarSelection() {
-  const count = selectedCalendars?.size;
-  $("calendar-select-all").disabled = !calendarEntries.size || selectedCalendars === null;
-  $("calendar-clear-selection").disabled = !calendarEntries.size || count === 0;
+  const hidden = getHiddenCalendars();
+  const visible = [...calendarEntries.keys()].filter(id => !hidden.has(id));
+  const selectedVisible = selectedCalendars === null
+    ? visible.length
+    : visible.filter(id => selectedCalendars.has(id)).length;
+  $("calendar-select-all").hidden = !visible.length || selectedCalendars === null;
+  $("calendar-clear-selection").hidden = !visible.length || selectedVisible === 0;
+  const manageBtn = $("calendar-manage-groups");
+  if (manageBtn) {
+    const hiddenCount = [...calendarEntries.keys()].filter(id => hidden.has(id)).length;
+    manageBtn.textContent = hiddenCount ? `已隐藏 ${hiddenCount} 个` : "管理";
+    manageBtn.title = hiddenCount ? "管理显示的日历组（有 " + hiddenCount + " 个已隐藏）" : "管理显示的日历组";
+  }
   for (const checkbox of $("calendar-choices").querySelectorAll("input")) {
     checkbox.checked = calendarIsSelected(checkbox.value);
   }
@@ -79,7 +148,19 @@ function selectCalendars(selection) {
   render();
 }
 
+let calendarSidebarBound = false;
+function bindCalendarManageControls() {
+  if (calendarSidebarBound) return;
+  calendarSidebarBound = true;
+  $("calendar-manage-groups")?.addEventListener("click", openCalendarGroupsManager);
+  $("calendar-sidebar-body")?.addEventListener("contextmenu", event => {
+    if (event.target.closest("#calendar-choices li")) return;
+    showContextMenu(event, [{label: "管理显示的日历组…", run: openCalendarGroupsManager}]);
+  });
+}
+
 function refreshCalendarChoices() {
+  bindCalendarManageControls();
   const entries = options("event");
   defaultCalendarId = entries.find(entry => entry.default)?.id || "";
   calendarEntries = new Map(entries.map(entry => [entry.id, entry]));
@@ -90,22 +171,46 @@ function refreshCalendarChoices() {
       calendarEntries.set(id, {id, name: item.container_name || "默认日历"});
     }
   }
+  const hidden = getHiddenCalendars();
+  if (calendarEntries.size) {
+    const validHidden = new Set([...hidden].filter(id => calendarEntries.has(id)));
+    if (validHidden.size !== hidden.size) {
+      hiddenCalendars = validHidden;
+      writeStored(calendarHiddenKey, [...hiddenCalendars]);
+    }
+  }
   if (selectedCalendars) {
     selectedCalendars = new Set([...selectedCalendars].filter(id => calendarEntries.has(id)));
   }
   calendarColors = assignCalendarColors(calendarEntries);
-  const choices = [...calendarEntries.values()].map(({id, name, writable}) =>
-    sidebarChoice(id, name, calendarColors.get(id), {readonly: writable === false,
+  const visibleEntries = [...calendarEntries.values()].filter(({id}) => !getHiddenCalendars().has(id));
+  const visibleIds = visibleEntries.map(entry => entry.id);
+  const choices = visibleEntries.map(({id, name, writable}) => {
+    const row = sidebarChoice(id, name, calendarColors.get(id), {readonly: writable === false,
       onChange(checked) {
-        const selected = new Set(selectedCalendars || calendarEntries.keys());
+        const selected = new Set(selectedCalendars || visibleIds);
         if (checked) selected.add(id);
         else selected.delete(id);
         selectCalendars(selected);
       },
       onOnly: () => selectCalendars(new Set([id])),
-    }));
+    });
+    row.addEventListener("contextmenu", event => {
+      event.stopPropagation();
+      showContextMenu(event, [
+        {label: `仅看「${name}」`, run: () => selectCalendars(new Set([id]))},
+        {label: "隐藏此日历组", run: () => hideCalendarGroup(id)},
+        "-",
+        {label: "管理显示的日历组…", run: openCalendarGroupsManager},
+      ]);
+    });
+    return row;
+  });
+  const emptyText = calendarEntries.size
+    ? "所有日历组已隐藏，点击「管理」重新显示。"
+    : "拉取 Outlook 后显示日历。";
   $("calendar-choices").replaceChildren(...(choices.length ? choices : [
-    el("li", {class: "muted"}, "拉取 Outlook 后显示日历。"),
+    el("li", {class: "muted"}, emptyText),
   ]));
   updateCalendarSelection();
 }
@@ -420,7 +525,7 @@ function eventCard(item, day, now, timed = false) {
   ], event => {
     if (event.ctrlKey) setCalendarSelection(calendarSelection(pickedEvents, [item.local_id], "toggle"));
     else openItem(item);
-  }, "event", {title: [item.title, timed ? label : "", calendar?.name].filter(Boolean).join(" · ")});
+  }, "event", {title: [item.title, label, item.location, calendar?.name].filter(Boolean).join(" · ")});
   card.style.setProperty("--event-color", eventCalendarColor(item));
   card.classList.toggle("event-past", isAgendaPast(item, now, true));
   calendarCards.set(card, item);
@@ -433,6 +538,31 @@ function eventCard(item, day, now, timed = false) {
     showContextMenu(event, eventMenuActions(item));
   });
   return card;
+}
+
+function fitCalendarAllDayRow() {
+  const grid = $("calendar-grid");
+  if (!grid || grid.hidden || !grid.classList.contains("calendar-timeline") || !grid.offsetWidth) return;
+  grid.style.setProperty("--all-day-height", "28px");
+  let tallest = 0;
+  for (const cell of grid.querySelectorAll(".calendar-all-day")) {
+    tallest = Math.max(tallest, cell.scrollHeight);
+  }
+  const height = Math.max(28, Math.min(100, tallest + 1));
+  grid.style.setProperty("--all-day-height", height + "px");
+}
+
+let calendarAllDayWidth = 0;
+function observeCalendarAllDayFit() {
+  const grid = $("calendar-grid");
+  if (!grid || grid.dataset.allDayFitBound || typeof ResizeObserver !== "function") return;
+  grid.dataset.allDayFitBound = "true";
+  new ResizeObserver(entries => {
+    const width = entries[0].contentRect.width;
+    if (!width || width === calendarAllDayWidth) return;
+    calendarAllDayWidth = width;
+    requestAnimationFrame(fitCalendarAllDayRow);
+  }).observe(grid);
 }
 
 function renderCalendar(rows, range) {
@@ -484,6 +614,15 @@ function renderCalendar(rows, range) {
     const addEvent = () => openItem(null, day, {kind: "event"});
     const add = button("+", addEvent, "day-add",
       {title: "新建日程", "aria-label": dateLabel(day) + "新建日程"});
+    const monthVisibleLimit = 3;
+    const bodyEvents = dayEvents.filter(item => !timed || item.all_day);
+    const visibleBodyEvents = timed || bodyEvents.length <= monthVisibleLimit ?
+      bodyEvents : bodyEvents.slice(0, monthVisibleLimit);
+    const hiddenEventCount = bodyEvents.length - visibleBodyEvents.length;
+    const moreEvents = hiddenEventCount > 0 ?
+      button("+" + hiddenEventCount, () => showCalendarDay(day), "event-more",
+        {title: "查看" + dateLabel(day) + "全部 " + bodyEvents.length + " 项日程",
+          "aria-label": dateLabel(day) + " 还有 " + hiddenEventCount + " 项日程"}) : null;
     cells.push(el("section", {
       class: "day" + (isToday ? " today" : "") + (outside ? " outside-month" : ""),
       "aria-label": dateLabel(day) + " " + weekdays[weekday],
@@ -502,7 +641,8 @@ function renderCalendar(rows, range) {
       calendarMode === "month" ? null : el("span", {class: "day-weekday"}, weekdays[weekday]), add),
     el("div", {class: timed ? "day-body calendar-all-day" : "day-body"},
       expiriesOn(day).map(expiryMark),
-      dayEvents.filter(item => !timed || item.all_day).map(item => eventCard(item, day, now))),
+      visibleBodyEvents.map(item => eventCard(item, day, now)),
+      moreEvents),
     timed ? el("div", {class: "calendar-time-column" + (weekday >= 5 ? " weekend" : "")},
       calendarTimedCards(dayEvents.filter(item => !item.all_day), day, now),
       el("span", {class: "calendar-now", "aria-hidden": "true"}, "")) : null));
@@ -521,6 +661,8 @@ function renderCalendar(rows, range) {
     el("p", {class: "calendar-empty"}, "这段时间暂无日程"),
   ] : []));
   if (timed) {
+    observeCalendarAllDayFit();
+    fitCalendarAllDayRow();
     updateCalendarNow(now);
     const wallTime = calendarWallTime(now);
     const minute = activeDay === wallTime.slice(0, 10) ? Math.max(480, calendarClockMinutes(wallTime) - 45) : 480;

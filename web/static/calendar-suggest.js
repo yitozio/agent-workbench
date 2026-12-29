@@ -48,10 +48,14 @@ function openCalendarSuggestions(control) {
     const edits = new Map();
     const count = el("span", {role: "status"}, "");
     const days = select([7, 14, 30, 60, 90].map(day => [String(day), "最近 " + day + " 天"]), "14");
-    const calendars = options("event").filter(entry => entry.writable !== false);
+    const allCalendars = options("event");
+    const calendars = recordCalendarChoices(allCalendars);
+    const calendarUnavailable = calendars.length ? "" : recordCalendarEmptyReason(allCalendars);
+    let rememberedCalendar = null;
+    try { rememberedCalendar = localStorage.getItem("wb-suggest-calendar"); } catch { /* ignore */ }
     const calendar = select(calendars.map(({id, name}) => [id, name]),
-      calendars.find(entry => entry.id === localStorage.getItem("wb-suggest-calendar"))?.id ??
-      calendars.find(entry => entry.default)?.id ?? calendars[0]?.id ?? "");
+      preferredRecordCalendar(calendars, [rememberedCalendar])?.id ?? "", {"aria-label": "写入到"});
+    const calendarPicker = calendars.length ? recordCalendarPicker(calendar, calendars, recordCalendarColors(calendars)) : null;
     const summary = el("div", {class: "ios-row-sub calendar-suggest-summary"});
     const sourcesLabel = row => row.entries.map(entry =>
       [entry.title, entry.project_name || entry.label, entry.completed].filter(Boolean).join(" · ")).join("\n");
@@ -75,6 +79,9 @@ function openCalendarSuggestions(control) {
         ...op, values: {...op.values, container_id: op.values?.container_id ?? calendar.value},
       });
     }
+    function operationsBlocked(operations) {
+      return Boolean(calendarUnavailable) && operations.some(op => op.mode !== "merge");
+    }
     function selectedOperations() {
       return Object.values(data.groups).flat().filter(row => enabled.get(rowKey(row)) === true)
         .flatMap(operationsFor);
@@ -97,7 +104,9 @@ function openCalendarSuggestions(control) {
           "\n" + sourcesLabel(rows[0]) : "",
       ].filter(Boolean).join("\n") : "";
       write.textContent = "写入日历（" + selected + "）";
-      write.disabled = !operations.length || Boolean(editing);
+      write.disabled = !operations.length || Boolean(editing) || operationsBlocked(operations);
+      if (operationsBlocked(operations)) write.title = calendarUnavailable;
+      else write.removeAttribute("title");
     }
     async function fetchSuggestions() {
       data = await api("/calendar-records/suggestions?days=" + days.value);
@@ -155,7 +164,7 @@ function openCalendarSuggestions(control) {
       const key = rowKey(row);
       const flag = el("input", {type: "checkbox", "aria-label": "选择 " + row.entries.map(entry => entry.title).join("、")});
       flag.checked = enabled.get(key) === true;
-      flag.disabled = !operationsFor(row).length;
+      flag.disabled = !operationsFor(row).length || operationsBlocked(operationsFor(row));
       flag.addEventListener("change", () => { enabled.set(key, flag.checked); updateWrite(); });
       const area = el("div", {class: "ios-row-expansion"});
       const operations = operationsFor(row);
@@ -270,7 +279,7 @@ function openCalendarSuggestions(control) {
       window.addEventListener("pointercancel", end, {signal: abort.signal});
     });
     calendar.addEventListener("change", () => {
-      localStorage.setItem("wb-suggest-calendar", calendar.value);
+      try { localStorage.setItem("wb-suggest-calendar", calendar.value); } catch { /* ignore */ }
       editing = null;
       draw();
     });
@@ -282,8 +291,13 @@ function openCalendarSuggestions(control) {
     }, dialogError));
     await fetchSuggestions();
     days.setAttribute("aria-label", "完成日期范围");
+    const calendarControl = calendarPicker
+      ? el("div", {class: "calendar-record-calendar-field"},
+        el("span", {}, "写入到"),
+        el("div", {class: "calendar-record-calendar-control"}, calendarPicker, calendar))
+      : el("span", {class: "muted"}, "写入到：" + calendarUnavailable);
     dialog("整理到日历", el("div", {class: "ios-sheet calendar-suggest-sheet"},
-      el("div", {class: "calendar-suggest-options"}, days, field("写入到", calendar)), panel,
+      el("div", {class: "calendar-suggest-options"}, days, calendarControl), panel,
       el("footer", {class: "sheet-footer"}, el("div", {}, count, summary), el("div", {},
         button("完成", () => $("dialog").close(), "outline"), write))));
   });

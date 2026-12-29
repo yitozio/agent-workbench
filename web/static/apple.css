@@ -198,19 +198,7 @@ dialog[open] { animation: sheet-in .28s cubic-bezier(.2, .9, .3, 1.15); }
   #toast.toast-warning { background: #f5cf5b; color: #3a2905; }
   #toast.toast-error { background: #c8283a; }
 }
-.outlook-working { white-space: nowrap; font-size: .8rem; }
-.outlook-working::before {
-  display: inline-block;
-  width: .7em;
-  height: .7em;
-  margin-right: .45em;
-  border: 2px solid currentColor;
-  border-right-color: transparent;
-  border-radius: 50%;
-  content: "";
-  animation: outlook-spin .8s linear infinite;
-}
-@keyframes outlook-spin { to { transform: rotate(360deg); } }
+#outlook-job-status.outlook-working { white-space: nowrap; font-size: .8rem; }
 .outlook-target-notice { background: #fff1c0; color: #513a0c; }
 
 

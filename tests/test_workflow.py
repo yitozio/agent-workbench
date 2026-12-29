@@ -244,6 +244,49 @@ def test_delta_import_push_and_conflicts(setup):
     assert current["status"] == "completed"
 
 
+@pytest.mark.parametrize("bulk", [False, True])
+@pytest.mark.parametrize("remote", ["cleared", "old_receipt", "old_readback"])
+def test_clear_outlook_todo_due_date_verifies_remote(setup, monkeypatch, bulk, remote):
+    request, mailbox = setup
+    key = ("todo", "test-list", "取消截止日期")
+    original = mailbox.seed(*key)
+    call(request, "POST", "/outlook/pull")
+    item = look(request, key[2])
+    if bulk:
+        call(request, "POST", "/bulk", json={
+            "ids": [item["local_id"]], "action": "set", "value": {"due_date": None},
+        })
+    else:
+        call(request, "PATCH", "/items/" + item["local_id"], json={"due_date": None})
+    pending = look(request, key[2])
+    assert pending["sync_state"] == "modified" and pending["due_date"] is None
+    assert mailbox.assist.request_for("update", pending)["body"] == {"dueDateTime": None}
+
+    if remote != "cleared":
+        def ignore_clear(requests):
+            assert len(requests) == 1
+            receipt = dict(original)
+            if remote == "old_readback":
+                receipt.pop("dueDateTime")
+            return [WriteResult(200, receipt)]
+
+        monkeypatch.setattr(mailbox, "write", ignore_clear)
+
+    result = commit(request, preview(request))
+    saved = look(request, key[2])
+    if remote == "cleared":
+        assert result["success"] == 1
+        assert saved["sync_state"] == "synced"
+        assert saved["due_date"] is None and saved["baseline"]["due_date"] is None
+        call(request, "POST", "/outlook/pull")
+        assert look(request, key[2])["due_date"] is None
+    else:
+        assert result["failed"] == 1 and result["success"] == 0
+        assert "Outlook 仍保留截止日期" in saved["sync_error"]
+        assert saved["sync_state"] == "modified" and saved["due_date"] is None
+        assert saved["baseline"]["due_date"] == item["due_date"]
+
+
 def test_bulk_todo_due_date_and_undo(setup):
     request, _ = setup
     call(request, "POST", "/outlook/pull")

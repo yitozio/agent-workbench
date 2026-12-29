@@ -56,10 +56,107 @@ function select(entries, selected, attrs = {}) {
   } else picker.value = selected ?? "";
   return picker;
 }
+const _nativeInputValueDesc = typeof HTMLInputElement !== "undefined"
+  ? Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")
+  : null;
+
+function wrapDateInput(node) {
+  if (!node || !node.parentNode || node.parentElement?.classList.contains("wb-date-wrap")) return;
+  const wrap = document.createElement("span");
+  wrap.className = "wb-date-wrap";
+  if (node.classList.contains("project-date")) wrap.classList.add("is-fill");
+  const placeholder = document.createElement("span");
+  placeholder.className = "wb-date-placeholder";
+  placeholder.setAttribute("aria-hidden", "true");
+  placeholder.textContent = "yyyy/mm/dd";
+  const parent = node.parentNode;
+  parent.insertBefore(wrap, node);
+  wrap.append(node, placeholder);
+  wrap.classList.toggle("is-empty", !node.value);
+}
+
+let _dateWrapObserverStarted = false;
+function ensureDateWrapObserver() {
+  if (_dateWrapObserverStarted || typeof MutationObserver === "undefined" || !document.body) return;
+  _dateWrapObserverStarted = true;
+  const scan = root => {
+    if (!root || root.nodeType !== 1) return;
+    if (root.matches?.('input[type="date"].wb-date-input')) wrapDateInput(root);
+    root.querySelectorAll?.('input[type="date"].wb-date-input').forEach(wrapDateInput);
+  };
+  scan(document.body);
+  new MutationObserver(mutations => {
+    for (const m of mutations) {
+      for (const added of m.addedNodes) scan(added);
+    }
+  }).observe(document.body, {childList: true, subtree: true});
+}
+
+const DATE_VALUE_ERROR = "年份须为四位（0001–9999），且日期必须有效";
+function validISODateValue(raw) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw);
+  if (!match) return false;
+  const [year, month, day] = [Number(match[1]), Number(match[2]), Number(match[3])];
+  if (year < 1 || year > 9999 || month < 1 || month > 12) return false;
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+  return day >= 1 && day <= days;
+}
+function sanitizeDateValue(node) {
+  const raw = _nativeInputValueDesc?.get ? _nativeInputValueDesc.get.call(node) : node.value;
+  if (!raw) {
+    node.setCustomValidity("");
+    return;
+  }
+  const match = /^(-?\d+)-(\d{2})-(\d{2})$/.exec(raw);
+  const yearDigits = match ? match[1].replace("-", "") : "";
+  if (!match || yearDigits.length !== 4 || !validISODateValue(raw)) {
+    // Reject six-digit/out-of-range years (e.g. 202707) instead of keeping them in the date control.
+    if (_nativeInputValueDesc?.set) _nativeInputValueDesc.set.call(node, "");
+    node.setCustomValidity(DATE_VALUE_ERROR);
+    return;
+  }
+  node.setCustomValidity("");
+}
+
+function decorateDateInput(node) {
+  node.classList.add("wb-date-input");
+  if (!node.hasAttribute("min")) node.setAttribute("min", "0001-01-01");
+  if (!node.hasAttribute("max")) node.setAttribute("max", "9999-12-31");
+  const sync = () => {
+    sanitizeDateValue(node);
+    const empty = !node.value;
+    node.classList.toggle("is-empty", empty);
+    if (node.parentElement?.classList.contains("wb-date-wrap")) {
+      node.parentElement.classList.toggle("is-empty", empty);
+      if (node.classList.contains("project-date")) node.parentElement.classList.add("is-fill");
+    }
+  };
+  if (_nativeInputValueDesc?.get && _nativeInputValueDesc?.set) {
+    Object.defineProperty(node, "value", {
+      configurable: true,
+      enumerable: _nativeInputValueDesc.enumerable,
+      get() { return _nativeInputValueDesc.get.call(this); },
+      set(val) {
+        _nativeInputValueDesc.set.call(this, val ?? "");
+        sync();
+      },
+    });
+  }
+  node.addEventListener("input", sync);
+  node.addEventListener("change", sync);
+  node.addEventListener("blur", sync);
+  node.addEventListener("focus", sync);
+  sync();
+  if (document.body) ensureDateWrapObserver();
+  else document.addEventListener("DOMContentLoaded", ensureDateWrapObserver, {once: true});
+  return node;
+}
+
 function input(type, value = "", attrs = {}) {
   const node = el("input", {type, ...attrs});
   node.value = value ?? "";
-  return node;
+  return type === "date" ? decorateDateInput(node) : node;
 }
 function checks(label, active, attrs = {}) {
   const checkbox = el("input", {type: "checkbox", ...attrs});

@@ -281,7 +281,7 @@ function agendaRow(item, showProgress = false) {
     el("span", {class: "agenda-time"}, time),
     el("div", {class: "agenda-detail"},
       button(item.title, () => openItem(item), "todo-title agenda-title", {
-        title: [item.title, item.location, name].filter(Boolean).join("\n"),
+        title: [item.title, time, item.location, name].filter(Boolean).join("\n"),
       }),
       showProgress ? el("span", {class: "agenda-progress-label"}, "进行中") : null,
       item.location ? el("span", {class: "agenda-location"}, " · " + item.location) : null));
@@ -297,10 +297,11 @@ function agendaRow(item, showProgress = false) {
   return row;
 }
 
-function eventsOn(day) {
+function eventsOn(day, {filterCalendars = false} = {}) {
   const next = step(day, 1);
   return state.items.filter(item => item.kind === "event" && item.sync_state !== "deleted" && item.start_at &&
-      item.end_at && item.start_at < next + "T00:00:00" && item.end_at > day + "T00:00:00")
+      item.end_at && item.start_at < next + "T00:00:00" && item.end_at > day + "T00:00:00" &&
+      (!filterCalendars || filterIncludes(homeCalendarFilter.calendar, eventCalendarId(item))))
     .sort((a, b) => Number(b.all_day) - Number(a.all_day) || a.start_at.localeCompare(b.start_at));
 }
 
@@ -1093,6 +1094,139 @@ function lunarNote(day) {
 const homeTodoListStorage = "wb-home-todo-lists";
 const homeTodoListFilter = {list: []};
 const homeTodoUndatedStorage = "wb-home-todo-include-undated";
+const homeCalendarStorage = "wb-home-calendars";
+const homeCalendarFilter = {calendar: []};
+const HOME_TODAY_EVENT_LIMIT = 5;
+const HOME_UPCOMING_EVENT_LIMIT = 3;
+let homeTodayExpanded = false;
+const homeUpcomingExpandedDays = new Set();
+
+function homeCalendarChoices() {
+  const allEvents = state.items.filter(item => item.kind === "event" && item.sync_state !== "deleted");
+  const known = new Map();
+  for (const [id, entry] of calendarEntries) known.set(id, entry);
+  for (const entry of state.catalog.calendars || []) {
+    if (!known.has(entry.id)) known.set(entry.id, entry);
+  }
+  for (const item of allEvents) {
+    const id = eventCalendarId(item);
+    if (!known.has(id)) known.set(id, {id, name: item.container_name || "默认日历"});
+  }
+  return [...known.values()];
+}
+
+function homeLinkedExpiries(events, reminders, day) {
+  const linked = new Map();
+  for (const entry of reminders) {
+    if (!entry.event_id || entry.due_date !== day) continue;
+    const event = events.find(item => item.all_day && item.local_id === entry.event_id);
+    if (event && !linked.has(event.local_id)) linked.set(event.local_id, entry);
+  }
+  return linked;
+}
+
+function prioritizeHomeLinkedEvents(events, linked) {
+  return [...events].sort((a, b) => Number(linked.has(b.local_id)) - Number(linked.has(a.local_id)));
+}
+
+function pickHomeTodayEvents(events, now, linked = new Map()) {
+  if (homeTodayExpanded || events.length <= HOME_TODAY_EVENT_LIMIT) return {visible: events, remaining: 0};
+  const rank = item => isAgendaInProgress(item, now) ? 0 : !isAgendaPast(item, now) ? 1 : 2;
+  const ordered = [...events].sort((a, b) => rank(a) - rank(b) ||
+    Number(b.all_day) - Number(a.all_day) || a.start_at.localeCompare(b.start_at));
+  const limit = Math.max(HOME_TODAY_EVENT_LIMIT, linked.size);
+  return {visible: prioritizeHomeLinkedEvents(ordered, linked).slice(0, limit), remaining: events.length - limit};
+}
+
+function renderHomeAgendaPanels(today) {
+  const todayBody = el("div", {});
+  const upcomingBody = el("div", {class: "home-agenda-upcoming"});
+  const due = expiriesDue(today);
+  const reminders = (entries, showDate = false) => entries.length ? el("ul", {class: "todo-items expiry-list"},
+    entries.map(entry => expiryRow(entry, showDate ? dateLabel(entry.due_date,
+      entry.due_date.slice(0, 4) !== today.slice(0, 4)) : ""))) : null;
+  const todayReminders = due.filter(entry => entry.due_date <= today);
+  const laterReminders = due.filter(entry => entry.due_date > step(today, 7));
+  const calendars = homeCalendarChoices();
+  const hidden = new Set(readStored(homeCalendarStorage, []));
+  const selected = calendars.filter(({id}) => !hidden.has(id)).map(({id}) => id);
+  homeCalendarFilter.calendar = selected.length || !calendars.length ? selected : "none";
+  const allTodayAndWeek = [];
+  for (let offset = 0; offset <= 7; offset++) {
+    allTodayAndWeek.push(...eventsOn(step(today, offset)));
+  }
+  const entries = calendars.map(({id, name}) => [
+    id, name, {color: calendarColors.get(id) ?? "var(--sys-gray)"},
+    allTodayAndWeek.filter(item => eventCalendarId(item) === id).length,
+  ]);
+  const draw = () => {
+    todayAgenda.clear();
+    const now = Date.now();
+    const todayEvents = eventsOn(today, {filterCalendars: true});
+    const todayLinked = homeLinkedExpiries(todayEvents, todayReminders, today);
+    const standaloneToday = todayReminders.filter(entry => todayLinked.get(entry.event_id) !== entry);
+    const {visible: visibleToday, remaining: todayRemaining} = pickHomeTodayEvents(todayEvents, now, todayLinked);
+    const scope = homeCalendarFilter.calendar.length ? "所选日历" : "";
+    if (todayEvents.length) {
+      const list = el("ul", {class: "todo-items"}, visibleToday.map(item => agendaRow(item, true, todayLinked.get(item.local_id))));
+      const more = todayRemaining > 0 ?
+        button("+" + todayRemaining, () => { homeTodayExpanded = true; draw(); }, "agenda-more",
+          {title: "展开其余 " + todayRemaining + " 项日程", "aria-label": "展开其余 " + todayRemaining + " 项日程"}) :
+        (homeTodayExpanded && todayEvents.length > Math.max(HOME_TODAY_EVENT_LIMIT, todayLinked.size) ?
+          button("收起", () => { homeTodayExpanded = false; draw(); }, "agenda-more", {"aria-label": "收起今日日程"}) : null);
+      todayBody.replaceChildren(...[reminders(standaloneToday, true), list, more].filter(Boolean));
+    } else {
+      todayBody.replaceChildren(reminders(standaloneToday, true) || emptyLine((scope ? scope + "今天" : "今天") + "没有日程"));
+    }
+    const upcoming = [];
+    for (let day = step(today, 1), count = 0; count < 7; day = step(day, 1), count++) {
+      const events = eventsOn(day, {filterCalendars: true});
+      const dayReminders = due.filter(entry => entry.due_date === day);
+      if (!events.length && !dayReminders.length) continue;
+      const linked = homeLinkedExpiries(events, dayReminders, day);
+      const standalone = dayReminders.filter(entry => linked.get(entry.event_id) !== entry);
+      const limit = Math.max(HOME_UPCOMING_EVENT_LIMIT, linked.size);
+      const expanded = homeUpcomingExpandedDays.has(day);
+      const visible = expanded || events.length <= limit ?
+        events : prioritizeHomeLinkedEvents(events, linked).slice(0, limit);
+      const remaining = events.length - visible.length;
+      const more = remaining > 0 ?
+        button("+" + remaining, () => { homeUpcomingExpandedDays.add(day); draw(); }, "agenda-more",
+          {title: "展开其余 " + remaining + " 项日程", "aria-label": dateLabel(day) + " 展开其余 " + remaining + " 项日程"}) :
+        (expanded && events.length > limit ?
+          button("收起", () => { homeUpcomingExpandedDays.delete(day); draw(); }, "agenda-more",
+            {"aria-label": "收起" + dateLabel(day) + "日程"}) : null);
+      upcoming.push(el("li", {class: "agenda-day"},
+        el("h3", {}, dateLabel(day) + " " +
+          weekdays[(new Date(day + "T00:00:00Z").getUTCDay() + 6) % 7], lunarNote(day)),
+        reminders(standalone),
+        visible.length ? el("ul", {class: "todo-items"}, visible.map(item => agendaRow(item, false, linked.get(item.local_id)))) : null,
+        more));
+    }
+    upcomingBody.replaceChildren(
+      el("h3", {class: "home-agenda-subheading"}, "未来 7 天"),
+      upcoming.length ? el("ul", {class: "agenda-days"}, upcoming) :
+        laterReminders.length ? "" : emptyLine((scope ? scope + "未来 7 天" : "未来 7 天") + "没有日程"));
+    if (laterReminders.length) {
+      upcomingBody.append(el("div", {class: "home-agenda-later"},
+        el("h3", {class: "home-agenda-subheading"}, "更晚到期"), reminders(laterReminders, true)));
+    }
+    refreshTodayAgenda();
+  };
+  const filter = calendars.length ? multiFilter(homeCalendarFilter, "calendar", "日历", entries, () => {
+    writeStored(homeCalendarStorage, calendars.filter(({id}) => !filterIncludes(homeCalendarFilter.calendar, id)).map(({id}) => id));
+    draw();
+  }) : null;
+  if (filter) filter.dataset.align = "end";
+  draw();
+  const section = panel(["今天的日程", lunarNote(today)],
+    el("div", {class: "home-agenda-actions"}, filter,
+      button("打开日历", () => switchView("calendar"), "link"),
+      button("全部到期事项", openExpiryPage, "link")),
+    el("div", {class: "home-agenda-body"}, todayBody, upcomingBody));
+  section.classList.add("home-agenda");
+  return section;
+}
 const homeTodoImportance = {high: 0, normal: 1, low: 2};
 
 function compareHomeOutlookTodos(a, b) {

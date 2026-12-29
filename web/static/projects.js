@@ -497,7 +497,7 @@ function editProjectDates(projects, keys = ["start", "end"]) {
   }, dialogError), "primary");
   dialog(project ? project.name + " · 项目详情" : "设置 " + projects.length + " 个项目的日期",
     project ? el("p", {class: "open-path"}, project.path) : null,
-    el("div", {class: "project-date-form"}, controls.map((control, i) =>
+    el("div", {class: "project-date-form" + (keys.length === 2 ? " is-pair" : "")}, controls.map((control, i) =>
       el("label", {}, projectDateLabels[keys[i]], control, button("清空", () => { control.value = ""; })))),
     el("div", {class: "dialog-actions"}, save));
   return controls;
@@ -1073,8 +1073,35 @@ function projectGitBadge(project) {
   const git = project.git;
   if (git?.error) return el("small", {class: "project-git-badge git-missing", title: git.error}, "Git 状态不可用");
   const missing = git?.missing_branches || [];
-  return el("small", {class: "project-git-badge" + (missing.length ? " git-missing" : "")},
-    git ? [git.branch || "分离 HEAD", ...missing.map(name => "缺 " + name)].join(" · ") : "非 git");
+  const label = git ? [git.branch || "分离 HEAD", ...missing.map(name => "缺 " + name)].join(" · ") : "非 git";
+  const actionLabel = projectGitAction(project);
+  const cls = "project-git-badge" + (!git ? " is-non-git" : missing.length ? " git-missing" : "") + (actionLabel ? " is-clickable" : "");
+  if (actionLabel) {
+    return el("button", {
+      type: "button",
+      class: cls,
+      title: `${label} · 点击${actionLabel}`,
+      onclick: event => {
+        event.stopPropagation();
+        confirmAndOpenGitSetup(project, event.currentTarget);
+      },
+    }, label);
+  }
+  return el("small", {class: cls, title: label}, label);
+}
+
+async function confirmAndOpenGitSetup(project, control) {
+  const isInit = !project.git;
+  const ok = await askConfirm({
+    title: isInit ? "初始化 Git 仓库" : "补齐 main / dev 分支",
+    message: isInit
+      ? `确定为「${project.name}」初始化 Git 仓库并建立 main / dev 分支吗？按 Enter 立即确认。`
+      : `确定为「${project.name}」补齐缺失分支（${project.git.missing_branches.join("、")}）吗？按 Enter 立即确认。`,
+    confirmLabel: isInit ? "初始化" : "补齐分支",
+    cancelLabel: "取消",
+  });
+  if (!ok) return;
+  await openGitSetup(project, control);
 }
 
 async function openGitSetup(project, control) {

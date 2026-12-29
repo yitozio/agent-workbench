@@ -23,6 +23,64 @@
   padding: .7rem;
   min-width: 0;
 }
+.calendar-record-when { gap: .35rem; }
+.calendar-record-when-inputs {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(5.5rem, 7rem);
+  gap: .45rem;
+  align-items: center;
+}
+.calendar-record-when-inputs:has(input[hidden]) { grid-template-columns: minmax(0, 1fr); }
+.calendar-record-when-inputs .wb-date-wrap { width: 100%; }
+.calendar-record-calendar-control { min-width: 0; }
+.calendar-record-calendar-picker { min-width: 0; }
+.calendar-record-calendar-trigger, .calendar-record-calendar-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+}
+.calendar-record-calendar-trigger { width: 100%; }
+.calendar-record-calendar-trigger > :last-child { margin-left: auto; }
+.calendar-record-calendar-options {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  padding: 4px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--paper);
+  color: var(--ink);
+  box-shadow: 0 8px 24px #17294033;
+}
+.calendar-record-calendar-option {
+  width: 100%;
+  padding: 6px 9px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+}
+.calendar-record-calendar-option:focus,
+.calendar-record-calendar-option:hover,
+.calendar-record-calendar-option[aria-selected="true"] { background: var(--wash); }
+.calendar-record-calendar-name {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.calendar-record-swatch { width: .8rem; height: .8rem; border-radius: 2px; flex: none; }
+.calendar-suggest-options .calendar-record-calendar-field {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+}
+.calendar-suggest-options .calendar-record-calendar-field > span { color: var(--muted); font-size: 14px; flex: none; }
+.calendar-suggest-options .calendar-record-calendar-trigger { width: auto; max-width: min(220px, 60vw); }
 .calendar-record-mark { --category-color: var(--sys-blue); }
 .task-row-id .calendar-record-mark { margin-left: .35rem; }
 .calendar-merge-events {

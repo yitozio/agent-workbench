@@ -484,18 +484,32 @@ def push(store, connector: Connector, preview):
                 item = row["after"]
                 raw = result.data
                 remote_id = raw.get("id") or item["remote_id"]
-                if remote_id and not raw.get("lastModifiedDateTime"):
+                clearing_due = (operation == "update" and item["kind"] == "todo"
+                                and row["before"].get("due_date") is not None and item["due_date"] is None)
+                container = {"id": item["container_id"], "name": item["container_name"]}
+                # A successful PATCH response can omit the field or show an unapplied change.
+                receipt_has_due = (clearing_due and raw.get("id")
+                                   and connector.decode("todo", container, raw)["due_date"] is not None)
+                if remote_id and (clearing_due or not raw.get("lastModifiedDateTime")) and not receipt_has_due:
                     try:
                         raw = connector.current(dict(item, remote_id=remote_id)) or {}
-                    except ConnectorError:
+                    except ConnectorError as error:
+                        if clearing_due:
+                            message = f"无法核实 Outlook 截止日期是否已清除：{error}"
+                            record_failure(db, row, message)
+                            report(row, "failed", message)
+                            continue
                         raw = {}
                 if not raw.get("id") or not raw.get("lastModifiedDateTime"):
                     fail(db, row, WriteResult(502, {"error": {"message": "缺少写入回执，请先核对 Outlook"}}, True),
                          create=operation == "create")
                     continue
-                version = connector.decode(item["kind"], {
-                    "id": item["container_id"], "name": item["container_name"],
-                }, raw)
+                version = connector.decode(item["kind"], container, raw)
+                if clearing_due and version["due_date"] is not None:
+                    message = "Outlook 仍保留截止日期，未确认清除。请重试推送。"
+                    record_failure(db, row, message)
+                    report(row, "failed", message)
+                    continue
                 if row["operation"] == "move":
                     original = get_item(db, row["id"])
                     original.update(move_target=version, sync_error=None)
