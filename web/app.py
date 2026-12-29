@@ -197,7 +197,8 @@ class ContactEmail(BaseModel, extra="forbid"):
 
 
 class GitSetupConfirmation(BaseModel):
-    token: str
+    token: str | None = None
+    initialize: bool | None = None
 
 
 class ContactDetails(BaseModel, extra="forbid"):
@@ -344,6 +345,13 @@ class StateList(BaseModel, extra="forbid"):
 class SourceEntry(BaseModel, extra="forbid"):
     path: str
     label: str = ""
+    color: str | None = None
+
+
+class SourceProjectCreate(BaseModel):
+    source_path: str
+    name: str
+    status: str = "active"
 
 
 class SourceList(BaseModel, extra="forbid"):
@@ -1411,6 +1419,16 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
     def put_project_sources(body: SourceList):
         return {"sources": registry.set_sources([entry.model_dump() for entry in body.sources])}
 
+    @app.post("/api/sources/projects")
+    def create_source_project(body: SourceProjectCreate):
+        from workbench.projects import cached_git_info
+
+        try:
+            project = registry.create_source_project(body.source_path, body.name, body.status)
+        except FileExistsError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from None
+        return {**project, "git": cached_git_info(project["path"])}
+
     @app.post("/api/project-order/default")
     def change_project_order_default(restore: bool = False):
         registry.project_order_defaults(restore=restore)
@@ -1476,19 +1494,34 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
 
     @app.post("/api/projects/{identifier}/git-setup")
     def post_git_setup(identifier: str, body: GitSetupConfirmation):
-        from workbench.review_flow import setup_git
+        from workbench.projects import cached_git_info, invalidate_git_info
+        from workbench.review_flow import git_setup_plan, setup_git
 
         with TASK_CHANGES:
             project_id, plan = previews.get(body.token, "git-setup")
             if project_id != identifier:
                 raise ValueError("预览属于其他项目")
             project = project_of(identifier)
+            if body.token:
+                project_id, plan = previews.get(body.token, "git-setup")
+                if project_id != identifier:
+                    raise ValueError("预览属于其他项目")
+            else:
+                initialize = bool(body.initialize) if body.initialize is not None else not cached_git_info(project["path"], refresh=True)
+                plan = git_setup_plan(project, initialize)
             active_lock = project_agent_lock(project) if plan["initialize"] else None
             if active_lock and (active_lock["active_task"] or not active_lock["stale"]):
                 raise ValueError("项目有正在执行的任务，暂不能初始化 Git")
             result = setup_git(project, plan)
-            previews.discard(body.token)
-            return result
+            if body.token:
+                previews.discard(body.token)
+            invalidate_git_info(project["path"])
+            fresh_git = cached_git_info(project["path"], refresh=True)
+            if not fresh_git or fresh_git.get("error") or fresh_git.get("missing_branches"):
+                missing = ", ".join((fresh_git or {}).get("missing_branches") or [])
+                detail = (fresh_git or {}).get("error") or (f"仍缺分支：{missing}" if missing else "仓库仍未初始化")
+                raise ValueError("Git 校验未通过：" + detail)
+            return {**result, "git": fresh_git, "verified": True, "large": plan.get("large") or []}
 
     @app.put("/api/projects/{identifier}/review-settings")
     def put_review_settings(identifier: str, body: ReviewSettings):
@@ -1505,9 +1538,14 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
     @app.post("/api/projects/{identifier}/branch-cleanup")
     def post_branch_cleanup(identifier: str):
         from workbench.branch_cleanup import run
+        from workbench.projects import cached_git_info, invalidate_git_info
 
         with TASK_CHANGES:
-            return run(project_of(identifier))
+            project = project_of(identifier)
+            result = run(project)
+            invalidate_git_info(project["path"])
+            cached_git_info(project["path"], refresh=True)
+            return result
 
     @app.get("/api/projects/{identifier}/review-launch")
     def get_review_launch(identifier: str):

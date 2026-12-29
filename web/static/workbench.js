@@ -237,10 +237,9 @@ function noSourcesGuide() {
 }
 async function openSourcesPanel() {
   if (view !== "projects" && !await switchView("projects")) return;
-  wb.statesOpen = false;
-  wb.sourcesOpen = true;
+  projectList.mode = "sources";
   renderProjects();
-  $("projects-view").querySelector(".sources-panel input")?.focus();
+  $("projects-view").querySelector(".sources-panel input[type=text]")?.focus();
 }
 
 function isAgendaInProgress(item, now) {
@@ -311,13 +310,79 @@ function eventsOn(day, {filterCalendars = false} = {}) {
     .sort((a, b) => Number(b.all_day) - Number(a.all_day) || a.start_at.localeCompare(b.start_at));
 }
 
+const wbUndoStack = [];
+let wbUndoBusy = false;
+const WB_UNDO_LIMIT = 20;
+
+function pushUndo(label, undoFn) {
+  const entry = {label, undo: undoFn, used: false};
+  wbUndoStack.push(entry);
+  if (wbUndoStack.length > WB_UNDO_LIMIT) wbUndoStack.shift();
+  return button("撤销", () => runUndoEntry(entry), "toast-action");
+}
+
+async function runUndoEntry(entry = null) {
+  if (wbUndoBusy) return;
+  const target = entry || wbUndoStack.at(-1);
+  if (!target || target.used) return;
+  target.used = true;
+  const idx = wbUndoStack.indexOf(target);
+  if (idx >= 0) wbUndoStack.splice(idx, 1);
+  wbUndoBusy = true;
+  try {
+    await target.undo();
+    toast("已撤销：" + target.label, "success", null, 3000);
+  } catch (error) {
+    toast("撤销失败：" + error.message, "error");
+  } finally {
+    wbUndoBusy = false;
+  }
+}
+
+function toastWithUndo(message, label, undoFn) {
+  const undoBtn = pushUndo(label, undoFn);
+  toast(message, "success", undoBtn, 8000);
+}
+
+async function restoreProjectStatuses(pairs) {
+  const byStatus = new Map();
+  for (const [id, prevStatus] of pairs) {
+    if (!prevStatus) continue;
+    if (!byStatus.has(prevStatus)) byStatus.set(prevStatus, []);
+    byStatus.get(prevStatus).push(id);
+  }
+  for (const [prevStatus, ids] of byStatus) {
+    await api("/projects", "POST", {ids, status: prevStatus});
+  }
+  await loadWorkbench();
+}
+
+document.addEventListener("keydown", event => {
+  if (event.isComposing || event.defaultPrevented) return;
+  if (!(event.ctrlKey || event.metaKey) || event.shiftKey || event.altKey) return;
+  if (event.key.toLowerCase() !== "z") return;
+  if (!["board", "projects", "home"].includes(view)) return;
+  if (document.querySelector("dialog[open]")) return;
+  if (event.target?.closest?.("input, textarea, select, [contenteditable='true'], [contenteditable='']")) return;
+  if (!wbUndoStack.length) return;
+  event.preventDefault();
+  runUndoEntry();
+});
+
 function projectTodoRow(todo, {showProject = false} = {}) {
   const done = todo.status === "done";
   const box = el("input", {type: "checkbox", "aria-label": (done ? "取消完成 " : "完成 ") + todo.title});
   box.checked = done;
   box.addEventListener("change", () => action(box, async () => {
-    await api("/project-todos/" + todo.id, "PATCH", {status: box.checked ? "done" : "open"});
+    const prevStatus = done ? "done" : "open";
+    const nextStatus = box.checked ? "done" : "open";
+    await api("/project-todos/" + todo.id, "PATCH", {status: nextStatus});
     await loadWorkbench();
+    const label = (nextStatus === "done" ? "完成" : "取消完成") + "「" + todo.title + "」";
+    toastWithUndo("已" + label, label, async () => {
+      await api("/project-todos/" + todo.id, "PATCH", {status: prevStatus});
+      await loadWorkbench();
+    });
   }));
   const remove = button("×", async event => {
     const control = event.currentTarget;
@@ -1635,10 +1700,12 @@ function projectCard(card, items) {
       pickBoardItem(event.currentTarget, event, $("board-view"), ".project-head[data-key]", true);
     }, oncontextmenu: event => boardProjectMenu(event, card)},
       el("span", {class: "drag-handle", draggable: "true", title: "拖动调整顺序", "aria-hidden": "true"}, "⋮⋮"),
+      foldBtn,
+      projectGitBadge(card) || el("span", {class: "project-git-badge-placeholder", "aria-hidden": "true"}),
       wb.renaming?.id === card.id ? el("span", {class: "project-name renaming"}, renameField(card)) :
         clickOrDouble(button(card.name, null, "project-name", {title: "单击打开项目目录 · 双击重命名 · 右键更多"}),
           () => openProjectDialog(card), () => startRename(card)),
-      projectGitBadge(card), projectAgentLockBadge(card),
+      projectAgentLockBadge(card),
       el("span", {class: "project-path", title: card.path}, card.path),
       card.description ? el("span", {class: "wb-goal", title: card.description_full}, card.description) : null,
       count,
@@ -1815,10 +1882,12 @@ function boardProjectActions(cards) {
   const states = Object.entries(projectStates).map(([state, label]) => {
     const eligible = cards.filter(card => card.status !== state);
     return {label: "设为" + label, dot: state, count: eligible.length, run: control => action(control, async () => {
+      const previous = eligible.map(card => [card.id, card.status]);
       await api("/projects", "POST", {ids: eligible.map(card => card.id), status: state});
       await loadWorkbench();
-      toast(eligible.length + " 个项目已设为" + label +
-        selectionSkipSummary(cards.length - eligible.length, ["已经是" + label], "个"));
+      const msg = eligible.length + " 个项目已设为" + label +
+        selectionSkipSummary(cards.length - eligible.length, ["已经是" + label], "个");
+      toastWithUndo(msg, eligible.length + " 个项目设为" + label, () => restoreProjectStatuses(previous));
     })};
   });
   const available = cards.filter(card => card.available);
@@ -2480,6 +2549,8 @@ async function switchView(name) {
     calendarRangeKey = undefined;
   }
   view = name;
+  const subtabsBar = $("projects-subtabs");
+  if (subtabsBar) subtabsBar.hidden = name !== "projects";
   render();
   if (view === "todo") refreshSuggestionCount();
   if (view === "calendar") refreshCalendarCompletions().catch(() => {});

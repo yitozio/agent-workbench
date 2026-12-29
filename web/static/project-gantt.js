@@ -163,7 +163,13 @@ function renderProjectGantt(host, projects, selection) {
       }
     } else if (!project.missing) {
       track.classList.add("gantt-unset");
-      track.addEventListener("pointerdown", event => drag(event, track, project, "create", null, null));
+    }
+    if (!project.missing) {
+      track.addEventListener("dblclick", event => {
+        if (event.target.closest(".gantt-bar, .gantt-handle, .gantt-marker")) return;
+        event.stopPropagation();
+        editProjectDates([project], ["start", "end"]);
+      });
     }
     const label = wb.renaming?.id === project.id ? renameField(project) :
       button(project.name, event => {
@@ -180,8 +186,8 @@ function renderProjectGantt(host, projects, selection) {
         event.preventDefault();
         if (!host.classList.contains("gantt-dragging") && !dragged) selection.menu(event, project);
       },
-    }, el("div", {class: "gantt-label", role: "rowheader"}, label,
-      project.missing ? missingStatus(project, {fix: false}) : statusPill(project.status)), track);
+    }, el("div", {class: "gantt-label", role: "rowheader"},
+      project.missing ? missingStatus(project, {fix: false}) : statusPill(project.status), label), track);
   }
 
   function drag(event, track, project, mode, start, end, bar = null) {
@@ -335,6 +341,40 @@ function renderProjectGantt(host, projects, selection) {
   centerOn(projectGantt.center ?? today + .5);
   scroller.scrollTop = oldTop;
   scroller.addEventListener("scroll", captureCenter);
+  scroller.addEventListener("pointerdown", event => {
+    if (event.button !== 0 || !event.isPrimary || host.classList.contains("gantt-dragging")) return;
+    if (!event.target.closest(".gantt-track, .gantt-axis")) return;
+    if (event.target.closest(".gantt-bar, .gantt-handle, .gantt-marker, button, input, select, textarea, a")) return;
+    const pointer = event.pointerId;
+    const startX = event.clientX;
+    const startLeft = scroller.scrollLeft;
+    let moved = false;
+    const move = next => {
+      if (next.pointerId !== pointer) return;
+      const dx = next.clientX - startX;
+      if (!moved && Math.abs(dx) < 3) return;
+      if (!moved) {
+        moved = dragged = true;
+        host.classList.add("gantt-panning");
+        try { scroller.setPointerCapture(pointer); } catch {}
+      }
+      scroller.scrollLeft = startLeft - dx;
+    };
+    const cleanup = () => {
+      scroller.removeEventListener("pointermove", move);
+      scroller.removeEventListener("pointerup", cleanup);
+      scroller.removeEventListener("pointercancel", cleanup);
+      if (scroller.hasPointerCapture?.(pointer)) scroller.releasePointerCapture(pointer);
+      if (moved) {
+        host.classList.remove("gantt-panning");
+        captureCenter();
+        setTimeout(() => { dragged = false; }, 0);
+      }
+    };
+    scroller.addEventListener("pointermove", move);
+    scroller.addEventListener("pointerup", cleanup);
+    scroller.addEventListener("pointercancel", cleanup);
+  });
   scroller.addEventListener("wheel", event => {
     if (!(event.ctrlKey || event.metaKey) || !event.deltaY) return;
     event.preventDefault();

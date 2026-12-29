@@ -110,6 +110,42 @@ def states_from(raw):
     return states
 
 
+_WIN_RESERVED_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+_WIN_INVALID_CHARS = set('<>:"/\\|?*')
+
+
+def validate_subproject_name(raw_name):
+    if not isinstance(raw_name, str) or not raw_name:
+        raise ValueError("请填写子项目名称")
+    if raw_name.startswith("."):
+        raise ValueError("子项目名称不能以「.」开头")
+    if raw_name.endswith((" ", ".")):
+        raise ValueError("子项目名称不能以空格或「.」结尾")
+    if ".." in raw_name or "/" in raw_name or "\\" in raw_name:
+        raise ValueError("子项目名称不能包含路径分隔符或「..」")
+    if any(ord(ch) < 32 or ch in _WIN_INVALID_CHARS for ch in raw_name):
+        raise ValueError('子项目名称不能包含控制字符或 <>:"/\\|?*')
+    stem = raw_name.split(".", 1)[0].upper()
+    if stem in _WIN_RESERVED_NAMES:
+        raise ValueError(f"「{raw_name}」是系统保留名称，请换一个")
+    return raw_name
+
+
+def _clean_source_color(value):
+    if value is None:
+        return ""
+    text = str(value).strip().lower()
+    if not text:
+        return ""
+    if not STATE_COLOR.match(text):
+        raise ValueError(f"来源背景色必须是 #rrggbb 格式：{value}")
+    return text
+
+
 def sources_from(raw):
     if raw is None:
         return DEFAULT_SOURCES
@@ -296,11 +332,12 @@ class Registry:
         for raw in self.extra_paths:
             entry = Path(raw)
             if entry.is_dir():
-                found.setdefault(project_id(entry), (str(entry), entry.name, "单独登记"))
+                found.setdefault(project_id(entry), (str(entry), entry.name, "独立项目"))
         scanned_labels = {source["label"] for source in self.sources if Path(source["path"]).is_dir()}
         discovered = []
         with self.transaction() as db:
             db.execute("BEGIN IMMEDIATE")
+            db.execute("UPDATE projects SET source = '独立项目' WHERE source = '单独登记'")
             known = {row["id"]: row for row in db.execute("SELECT id, source, path FROM projects")}
             for identifier, (path, name, label) in found.items():
                 if identifier in known:
@@ -600,7 +637,7 @@ class Registry:
             raise ValueError(f"目标已存在「{new.name}」，请换个路径")
         source = self._source_label(new)
         if source is None and project_id(new) not in {project_id(path) for path in self.extra_paths}:
-            raise ValueError("目标必须是来源目录下的一级项目文件夹，或已单独登记的路径")
+            raise ValueError("目标必须是来源目录下的一级项目文件夹，或已添加为独立项目的路径")
         if not new.parent.is_dir() or (new.name.startswith(".") and source is not None):
             raise ValueError("目标父目录不存在，或目标名称不会被工作台扫描")
         new_id = project_id(new)
@@ -698,7 +735,7 @@ class Registry:
                     scope = sorted({new_id if entry == old_id else entry for entry in scope})
                     db.execute("UPDATE agents SET scope = ? WHERE id = ?", (json.dumps(scope), row["id"]))
         db.execute("UPDATE projects SET path = ?, name = ?, source = ?, missing = 0 WHERE id = ?",
-                   (str(new), Path(new).name, source or "单独登记", new_id))
+                   (str(new), Path(new).name, source or "独立项目", new_id))
         if merge:
             # Folder files win on the next sync; until then the database copies are written into
             # the folder only where the folder has none.
@@ -728,7 +765,7 @@ class Registry:
         if new.name.startswith("."):
             raise ValueError("以句点开头的文件夹不会被工作台扫描")
         if self._source_label(new) is None and project_id(new) not in {project_id(p) for p in self.extra_paths}:
-            raise ValueError("新目录必须是来源目录下的一级文件夹，或已单独登记的路径")
+            raise ValueError("新目录必须是来源目录下的一级文件夹，或已添加为独立项目的路径")
         new_id = project_id(new)
         if new_id == identifier:
             raise ValueError("新目录就是原来的目录")
@@ -1401,6 +1438,12 @@ def _refresh_git_info(key, path, clock):
     finally:
         with _git_info_lock:
             _git_refreshing.discard(key)
+
+
+def invalidate_git_info(path):
+    """Drop the cached git_info entry for a project path."""
+    with _git_info_lock:
+        _git_info_cache.pop(str(path), None)
 
 
 def cached_git_info(path, *, ttl=GIT_INFO_TTL, clock=time.monotonic, refresh=False, stale_ok=False):

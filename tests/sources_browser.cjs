@@ -19,7 +19,7 @@ async function main(url) {
   const toast = page.locator("#toast:popover-open");
   try {
     await page.goto(url + "/#projects");
-    await page.locator("#projects-sources").click();
+    await page.getByRole("radio", {name: "来源目录"}).click();
     const panel = page.getByRole("region", {name: "来源目录"});
     await panel.waitFor();
     const before = await panel.locator(".source-row:not(.source-add) code").count();
@@ -52,12 +52,12 @@ async function main(url) {
     assert.equal(await panel.locator(".source-row:not(.source-add) code").count(), before + 1);
     await panel.getByRole("button", {name: "打开日志文件夹"}).waitFor();
     if (shots) await page.screenshot({path: join(shots, "source-added.png")});
-    await page.locator("#projects-sources").click();
+    await page.getByRole("radio", {name: "列表"}).click();
     await page.getByText("浏览器新项目", {exact: true}).first().waitFor({timeout: 10000});
     if (shots) await page.screenshot({path: join(shots, "project-listed.png")});
 
     // Leave the fixture as it was.
-    await page.locator("#projects-sources").click();
+    await page.getByRole("radio", {name: "来源目录"}).click();
     const row = panel.locator(".source-row", {has: page.locator("code", {hasText: folder})});
     await row.getByRole("button", {name: "移除"}).click();
     await toast.filter({hasText: "已移除来源「浏览器来源」"}).waitFor({timeout: 10000});

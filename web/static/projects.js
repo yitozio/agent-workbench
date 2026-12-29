@@ -4,6 +4,7 @@
 // drag a marquee to select, sortable columns, and a floating action bar for the selection.
 const projectOrder = status => Object.keys(projectStates).indexOf(status);
 const projectColumns = [
+  {key: "status", label: "状态"},
   {key: "name", label: "项目"},
   {key: "source", label: "来源"},
   {key: "activity", label: "最后活动"},
@@ -59,19 +60,26 @@ function relativeDay(iso) {
 }
 
 function statusPill(status) {
-  return el("span", {class: "pill state-" + status}, el("i", {"aria-hidden": "true"}), projectStates[status]);
+  return el("span", {class: "pill state-" + status, title: projectStates[status]}, el("i", {"aria-hidden": "true"}), projectStates[status]);
 }
 
 async function setProjectStatus(ids, status, control) {
   let saved = false;
   await action(control, async () => {
+    const previous = ids.map(id => [id, (wb.projects || []).find(project => project.id === id)?.status])
+      .filter(([, prev]) => prev && prev !== status);
     const result = await api("/projects", "POST", {ids, status});
     saved = true;
     const activity = new Map((wb.projects || []).map(project => [project.id, project.last_activity]));
     wb.projects = result.projects.map(project => ({...project, last_activity: activity.get(project.id) || ""}));
     wb.board = wb.active = null;
     renderProjects();
-    toast(ids.length + " 个项目已设为" + projectStates[status]);
+    const label = ids.length + " 个项目设为" + projectStates[status];
+    if (previous.length && typeof toastWithUndo === "function") {
+      toastWithUndo(ids.length + " 个项目已设为" + projectStates[status], label, () => restoreProjectStatuses(previous));
+    } else {
+      toast(ids.length + " 个项目已设为" + projectStates[status]);
+    }
   });
   return saved;
 }
@@ -344,25 +352,145 @@ async function saveSources(sources, control, message) {
   });
 }
 
+function normalizeWinPath(raw) {
+  return String(raw || "").trim().replace(/^"+|"+$/g, "").replace(/[\\/]+$/g, "").replace(/\//g, "\\").toLowerCase();
+}
+
+function parentWinPath(raw) {
+  const norm = normalizeWinPath(raw);
+  const idx = norm.lastIndexOf("\\");
+  return idx > 0 ? norm.slice(0, idx) : "";
+}
+
+function pathBasename(raw) {
+  const trimmed = String(raw || "").trim().replace(/^"+|"+$/g, "").replace(/[\\/]+$/g, "");
+  const idx = Math.max(trimmed.lastIndexOf("\\"), trimmed.lastIndexOf("/"));
+  return idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
+}
+
 function singleProjectsPanel() {
-  const save = (paths, control) => action(control, async () => {
+  const save = (paths, control, message) => action(control, async () => {
     const result = await api("/project-extra-paths", "PUT", paths);
     wb.extraPaths = result.extra_paths;
     wb.board = wb.active = null;
+    if (message) toast(message, "success");
     await loadWorkbench();
   });
   const paths = wb.extraPaths || [];
-  const path = input("text", "", {placeholder: "项目目录完整路径", "aria-label": "单个项目目录"});
-  const submit = el("button", {class: "primary", type: "submit"}, "添加单个目录为项目");
-  const form = el("form", {class: "source-row source-add"}, path, submit);
+  const projectsByPath = new Map((wb.projects || []).map(p => [normalizeWinPath(p.path), p]));
+  const path = input("text", "", {placeholder: "输入独立项目目录完整路径，如 D:\\MyProject", "aria-label": "独立项目目录"});
+  const hint = el("p", {class: "independent-feedback", role: "alert", hidden: true});
+  const showHint = text => {
+    hint.textContent = text;
+    hint.hidden = !text;
+  };
+  const submit = el("button", {class: "primary", type: "submit"}, "添加独立项目");
+  const form = el("form", {class: "settings-card-add independent-add"}, path, submit);
+  path.addEventListener("input", () => showHint(""));
   form.addEventListener("submit", event => {
     event.preventDefault();
-    if (path.value.trim()) save([...paths, path.value.trim()], submit);
+    const raw = path.value.trim().replace(/^"+|"+$/g, "");
+    if (!raw) {
+      showHint("请输入项目目录的完整路径");
+      path.focus();
+      return;
+    }
+    const norm = normalizeWinPath(raw);
+    if (paths.some(entry => normalizeWinPath(entry) === norm)) {
+      showHint("该目录已在独立项目列表中，无需重复添加");
+      path.focus();
+      return;
+    }
+    const parent = parentWinPath(raw);
+    const coveredBy = (wb.sources || []).find(s => normalizeWinPath(s.path) === parent);
+    if (coveredBy) {
+      showHint("该目录已位于来源目录「" + coveredBy.label + "」下，工作台会自动扫描，无需重复添加为独立项目");
+      path.focus();
+      return;
+    }
+    showHint("");
+    save([...paths, raw], submit, "已添加独立项目「" + pathBasename(raw) + "」");
   });
-  return el("section", {"aria-label": "单独登记的项目"}, el("h3", {}, "单独登记的项目"),
-    paths.map(entry => el("div", {class: "source-row"}, el("code", {class: "source-path"}, entry),
-      button("移除登记", event => save(paths.filter(value => value !== entry), event.currentTarget), "bar-btn plain"))),
+  const rows = paths.map(entry => {
+    const matched = projectsByPath.get(normalizeWinPath(entry));
+    const displayName = matched?.name || pathBasename(entry) || entry;
+    const isMissing = Boolean(matched?.missing);
+    const badge = el("span", {class: "independent-badge" + (isMissing ? " missing" : " ok")},
+      isMissing ? "目录不存在" : "正常");
+    const openBtn = matched && !isMissing ? button("打开目录", event => action(event.currentTarget, async () => {
+      await api("/projects/" + encodeURIComponent(matched.id) + "/open", "POST", {app: "explorer"});
+      toast("已打开「" + displayName + "」");
+    }), "bar-btn plain") : null;
+    const removeBtn = button("移除", event => save(paths.filter(value => value !== entry), event.currentTarget,
+      "已移出独立项目「" + displayName + "」，磁盘文件未改动"), "bar-btn plain", {
+      title: "仅移出工作台，不删除磁盘上的文件",
+    });
+    return el("div", {class: "source-row independent-row" + (isMissing ? " missing" : "")},
+      el("div", {class: "independent-meta"},
+        el("strong", {class: "independent-name", title: displayName}, displayName),
+        el("code", {class: "source-path", title: entry}, entry)),
+      badge,
+      el("div", {class: "source-actions"}, openBtn, removeBtn));
+  });
+  return el("section", {class: "settings-card independent-panel", "aria-label": "独立项目"},
+    el("header", {class: "settings-card-head"},
+      el("h2", {}, "独立项目"),
+      el("p", {class: "wb-hint"}, "来源目录自动扫描其下的一级子文件夹；独立项目用于直接引入单个不在来源目录中的项目文件夹。")),
+    rows.length ? el("div", {class: "settings-card-list"}, rows)
+      : el("p", {class: "settings-card-empty"}, "还没有独立项目"),
+    hint,
     form);
+}
+
+function openCreateSubprojectDialog(sourcePath, sourceLabel, control = null) {
+  const nameInput = input("text", "", {
+    placeholder: "输入新文件夹名称，例如 my-project",
+    "aria-label": "子项目名称",
+    required: "",
+  });
+  const stateChoices = (wb.states || [{key: "active", label: "活动"}, {key: "dormant", label: "休眠"}])
+    .map(entry => [entry.key, entry.label]);
+  const statusSelect = select(stateChoices, stateChoices.some(([k]) => k === "active") ? "active" : stateChoices[0]?.[0]);
+  statusSelect.setAttribute("aria-label", "初始状态");
+  const submit = event => {
+    event?.preventDefault?.();
+    const rawName = nameInput.value;
+    if (!rawName.trim()) {
+      nameInput.focus();
+      return;
+    }
+    action(submitBtn, async () => {
+      const created = await api("/sources/projects", "POST", {
+        source_path: sourcePath,
+        name: rawName,
+        status: statusSelect.value,
+      });
+      if ($("dialog").open) $("dialog").close();
+      await loadWorkbench();
+      toast("已新建子项目「" + created.name + "」", "success");
+      requestAnimationFrame(() => {
+        const target = [...document.querySelectorAll(".project-card, .project-row, [data-project-id]")]
+          .find(node => node.dataset?.projectId === created.id || node.textContent.includes(created.name));
+        if (target) {
+          target.scrollIntoView({behavior: "smooth", block: "center"});
+          target.classList.add("flash-highlight");
+          setTimeout(() => target.classList.remove("flash-highlight"), 1600);
+        }
+      });
+    }, dialogError);
+  };
+  const submitBtn = el("button", {type: "submit", class: "primary"}, "创建");
+  dialog("新建子项目 · " + (sourceLabel || sourcePath),
+    el("form", {class: "create-subproject-form", onsubmit: submit},
+      el("div", {class: "field"},
+        el("span", {}, "目标来源目录"),
+        el("code", {class: "source-path"}, sourcePath)),
+      field("子项目名称", nameInput),
+      field("初始状态", statusSelect),
+      el("div", {class: "form-actions"},
+        button("取消", () => $("dialog").close(), "outline"),
+        submitBtn)));
+  nameInput.focus();
 }
 
 function sourcesPanel() {
@@ -401,10 +529,17 @@ function sourcesPanel() {
       "aria-label": "调整「" + source.label + "」的顺序"}, "⋮⋮");
     const row = el("div", {class: "source-row" + (handle ? " source-sortable" : "") + (gone ? " missing" : "")}, handle, label,
       el("code", {class: "source-path", title: source.path}, source.path),
-      gone ? el("small", {class: "missing-tag"}, MISSING_LABEL) : null,
-      gone ? button("重新定位…", event => relocateSource(source, event.currentTarget), "bar-btn plain", {
-        title: "来源目录被改名或移走后，改到新位置，里面同名的项目会自动重新关联"}) : null,
-      remove);
+      el("div", {class: "source-actions"},
+        gone ? el("small", {class: "missing-tag"}, MISSING_LABEL) : null,
+        gone ? button("重新定位…", event => relocateSource(source, event.currentTarget), "bar-btn plain", {
+          title: "来源目录被改名或移走后，改到新位置，里面同名的项目会自动重新关联"}) : null,
+        createSub,
+        remove));
+    if (!gone) {
+      row.addEventListener("contextmenu", event => {
+        showContextMenu(event, [{label: "新建子项目…", run: () => openCreateSubprojectDialog(source.path, source.label)}]);
+      });
+    }
     if (handle) bindDrag(row, handle, index, source.label, move);
     return row;
   });
@@ -419,14 +554,18 @@ function sourcesPanel() {
   for (const box of [path, alias]) box.addEventListener("keydown", event => {
     if (event.key === "Enter" && !event.isComposing) add();
   });
-  return el("section", {class: "sources-panel", "aria-label": "来源目录"},
-    el("p", {class: "wb-hint"}, "工作台扫描这些目录下的一级文件夹作为项目。拖动左侧把手调整来源顺序。改别名直接在框里改，回车保存；移除只是不再扫描，不删除任何文件。",
-      " 添加出错时可", button("打开日志文件夹", event => {
-        event.currentTarget.disabled = true;
-        openLogFolder(event.currentTarget);
-      }, "bar-btn plain", {title: "打开数据目录下的 data 文件夹，workbench.log 记录了服务端报错"})),
-    rows.length ? rows : el("p", {class: "todo-empty"}, "还没有来源目录"),
-    el("div", {class: "source-row source-add"}, alias, path, addButton), singleProjectsPanel());
+  return el("div", {class: "projects-settings-page"},
+    el("section", {class: "settings-card sources-panel", "aria-label": "来源目录"},
+      el("header", {class: "settings-card-head"},
+        el("h2", {}, "来源目录"),
+        el("p", {class: "wb-hint"}, "工作台扫描这些目录下的一级文件夹作为项目。拖动左侧把手调整来源顺序。改别名直接在框里改，回车保存；移除只是不再扫描，不删除任何文件。",
+          " 添加出错时可", button("打开日志文件夹", event => {
+            event.currentTarget.disabled = true;
+            openLogFolder(event.currentTarget);
+          }, "bar-btn plain", {title: "打开数据目录下的 data 文件夹，workbench.log 记录了服务端报错"}))),
+      rows.length ? el("div", {class: "settings-card-list"}, rows) : el("p", {class: "settings-card-empty"}, "还没有来源目录"),
+      el("div", {class: "settings-card-add source-add-row"}, alias, path, addButton)),
+    singleProjectsPanel());
 }
 
 function closeProjectsPanel(restoreFocus = false) {
@@ -624,13 +763,58 @@ function renderProjects() {
     "共 " + all.length + " 个项目 · " + shownStates.map(key => stateNames[key] + " " + counts[key]).join(" · ") :
     "正在扫描项目目录…";
 
+  const subtabsControl = segmentedFilter([
+    ["list", "列表"],
+    ["gantt", "甘特图"],
+    ["sources", "来源目录"],
+    ["states", "状态"],
+    ["schedules", "定时任务"],
+  ], mode, "项目管理视图", value => {
+    projectList.mode = value;
+    if (value === "list" || value === "gantt") writeStored("wb-projects-view", value);
+    if (["sources", "states", "schedules"].includes(value)) {
+      wb.chosen.clear();
+      const bar = $("project-selection");
+      if (bar) {
+        bar.hidden = true;
+        bar.classList.remove("shown");
+      }
+    }
+    renderProjects();
+    if (value === "gantt") refreshProjectGanttTasks();
+  });
+  const subtabsHost = $("projects-subtabs");
+  if (subtabsHost) {
+    subtabsHost.hidden = view !== "projects";
+    subtabsHost.replaceChildren(subtabsControl);
+  }
+
+  const sidebar = $("projects-sidebar");
+  if (sidebar) sidebar.hidden = isSettings;
+
+  if (mode === "schedules") {
+    void showDispatchSchedules(null, $("projects-view"));
+    return;
+  }
+  if (isSettings) {
+    const bar = $("project-selection");
+    if (bar) {
+      bar.hidden = true;
+      bar.classList.remove("shown");
+    }
+    const content = mode === "sources" ? sourcesPanel()
+      : el("div", {class: "projects-settings-page"}, statesPanel());
+    $("projects-view").replaceChildren(content);
+    return;
+  }
+
   const search = input("search", wb.query, {placeholder: "搜索", "aria-label": "搜索项目或备注"});
   search.addEventListener("input", () => {
     wb.query = search.value;
     drawRows();
   });
   const toolbar = el("div", {class: "mac-toolbar"},
-    button("文件管理器", event => action(event.currentTarget, openFileManagerSettings)),
+    button("资源管理器配置", event => action(event.currentTarget, openFileManagerSettings)),
     el("label", {class: "mac-search"}, el("span", {"aria-hidden": "true"}, "⌕"), search),
     segmentedFilter([["list", "列表"], ["gantt", "甘特图"]], projectList.mode, "项目视图", value => {
       projectList.mode = value;
@@ -670,11 +854,9 @@ function renderProjects() {
     "aria-label": "批量操作", hidden: true});
   if (!bar.isConnected) document.body.append(bar);
 
-  $("projects-sources").setAttribute("aria-expanded", String(Boolean(wb.sourcesOpen)));
-  $("projects-states").setAttribute("aria-expanded", String(Boolean(wb.statesOpen)));
-  $("projects-view").replaceChildren(...[toolbar, wb.statesOpen ? statesPanel() : null, wb.sourcesOpen ? sourcesPanel() : null,
-    wb.sourcesOpen ? null : noSourcesGuide(), missingBanner(all),
-    gantt ? null : el("p", {class: "wb-hint"}, "点击选择，⌘/Ctrl 点击多选，⇧ 点击连续选择，在列表中拖动可框选；双击项目名重命名目录，右键更多操作。点右上角「来源目录」增删来源或改别名。备注和待办写在各项目的 .workbench 文件夹（note.md、todos.md，可直接编辑），重命名会改动磁盘目录名，其他内容只读。"),
+  $("projects-view").replaceChildren(...[toolbar,
+    noSourcesGuide(), missingBanner(all),
+    gantt ? null : el("p", {class: "wb-hint project-list-hint"}, "点选 / ⌘或Ctrl 多选 / Shift 连选 / 拖动框选；双击项目名重命名目录，右键更多；备注与待办存于项目 .workbench。"),
     gantt ? el("div", {id: "project-gantt"}) : list].filter(Boolean));
   renderProjectsSidebar(stateNames, shownStates, counts, drawRows);
   if (!gantt) bindMarquee(list, body);
@@ -720,10 +902,11 @@ function renderProjects() {
         wb.chosen.has(project.id) && wb.chosen.size > 1 ? [...wb.chosen] : [project.id], value, control),
       {"aria-label": project.name + " 的状态", class: "pill-select"});
       const note = input("text", project.note, {placeholder: "添加备注", "aria-label": project.name + " 的备注",
-        title: "保存在项目目录的 .workbench/note.md"});
+        title: project.note || "保存在项目目录的 .workbench/note.md"});
       note.addEventListener("change", () => action(note, async () => {
         await api("/projects", "POST", {ids: [project.id], note: note.value});
         project.note = note.value.trim();
+        note.title = project.note || "保存在项目目录的 .workbench/note.md";
       }));
       return el("div", {
         class: "mac-row" + (project.missing ? " missing" : ""), role: "row", "data-id": project.id,
@@ -735,18 +918,19 @@ function renderProjects() {
           if (!event.target.closest("input, select, .state-picker")) showProjectMenu(event, project, select_);
         },
       }, check,
+      el("span", {class: "mac-status-cell"}, status),
       el("span", {class: "mac-name", title: project.path + "\n双击名称重命名 · 右键更多"},
+        projectGitBadge(project) || el("span", {class: "project-git-badge-placeholder", "aria-hidden": "true"}),
         wb.renaming?.id === project.id ? renameField(project) : el("strong", {ondblclick: event => {
           event.stopPropagation();
           getSelection()?.removeAllRanges();
           startRename(project);
         }}, project.name),
-        projectGitBadge(project), projectAgentLockBadge(project),
-        projectGitAction(project) ? button(projectGitAction(project), event => openGitSetup(project, event.currentTarget), "link project-git-action") : null,
+        projectAgentLockBadge(project),
         project.is_new && !project.missing ? el("small", {class: "project-new"}, "新") : null,
         project.sync_error && !project.missing ? el("small", {class: "missing-tag", title: project.sync_error + "\n详情见日志"},
           "文件读取失败") : null),
-      el("span", {class: "mac-muted"}, project.source),
+      el("span", {class: "mac-muted", title: project.source}, project.source),
       el("span", {class: "mac-muted", title: project.last_activity || ""}, relativeDay(project.last_activity)),
       el("span", {}, status),
       el("span", {class: "mac-count" + (project.open_todos ? "" : " zero")}, String(project.open_todos || 0)),
@@ -967,7 +1151,7 @@ async function openFileManagerSettings() {
   async function apply(values) {
     await api(endpoint, "PUT", values);
     $("dialog").close();
-    toast(values.path.trim() ? "文件管理器设置已保存" : "已恢复 Windows 资源管理器", "success");
+    toast(values.path.trim() ? "资源管理器配置已保存" : "已恢复 Windows 资源管理器", "success");
   }
   const form = el("form", {onsubmit: event => {
     event.preventDefault();
@@ -983,7 +1167,7 @@ async function openFileManagerSettings() {
   el("div", {class: "form-actions"},
     button("恢复默认", event => action(event.currentTarget, () => apply({path: "", args: ""}), dialogError)),
     save));
-  dialog("文件管理器", form);
+  dialog("资源管理器配置", form);
 }
 
 function watchReviewLaunch(projectId, initial) {
@@ -1047,7 +1231,7 @@ function projectAgentLockBadge(project) {
   const lock = project.agent_lock;
   if (!lock || (!lock.error && !lock.stale)) return null;
   const label = lock.error || lock.task_id + " 锁已失效";
-  return el("small", {class: "project-git-badge git-missing",
+  return el("small", {class: "project-git-badge project-agent-lock git-missing",
     title: [lock.executor, lock.started_at].filter(Boolean).join(" · ")}, label);
 }
 
@@ -1064,8 +1248,8 @@ function unlockProjectAgent(project) {
 
 function projectGitAction(project) {
   if (project.missing || project.available === false) return "";
-  if (!project.git) return "初始化 Git 仓库…";
-  return project.git.missing_branches?.length ? "补齐 main / dev 分支…" : "";
+  if (!project.git) return "初始化 Git 仓库";
+  return project.git.missing_branches?.length ? "补齐 main / dev 分支" : "";
 }
 
 function projectGitBadge(project) {
@@ -1104,27 +1288,26 @@ async function confirmAndOpenGitSetup(project, control) {
   await openGitSetup(project, control);
 }
 
+const gitSetupBusy = new Set();
+
 async function openGitSetup(project, control) {
-  const label = projectGitAction(project);
+  if (gitSetupBusy.has(project.id)) return;
+  gitSetupBusy.add(project.id);
   const path = "/projects/" + encodeURIComponent(project.id) + "/git-setup";
-  await action(control, async () => {
-    const {token, plan} = await api(path + "?initialize=" + !project.git);
-    const steps = plan.initialize ? ["初始化 main", ...(plan.ignore ? ["写入默认 .gitignore"] : []),
-      "提交项目文件为初始提交", "从 main 创建 dev 并切换"] : [
-      ...(plan.missing.includes("main") ? ["从 " + plan.base + " 创建 main"] : []),
-      ...(plan.missing.includes("dev") ? ["从 main 创建 dev"] : []),
-      plan.dirty ? "保留当前分支及未提交修改，完成后可手动切到 dev" : "切换到 dev",
-    ];
-    steps.push("保存审核设置，开发分支 dev，稳定分支 main");
-    dialog(project.name + " · " + label.replace("…", ""), el("ol", {}, steps.map(step => el("li", {}, step))),
-      plan.large?.length ? el("div", {}, el("p", {}, "下列超过 50 MB 的文件不提交"),
-        el("ul", {}, plan.large.map(file => el("li", {}, file)))) : null,
-      el("div", {class: "form-actions"}, button("取消", () => $("dialog").close(), "outline"),
-        button("确认", event => action(event.currentTarget, async () => {
-          const result = await api(path, "POST", {token});
-          $("dialog").close();
-          await loadWorkbench();
-          toast(result.switched ? "Git 分支已就绪，当前为 dev" : "Git 分支已就绪，请在合适时切到 dev", "success");
-        }, dialogError), "primary")));
-  });
+  try {
+    await action(control, async () => {
+      const result = await api(path, "POST", {initialize: !project.git});
+      await loadWorkbench();
+      const baseMsg = result.switched
+        ? "Git 分支已就绪，当前为 dev"
+        : "Git 分支已就绪，请在合适时切到 dev";
+      const skipped = result.large?.length
+        ? `；已跳过 ${result.large.length} 个超过 50 MB 的文件` +
+          (result.large.length <= 3 ? `（${result.large.join("、")}）` : "")
+        : "";
+      toast(baseMsg + skipped, "success");
+    });
+  } finally {
+    gitSetupBusy.delete(project.id);
+  }
 }

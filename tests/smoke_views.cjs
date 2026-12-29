@@ -1621,8 +1621,8 @@ async function verifyFileManagerSettings(browser, url) {
     const project = projects.find(entry => entry.name === "smoke");
     const executable = join(project.path, "Fixture Manager.exe");
     await page.goto(url + "/#projects");
-    const open = () => page.getByRole("button", {name: "文件管理器", exact: true}).click();
-    const dialog = page.getByRole("dialog", {name: "文件管理器"});
+    const open = () => page.getByRole("button", {name: "资源管理器配置", exact: true}).click();
+    const dialog = page.getByRole("dialog", {name: "资源管理器配置"});
     const path = dialog.getByLabel("可执行文件路径");
     const args = dialog.getByLabel("启动参数模板（可选）");
     await open();
@@ -1631,7 +1631,7 @@ async function verifyFileManagerSettings(browser, url) {
     const template = '--folder "{path}"';
     await args.fill(template);
     await dialog.getByRole("button", {name: "保存", exact: true}).click();
-    await page.getByText("文件管理器设置已保存", {exact: true}).waitFor();
+    await page.getByText("资源管理器配置已保存", {exact: true}).waitFor();
     await page.reload();
     await open();
     assert.equal(await path.inputValue(), executable);

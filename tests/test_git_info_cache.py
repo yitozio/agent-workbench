@@ -186,3 +186,64 @@ def test_read_progress_and_readme_caches_invalidate_on_change(tmp_path, monkeypa
     assert projects.readme_description(root) == "第一版简介。"
     (root / "README.md").write_text("# Demo\n\n更新后简介。\n", encoding="utf-8")
     assert projects.readme_description(root) == "更新后简介。"
+
+
+def test_git_setup_invalidates_cache_and_verifies(tmp_path):
+    import json
+    import subprocess
+    from fastapi.testclient import TestClient
+    from web.app import create_app
+
+    sources = tmp_path / "sources"
+    nongit = sources / "nongit-demo"
+    nongit.mkdir(parents=True)
+    (nongit / "README.md").write_text("hello\n", encoding="utf-8")
+
+    nodev = sources / "nodev-demo"
+    nodev.mkdir(parents=True)
+    (nodev / "a.txt").write_text("a\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-b", "main"], cwd=nodev, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Tester"], cwd=nodev, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=nodev, check=True, capture_output=True)
+    subprocess.run(["git", "add", "."], cwd=nodev, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=nodev, check=True, capture_output=True)
+
+    (tmp_path / "config.json").write_text(json.dumps({"project_sources": [{"path": str(sources), "label": "s"}]}), encoding="utf-8")
+    projects._git_info_cache.clear()
+    client = TestClient(create_app(home=tmp_path))
+
+    # Warm caches before git-setup
+    initial = {p["name"]: p for p in client.get("/api/projects").json()["projects"]}
+    assert initial["nongit-demo"]["git"] is None
+    assert initial["nodev-demo"]["git"]["missing_branches"] == ["dev"]
+
+    # Activate both so they appear on /api/board too
+    for name in ("nongit-demo", "nodev-demo"):
+        client.post(f"/api/projects/{initial[name]['id']}/status", json={"status": "active"})
+
+    # 1. Direct POST initialize without token
+    r1 = client.post(f"/api/projects/{initial['nongit-demo']['id']}/git-setup", json={"initialize": True})
+    assert r1.status_code == 200, r1.text
+    b1 = r1.json()
+    assert b1["verified"] is True
+    assert b1["git"]["branch"] == "dev"
+    assert b1["git"]["missing_branches"] == []
+
+    # 2. Direct POST add missing dev without token
+    r2 = client.post(f"/api/projects/{initial['nodev-demo']['id']}/git-setup", json={"initialize": False})
+    assert r2.status_code == 200, r2.text
+    b2 = r2.json()
+    assert b2["verified"] is True
+    assert b2["git"]["missing_branches"] == []
+
+    # Immediate GET /api/projects & /api/board reflect fresh git state (not stale 60s cache)
+    after_projects = {p["name"]: p for p in client.get("/api/projects").json()["projects"]}
+    assert after_projects["nongit-demo"]["git"]["branch"] == "dev"
+    assert after_projects["nongit-demo"]["git"]["missing_branches"] == []
+    assert after_projects["nodev-demo"]["git"]["missing_branches"] == []
+
+    board = {p["name"]: p for p in client.get("/api/board").json()["projects"]}
+    if board:
+        for name in ("nongit-demo", "nodev-demo"):
+            if name in board:
+                assert board[name]["git"]["missing_branches"] == []

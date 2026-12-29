@@ -11,8 +11,10 @@ if (typeof bindTableActions === "function") allViews.push("table");
 // The top tabs can be dragged into any order (saved in this browser); a page opened without
 // "#view" starts on the first tab.
 const navOrderKey = "wb-nav-order";
+const navHiddenKey = "wb-nav-hidden";
 const navBar = document.querySelector(".masthead nav");
 const defaultNavOrder = [...navBar.querySelectorAll(".nav[data-view]")].map(node => node.dataset.view);
+const navLabels = Object.fromEntries([...navBar.querySelectorAll(".nav[data-view]")].map(node => [node.dataset.view, node.textContent.trim()]));
 function savedNavOrder() {
   let saved;
   try { saved = JSON.parse(localStorage.getItem(navOrderKey) || "[]"); } catch { saved = []; }
@@ -20,12 +22,146 @@ function savedNavOrder() {
   const known = saved.filter((name, index) => defaultNavOrder.includes(name) && saved.indexOf(name) === index);
   return [...known, ...defaultNavOrder.filter(name => !known.includes(name))];
 }
-function applyNavOrder(order) {
-  for (const name of order) navBar.append(navBar.querySelector(`.nav[data-view="${name}"]`));
+function savedNavHidden() {
+  let saved;
+  try { saved = JSON.parse(localStorage.getItem(navHiddenKey) || "[]"); } catch { saved = []; }
+  if (!Array.isArray(saved)) saved = [];
+  const hidden = new Set(saved.filter(name => defaultNavOrder.includes(name)));
+  if (hidden.size >= defaultNavOrder.length) hidden.delete(savedNavOrder()[0] || defaultNavOrder[0]);
+  return hidden;
 }
-applyNavOrder(savedNavOrder());
+function visibleNavOrder(order = savedNavOrder(), hidden = savedNavHidden()) {
+  const visible = order.filter(name => !hidden.has(name));
+  return visible.length ? visible : [order[0] || defaultNavOrder[0]];
+}
+function applyNavOrder(order, hidden = savedNavHidden()) {
+  for (const name of order) {
+    const node = navBar.querySelector(`.nav[data-view="${name}"]`);
+    if (!node) continue;
+    navBar.append(node);
+    node.hidden = hidden.has(name);
+  }
+}
+function saveNavPrefs(order, hidden) {
+  const cleanHidden = new Set([...hidden].filter(name => defaultNavOrder.includes(name)));
+  if (cleanHidden.size >= defaultNavOrder.length) {
+    toast("至少保留 1 个可见标签页", "warning");
+    return false;
+  }
+  try {
+    localStorage.setItem(navOrderKey, JSON.stringify(order));
+    localStorage.setItem(navHiddenKey, JSON.stringify([...cleanHidden]));
+  } catch {}
+  applyNavOrder(order, cleanHidden);
+  if (cleanHidden.has(view) && typeof switchView === "function") {
+    switchView(visibleNavOrder(order, cleanHidden)[0]);
+  }
+  return true;
+}
+function resetNavPrefs() {
+  try {
+    localStorage.removeItem(navOrderKey);
+    localStorage.removeItem(navHiddenKey);
+  } catch {}
+  applyNavOrder(defaultNavOrder, new Set());
+  toast("已恢复默认标签页显示和顺序", "success", null, 3000);
+}
+function openNavCustomizeDialog() {
+  const order = [...savedNavOrder()];
+  const hidden = new Set(savedNavHidden());
+  const listWrap = el("div", {class: "nav-customize-list"});
+  const redraw = () => {
+    const visibleCount = order.filter(name => !hidden.has(name)).length;
+    const rows = order.map((name, idx) => {
+      const isVisible = !hidden.has(name);
+      const box = el("input", {type: "checkbox", "aria-label": "显示 " + (navLabels[name] || name)});
+      box.checked = isVisible;
+      box.disabled = isVisible && visibleCount <= 1;
+      box.addEventListener("change", () => {
+        if (!box.checked) {
+          if (order.filter(n => !hidden.has(n)).length <= 1) {
+            box.checked = true;
+            toast("至少保留 1 个可见标签页", "warning");
+            return;
+          }
+          hidden.add(name);
+        } else {
+          hidden.delete(name);
+        }
+        redraw();
+      });
+      return el("div", {class: "nav-customize-row"},
+        el("label", {class: "nav-customize-check"}, box, el("span", {}, navLabels[name] || name)),
+        el("div", {class: "nav-customize-actions"},
+          button("↑", () => {
+            if (idx === 0) return;
+            [order[idx - 1], order[idx]] = [order[idx], order[idx - 1]];
+            redraw();
+          }, "outline", {title: "上移", disabled: idx === 0}),
+          button("↓", () => {
+            if (idx >= order.length - 1) return;
+            [order[idx + 1], order[idx]] = [order[idx], order[idx + 1]];
+            redraw();
+          }, "outline", {title: "下移", disabled: idx >= order.length - 1})));
+    });
+    listWrap.replaceChildren(...rows);
+  };
+  redraw();
+  dialog("自定义标签页",
+    el("p", {class: "muted"}, "勾选要显示在顶部导航栏的标签页，并调整排列顺序（至少保留 1 个）。"),
+    listWrap,
+    el("div", {class: "form-actions editor-actions"},
+      button("恢复默认", () => { resetNavPrefs(); if ($("dialog").open) $("dialog").close(); }, "outline"),
+      button("取消", () => $("dialog").close(), "outline"),
+      button("保存", () => {
+        if (saveNavPrefs(order, hidden)) {
+          if ($("dialog").open) $("dialog").close();
+          toast("已保存标签页设置", "success", null, 3000);
+        }
+      }, "primary")));
+}
+navBar.addEventListener("contextmenu", event => {
+  if (typeof showContextMenu !== "function") return;
+  const tab = event.target.closest(".nav[data-view]");
+  const order = savedNavOrder();
+  const hidden = savedNavHidden();
+  const visible = visibleNavOrder(order, hidden);
+  const items = [];
+  if (tab) {
+    const name = tab.dataset.view;
+    const label = navLabels[name] || name;
+    items.push({
+      label: `隐藏「${label}」`,
+      disabled: visible.length <= 1,
+      run: () => {
+        const nextHidden = new Set(hidden);
+        nextHidden.add(name);
+        saveNavPrefs(order, nextHidden);
+      },
+    });
+  }
+  if (hidden.size) {
+    if (items.length) items.push("-");
+    for (const name of order) {
+      if (!hidden.has(name)) continue;
+      items.push({
+        label: `显示「${navLabels[name] || name}」`,
+        run: () => {
+          const nextHidden = new Set(hidden);
+          nextHidden.delete(name);
+          saveNavPrefs(order, nextHidden);
+        },
+      });
+    }
+  }
+  if (items.length) items.push("-");
+  items.push({label: "自定义标签页…", run: openNavCustomizeDialog});
+  items.push({label: "恢复默认显示和顺序", run: resetNavPrefs});
+  showContextMenu(event, items);
+});
+applyNavOrder(savedNavOrder(), savedNavHidden());
 const startView = location.hash.slice(1) === "tasks" ? "board" : location.hash.slice(1);
-let view = allViews.includes(startView) ? startView : savedNavOrder()[0];
+let view = allViews.includes(startView) ? startView : visibleNavOrder()[0];
 let toastTimer;
 let busy = false;
 let drawerOnClose;

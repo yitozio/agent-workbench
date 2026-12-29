@@ -69,7 +69,7 @@ async function openRelink(project, {locate = false} = {}) {
           el("small", {class: "mac-muted"}, candidate.source + " · 得分 " + candidate.score),
           el("code", {class: "relink-where"}, candidate.path),
           el("ul", {class: "relink-reasons"}, candidate.reasons.map(reason => el("li", {}, reason))))))
-        : el("p", {class: "todo-empty"}, "来源目录和单独登记的路径里没有找到像它的目录，可以在下面直接填写新路径。"));
+        : el("p", {class: "todo-empty"}, "来源目录和独立项目里没有找到像它的目录，可以在下面直接填写新路径。"));
     if (locate) choice.path = "";
     const run = button("重新关联", event => action(event.currentTarget, async () => {
       const target = path.value.trim() || choice.path;
@@ -83,7 +83,7 @@ async function openRelink(project, {locate = false} = {}) {
       el("p", {}, "原目录 ", el("code", {}, project.path), " 已不存在。选择它改名或移走后的目录，状态、备注、待办和 Agent 范围会迁过去；不会移动任何文件。"),
       list,
       el("label", {class: "relink-locate"}, el("span", {}, "定位："), path),
-      el("p", {class: "todo-meta"}, "新目录要在某个来源目录下（一级文件夹），或已单独登记。若它已被当成新项目登记，会合并成一个。"),
+      el("p", {class: "todo-meta"}, "新目录要在某个来源目录下（一级文件夹），或已添加为独立项目。若它已被当成新项目登记，会合并成一个。"),
       el("div", {class: "form-actions"},
         button("移除登记…", () => openUnregister(project), "outline danger"),
         el("span", {class: "spacer"}),

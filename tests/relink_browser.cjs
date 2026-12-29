@@ -52,7 +52,7 @@ async function main(url) {
     await shot(page, "relinked.png");
 
     // The source folder that was renamed: relocate it and its projects come back.
-    await page.locator("#projects-sources").click();
+    await page.getByRole("radio", {name: "来源目录"}).click();
     const panel = page.getByRole("region", {name: "来源目录"});
     const gone = panel.locator(".source-row.missing");
     await gone.getByText("目录不存在").waitFor({timeout: 5000});
@@ -63,7 +63,7 @@ async function main(url) {
     await shot(page, "source-relocate.png");
     await dialog.getByRole("button", {name: "改到新位置"}).click();
     await toast.filter({hasText: "重新关联 2 个项目"}).waitFor({timeout: 10000});
-    await page.locator("#projects-sources").click();
+    await page.getByRole("radio", {name: "列表"}).click();
     const moved = row("261109_示例报告");
     await moved.locator(".state-picker").waitFor({timeout: 10000});
     assert.equal(await page.locator(".mac-row .missing-state").count(), 0);

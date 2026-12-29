@@ -1381,13 +1381,45 @@ def test_relocate_project_preserves_registry_data(tmp_path, registered_destinati
     assert new.is_dir() and not old.exists()
     assert migrated["id"] != old_id and migrated["path"] == str(new)
     assert migrated["note"] == "Keep me" and migrated["status"] == "active"
-    assert migrated["source"] == ("单独登记" if registered_destination else raw["project_sources"][1]["label"])
+    assert migrated["source"] == ("独立项目" if registered_destination else raw["project_sources"][1]["label"])
     assert registry.todos(migrated["id"])[0]["title"] == "Keep this too"
     assert registry.agents()[0]["scope"] == [migrated["id"]]
     assert registry.layout()["order"] == [str(new)]
     assert registry.config()["project_extra_paths"] == ([str(new)] if registered_destination else [])
     registry.scan()
     assert all(project["id"] != old_id for project in registry.projects())
+
+
+def test_independent_project_and_legacy_source_migration(tmp_path):
+    app_root, repos, _work = make_sources(tmp_path)
+    solo = tmp_path / "solo-app"
+    solo.mkdir()
+    config = app_root / "config.json"
+    raw = json.loads(config.read_text(encoding="utf-8"))
+    registry = Registry(app_root / "data" / "workbench.sqlite3", raw["project_sources"], config)
+    registry.scan()
+
+    # Add independent project and verify source label is 「独立项目」
+    saved = registry.set_extra_paths([str(solo)])
+    assert saved == [str(solo.resolve())]
+    solo_row = next(p for p in registry.projects() if p["path"] == str(solo.resolve()))
+    assert solo_row["source"] == "独立项目"
+
+    # Duplicate path rejected
+    with pytest.raises(ValueError, match="重复"):
+        registry.set_extra_paths([str(solo), str(solo)])
+
+    # Simulate legacy 「单独登记」 row in DB and preserve note/status/todo
+    registry.update([solo_row["id"]], status="active", note="保留备注")
+    registry.add_todo(solo_row["id"], "保留待办")
+    with registry.transaction() as db:
+        db.execute("UPDATE projects SET source = '单独登记' WHERE id = ?", (solo_row["id"],))
+    registry.scan()
+    migrated = next(p for p in registry.projects() if p["id"] == solo_row["id"])
+    assert migrated["source"] == "独立项目"
+    assert migrated["note"] == "保留备注"
+    assert migrated["status"] == "active"
+    assert registry.todos(solo_row["id"])[0]["title"] == "保留待办"
 
 
 def test_relocate_rejects_conflicts_and_rolls_back_database_failure(tmp_path):
