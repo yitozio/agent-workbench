@@ -3,7 +3,7 @@ import json
 import logging
 import re
 import traceback
-from datetime import datetime
+from datetime import datetime, timedelta
 from os import getpid
 from workbench import agent_cli, agent_dispatch, agent_usage, calendar_records, calendar_suggest, expiries
 from workbench.workload import workload_entries, workload_range
@@ -770,15 +770,189 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
         with httpx.Client(timeout=30, follow_redirects=False) as client:
             yield Outlook(auth[client_id], client, include_contacts=include_contacts)
 
-    version = VersionCheck(root)
+    version = VersionCheck(root, active_cli_runs=lambda: cli_runs.has_running(),
+                           restart=lambda: review_launch.schedule_self_restart(None, root))
+
+    quota_stop = Event()
+    quota_wake = Event()
+    quota_queue_lock = RLock()
+    quota_pending_ids = set()
+    quota_last_trigger = {}
+    quota_worker_active = [False]
+    task_status_snapshot = {}
+    task_status_initialized = [False]
+
+    def _match_quota_agent_ids(raw_name, catalog):
+        text = str(raw_name or "").strip().casefold()
+        candidates = [item for item in catalog if supports_quota(item)
+                      and (not cli_runtime.is_enabled(item.id) or is_quota_eligible(item))]
+        if text:
+            for item in candidates:
+                if item.id.casefold() in text or item.name.casefold() in text:
+                    return [item.id] if item.quota_auto_refresh else []
+            if "agy" in text:
+                for item in candidates:
+                    if item.id == "antigravity":
+                        return [item.id] if item.quota_auto_refresh else []
+        return [item.id for item in candidates if item.quota_auto_refresh]
+
+    def _run_quota_worker():
+        from time import monotonic, sleep
+        while True:
+            with quota_queue_lock:
+                if not quota_pending_ids:
+                    quota_worker_active[0] = False
+                    return
+                batch_ids = list(quota_pending_ids)
+                quota_pending_ids.clear()
+            cfg = cli_settings()
+            if cfg.quota_refresh_mode != "after_run":
+                continue
+            by_id = {item.id: item for item in cfg.catalog()}
+            agents = [
+                by_id[aid] for aid in batch_ids
+                if aid in by_id and supports_quota(by_id[aid]) and by_id[aid].quota_auto_refresh
+                and (not cli_runtime.is_enabled(aid) or is_quota_eligible(by_id[aid]))
+            ]
+            if not agents:
+                continue
+            deadline = monotonic() + 10.0
+            while not quota_stop.is_set():
+                try:
+                    agent_quotas.refresh(agents, home, only_stale=False)
+                    break
+                except agent_usage.UsageUnavailable as error:
+                    status_code = getattr(error, "status", "")
+                    if status_code == "busy" or "busy" in str(error).casefold() or "正在" in str(error):
+                        if monotonic() < deadline:
+                            sleep(0.05)
+                            continue
+                    break
+
+    def schedule_quota_refresh(agent_ids, *, min_cooldown=0.0):
+        from time import monotonic
+        if not agent_ids:
+            return
+        cfg = cli_settings()
+        if cfg.quota_refresh_mode != "after_run":
+            return
+        now = monotonic()
+        accepted = []
+        with quota_queue_lock:
+            for aid in agent_ids:
+                last = quota_last_trigger.get(aid, 0.0)
+                if min_cooldown > 0 and now - last < min_cooldown:
+                    continue
+                quota_last_trigger[aid] = now
+                accepted.append(aid)
+            if not accepted:
+                return
+            quota_pending_ids.update(accepted)
+            if quota_worker_active[0]:
+                return
+            quota_worker_active[0] = True
+        Thread(target=_run_quota_worker, name="agent-quota-after-run", daemon=True).start()
+
+    def observe_task_transitions(tasks):
+        matched = set()
+        catalog = None
+        with quota_queue_lock:
+            first_seen = not task_status_initialized[0]
+            for task in tasks:
+                key = (task.get("project_id", ""), task.get("id", ""))
+                curr = task.get("status", "")
+                prev = task_status_snapshot.get(key)
+                task_status_snapshot[key] = curr
+                if first_seen or prev is None or prev == curr:
+                    continue
+                if prev in {"todo", "planning"} and curr == "draft":
+                    raw_agent = task.get("planner") or task.get("author", "")
+                elif prev in {"approved", "queued", "in-progress"} and curr in {"review", "done"}:
+                    raw_agent = task.get("executor", "")
+                else:
+                    continue
+                if catalog is None:
+                    catalog = cli_settings().catalog()
+                matched.update(_match_quota_agent_ids(raw_agent, catalog))
+            if first_seen:
+                task_status_initialized[0] = True
+        if matched:
+            schedule_quota_refresh(matched, min_cooldown=15.0)
+
+    def quota_ttl(settings=None):
+        cfg = settings or cli_settings()
+        if cfg.quota_refresh_mode == "interval":
+            return timedelta(minutes=cfg.quota_refresh_interval_minutes)
+        return None
+
+    def refresh_quota_quietly(agents, *, only_stale=False):
+        agents = [agent for agent in agents if supports_quota(agent) and agent.quota_auto_refresh]
+        if not agents:
+            return
+        try:
+            agent_quotas.refresh(agents, home, only_stale=only_stale)
+        except agent_usage.UsageUnavailable:
+            pass
+
+    def on_cli_run_finish(agent_id, _stage, _result):
+        cfg = cli_settings()
+        if cfg.quota_refresh_mode != "after_run":
+            return
+        agent = next((item for item in cfg.catalog() if item.id == agent_id), None)
+        if not agent or not supports_quota(agent) or not agent.quota_auto_refresh:
+            return
+        if cli_runtime.is_enabled(agent.id) and not is_quota_eligible(agent):
+            return
+        schedule_quota_refresh([agent.id], min_cooldown=0.0)
+
+    def quota_interval_loop():
+        while not quota_stop.is_set():
+            cfg = cli_settings()
+            if cfg.quota_refresh_mode != "interval":
+                quota_wake.wait()
+                quota_wake.clear()
+                continue
+            interval_sec = max(60, cfg.quota_refresh_interval_minutes * 60)
+            if quota_wake.wait(timeout=interval_sec):
+                quota_wake.clear()
+                continue
+            if quota_stop.is_set():
+                break
+            cfg = cli_settings()
+            if cfg.quota_refresh_mode != "interval":
+                continue
+            eligible = [
+                agent for agent in cfg.catalog()
+                if supports_quota(agent) and agent.quota_auto_refresh
+                and (not cli_runtime.is_enabled(agent.id) or is_quota_eligible(agent))
+            ]
+            refresh_quota_quietly(eligible, only_stale=False)
 
     @asynccontextmanager
     async def lifespan(_app):
         if connector_factory is None:
             version.start()
+        schedule_stop.clear()
+        with lock, TASK_CHANGES:
+            schedules.recover()
+        scheduler = Thread(target=schedule_loop, name="cli-schedule", daemon=True)
+        scheduler.start()
+        quota_stop.clear()
+        quota_wake.clear()
+        Thread(target=quota_interval_loop, name="agent-quota-scheduler", daemon=True).start()
+        startup_cfg = cli_settings()
+        if startup_cfg.quota_refresh_mode != "manual":
+            Thread(target=lambda: refresh_quota_quietly(
+                [agent for agent in startup_cfg.catalog() if supports_quota(agent) and agent.quota_auto_refresh],
+                only_stale=True
+            ), name="agent-quota-startup", daemon=True).start()
         try:
             yield
         finally:
+            schedule_stop.set()
+            scheduler.join()
+            quota_stop.set()
+            quota_wake.set()
             version.stop()
 
     cli_runs = agent_dispatch.RunStore(home / "data" / "agent-cli.sqlite3")
@@ -1401,13 +1575,21 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
     def cli_settings():
         return agent_cli.Settings.model_validate(registry.config().get("agent_cli", {}))
 
+    def sync_running_agents():
+        with TASK_CHANGES:
+            for run in cli_runs.active_runs():
+                if run["result"] == "running":
+                    cli_runtime.mark_running(run["agent"])
+
     def cli_settings_response(settings):
+        sync_running_agents()
         agents = settings.catalog()
         return {
             **settings.model_dump(),
             "agents": [
                 {
                     **agent.model_dump(),
+                    "supports_quota": supports_quota(agent),
                     "enabled": cli_runtime.is_enabled(agent.id),
                     "probe": cli_runtime.get_probe(agent.id),
                     "models": cli_runtime.get_models(agent.id),
@@ -1452,30 +1634,90 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
         cli_runtime.sync_settings(old_agents, checked.catalog())
         return cli_settings_response(checked)
 
+    @app.put("/api/settings/agent-cli/{agent_id}/quota-auto-refresh")
+    def set_agent_quota_auto_refresh(agent_id: str, body: QuotaAutoRefreshBody):
+        settings = cli_settings()
+        catalog = settings.catalog()
+        if not any(item.id == agent_id for item in catalog):
+            raise HTTPException(status_code=404, detail="找不到指定的 Agent，请先保存配置")
+        agents = [agent.model_dump() for agent in settings.agents]
+        entry = next((item for item in agents if item["id"] == agent_id), None)
+        if entry is None:
+            base = next(item for item in catalog if item.id == agent_id)
+            entry = {"id": base.id, "name": base.name, "executable": base.executable,
+                     "active": base.active, "quota_auto_refresh": body.enabled}
+            agents.append(entry)
+        else:
+            entry["quota_auto_refresh"] = body.enabled
+        try:
+            checked = agent_cli.Settings.model_validate({**settings.model_dump(), "agents": agents})
+            checked.validate_references()
+        except ValidationError as error:
+            messages = [issue["msg"] for issue in error.errors(include_input=False)]
+            raise HTTPException(status_code=422, detail="；".join(messages)) from None
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from None
+        old_agents = catalog
+        registry.write_config("agent_cli", checked.model_dump())
+        cli_runtime.sync_settings(old_agents, checked.catalog())
+        quota_wake.set()
+        return {"ok": True, "agent_id": agent_id, "enabled": bool(body.enabled),
+                "quota_auto_refresh": bool(body.enabled)}
+
     @app.post("/api/settings/agent-cli/probe")
     def probe_agent_cli_settings():
-        return {"agents": cli_runtime.probe_enabled(cli_settings().catalog(), home)}
+        sync_running_agents()
+        results = cli_runtime.probe_enabled(cli_settings().catalog(), home)
+        sync_running_agents()
+        return {"agents": [cli_runtime.get_probe(row["id"]) for row in results]}
 
     @app.post("/api/settings/agent-cli/{agent_id}/enable")
     def enable_agent_cli(agent_id: str):
         agent = next((item for item in cli_settings().catalog() if item.id == agent_id), None)
         if agent is None:
             raise HTTPException(status_code=404, detail="找不到指定的 Agent，请先保存配置")
-        return {"agent": cli_runtime.enable(agent, home)}
+        agent_quotas.resume(agent.id)
+        result = cli_runtime.enable(agent, home)
+        if (result.get("state") == "available" and supports_quota(agent) and agent.quota_auto_refresh
+                and cli_settings().quota_refresh_mode != "manual"):
+            Thread(target=refresh_quota_quietly, args=([agent],), kwargs={"only_stale": True},
+                   name="agent-quota-enable", daemon=True).start()
+        return {"agent": result}
 
     @app.post("/api/settings/agent-cli/{agent_id}/disable")
     def disable_agent_cli(agent_id: str):
-        agent = next((item for item in cli_settings().catalog() if item.id == agent_id), None)
-        if agent is None:
-            return {"agent": cli_runtime.disable(agent_id)}
-        return {"agent": cli_runtime.disable(agent.id)}
+        with TASK_CHANGES:
+            stopped = cli_runs.stop_for_agent(agent_id)
+            agent_quotas.cancel(agent_id)
+            return {"agent": cli_runtime.disable(agent_id), "stopped_runs": stopped}
 
     @app.post("/api/settings/agent-cli/{agent_id}/models")
     def list_agent_cli_models(agent_id: str):
         agent = next((item for item in cli_settings().catalog() if item.id == agent_id), None)
         if agent is None:
             raise HTTPException(status_code=404, detail="找不到指定的 Agent，请先保存配置")
-        return cli_runtime.fetch_models(agent, home)
+        return cli_runtime.fetch_models(agent, root if agent.id == 'claude' else home)
+
+    @app.post("/api/settings/agent-cli/{agent_id}/open-terminal")
+    def open_agent_cli_terminal(agent_id: str, body: dict | None = None):
+        agent = next((item for item in cli_settings().catalog() if item.id == agent_id), None)
+        if agent is None:
+            raise HTTPException(status_code=404, detail="找不到指定的 Agent，请先保存配置")
+        requested_cwd = (body or {}).get("cwd") if isinstance(body, dict) else None
+        if requested_cwd:
+            target_cwd = str(requested_cwd).strip()
+        else:
+            recent = next((r for r in cli_runs.recent() if r.get("agent") == agent_id and Path(r.get("cwd", "")).is_dir()), None)
+            if recent:
+                target_cwd = recent["cwd"]
+            elif Path.cwd().is_dir():
+                target_cwd = str(Path.cwd())
+            else:
+                target_cwd = str(Path.home())
+        try:
+            return agent_cli.open_terminal(agent, target_cwd)
+        except (OSError, ValueError) as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
 
     @app.get("/api/settings/file-manager")
     def get_file_manager():
@@ -2298,6 +2540,20 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
     def list_agent_dispatch_runs():
         return {"runs": cli_runs.recent()}
 
+    @app.get("/api/agent-dispatch/runs/{run_id}/output")
+    def get_agent_dispatch_run_output(run_id: str):
+        data = cli_runs.get_output(run_id)
+        if data is None:
+            raise HTTPException(status_code=404, detail="找不到指定的运行记录")
+        return data
+
+    @app.post("/api/agent-dispatch/runs/delete")
+    def delete_agent_dispatch_runs(body: dict):
+        if not isinstance(body, dict) or not isinstance(body.get("run_ids"), list) or not body["run_ids"]:
+            raise HTTPException(status_code=400, detail="请先选择要清理的运行记录")
+        logs_only = bool(body.get("logs_only", False))
+        return cli_runs.delete_runs(body["run_ids"], logs_only=logs_only)
+
     @app.post("/api/agent-dispatch/runs/{run_id}/stop")
     def stop_agent_dispatch(run_id: str):
         cli_runs.stop(run_id)
@@ -2308,17 +2564,39 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
         cli_runs.acknowledge(run_id)
         return {"ok": True}
 
+    def supports_quota(agent):
+        return agent.active and agent.id in agent_usage.SOURCES
+
     def is_quota_eligible(agent):
         if not agent or not agent.active or not cli_runtime.is_enabled(agent.id):
             return False
         return cli_runtime.get_probe(agent.id).get("state") == "available"
 
+    def active_task_summary(runs):
+        """Unique tasks across active runs, with their live status distribution."""
+        seen = {}
+        for run in runs:
+            for item in run.get("task_items") or []:
+                key = (run.get("cwd") or "", item.get("id") or "")
+                if key not in seen:
+                    seen[key] = item.get("status") or "missing"
+        distribution = {}
+        for status in seen.values():
+            distribution[status] = distribution.get(status, 0) + 1
+        return len(seen), distribution
+
     def cli_stats():
-        agents = {agent.id: agent for agent in cli_settings().catalog()}
+        sync_running_agents()
+        settings = cli_settings()
+        ttl = quota_ttl(settings)
+        agents = {agent.id: agent for agent in settings.catalog()}
+        active_runs = cli_runs.active_runs()
         counts = cli_runs.counts()
         rows = []
         for identifier in dict.fromkeys((*agents, *counts)):
             agent = agents.get(identifier)
+            agent_runs = [run for run in active_runs if run["agent"] == identifier]
+            active_task_total, task_status_counts = active_task_summary(agent_runs)
             eligible = is_quota_eligible(agent)
             enabled = bool(agent and cli_runtime.is_enabled(agent.id))
             probe_state = cli_runtime.get_probe(agent.id).get("state", "off") if agent else "missing"
@@ -2332,35 +2610,56 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
                     "status": "inactive", "reason": "已设为不活动", "source": agent_usage.SOURCES.get(agent.id),
                     "updated": None, "windows": [],
                 }
-            elif not enabled:
+            elif enabled and probe_state != "available":
                 quota = {
-                    "status": "disabled", "reason": "未手动开启", "source": agent_usage.SOURCES.get(agent.id),
-                    "updated": None, "windows": [],
-                }
-            elif probe_state != "available":
-                quota = {
-                    "status": "unavailable", "reason": cli_runtime.get_probe(agent.id).get("reason", "CLI 未就绪"),
+                    "status": "probing" if probe_state == "probing" else "unavailable",
+                    "reason": cli_runtime.get_probe(agent.id).get("reason", "CLI 未就绪"),
                     "source": agent_usage.SOURCES.get(agent.id), "updated": None, "windows": [],
                 }
+            elif supports_quota(agent) or enabled:
+                quota = agent_quotas.view(agent, home, ttl=ttl)
             else:
-                quota = agent_quotas.view(agent, home)
+                quota = {
+                    "status": "disabled", "reason": "未手动开启", "source": None,
+                    "updated": None, "windows": [],
+                }
             rows.append({"id": identifier, "name": agent.name if agent else identifier,
                          "active": bool(agent.active) if agent else False,
                          "enabled": enabled, "state": probe_state, "eligible": eligible, "quota": quota,
+                         "visible": bool(agent and agent.active and (enabled or supports_quota(agent))),
+                         "retry": ("connection" if quota["status"] == "unavailable" else
+                                   "quota" if agent and supports_quota(agent) and quota["status"] not in
+                                   {"ready", "loading", "probing", "unavailable"} else None),
+                         "active_runs": agent_runs,
+                         "active_task_total": active_task_total,
+                         "task_status_counts": task_status_counts,
+                         "process_count": len(agent_runs),
+                         "supports_quota": bool(agent and supports_quota(agent)),
+                         "quota_auto_refresh": bool(agent.quota_auto_refresh) if agent else True,
                          **dict(planning=0, execution=0, unknown=0), **counts.get(identifier, {})})
-        return {"agents": rows}
+        return {"agents": rows, "quota_refresh_mode": settings.quota_refresh_mode}
 
     @app.get("/api/agent-stats")
     def get_cli_stats():
         return cli_stats()
 
     @app.post("/api/agent-stats/refresh-quota")
-    def refresh_cli_quota():
-        eligible_agents = [agent for agent in cli_settings().catalog() if is_quota_eligible(agent)]
+    def refresh_cli_quota(agent_id: str | None = None, automatic: bool = False):
+        if not automatic:
+            agent_quotas.resume(agent_id)
+        eligible_agents = [agent for agent in cli_settings().catalog()
+                           if supports_quota(agent) and (agent_id is None or agent.id == agent_id)
+                           and (not automatic or agent.quota_auto_refresh)
+                           and (not cli_runtime.is_enabled(agent.id) or is_quota_eligible(agent))]
         try:
             agent_quotas.refresh(eligible_agents, home)
         except agent_usage.UsageUnavailable as error:
             raise HTTPException(status_code=409, detail=error.reason) from None
+        return cli_stats()
+
+    @app.post("/api/agent-stats/cancel-quota")
+    def cancel_cli_quota(agent_id: str | None = None):
+        agent_quotas.cancel(agent_id)
         return cli_stats()
 
     @app.get("/api/project-todos")
@@ -2402,4 +2701,6 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
         registry.delete_todo(identifier)
         return {"ok": True}
 
+    cli_runs.resume()
+    sync_running_agents()
     return app

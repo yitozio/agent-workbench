@@ -5,7 +5,7 @@
   color: inherit;
 }
 .event.expiry-mark .event-time { color: var(--event-color); font-weight: 600; }
-.event.expiry-mark.expiry-overdue { --event-color: var(--sys-red, #ff3b30); }
+.event.expiry-mark.expiry-overdue { --event-color: #b45309; }
 .expiry-row {
   display: flex;
   align-items: center;

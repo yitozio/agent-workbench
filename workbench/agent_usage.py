@@ -1,5 +1,6 @@
 """Read and normalize account quota returned by supported local Agent CLIs."""
 import json
+import logging
 import os
 import re
 import subprocess
@@ -10,13 +11,14 @@ from queue import Empty, SimpleQueue
 from threading import Lock, Thread
 from time import monotonic
 
-from workbench.agent_cli import read_command, resolve, stop_process
+from workbench.agent_cli import read_command, resolve, command_prefix, stop_process, quota_process_callback
 
 SOURCES = {"codex": "Codex App Server", "antigravity": "Antigravity CLI"}
 TTL = timedelta(minutes=10)
 LIMIT_ID = re.compile(r"^[ \w.-]{1,80}$")
 _HELP_CACHE_LOCK = Lock()
 _HELP_CACHE = {}
+logger = logging.getLogger("agent_workbench")
 
 
 class UsageUnavailable(Exception):
@@ -37,11 +39,14 @@ def timestamp(value):
     return None
 
 
-def codex_limits(executable, cwd, timeout=15):
+def codex_limits(executable, cwd, timeout=20):
     """Use only the public initialize, account/read and rateLimits/read requests."""
     options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
     with subprocess.Popen([*command_prefix(executable), "app-server", "--listen", "stdio://"], cwd=cwd,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **options) as process:
+        callback = quota_process_callback.get()
+        if callback:
+            callback(process)
         replies = SimpleQueue()
         deadline = monotonic() + timeout
 
@@ -64,17 +69,19 @@ def codex_limits(executable, cwd, timeout=15):
             process.stdin.write(json.dumps(body).encode("utf-8") + b"\n")
             process.stdin.flush()
 
-        def call(method, identifier, params=None):
-            send(method, identifier, params)
+        def wait_for(identifier):
             while True:
+                if identifier in cached:
+                    return cached.pop(identifier)
                 try:
-                    response = replies.get(timeout=max(0, deadline - monotonic()))
+                    response = replies.get(timeout=max(0.05, deadline - monotonic()))
                 except Empty:
                     raise UsageUnavailable("failed", "额度查询超时") from None
                 if response is None:
                     raise UsageUnavailable("failed", "额度查询进程提前退出")
-                if response["id"] == identifier:
-                    break
+                cached[response["id"]] = response
+
+        def unwrap(response):
             if isinstance(response.get("result"), dict):
                 return response["result"]
             error = response.get("error")
@@ -86,17 +93,26 @@ def codex_limits(executable, cwd, timeout=15):
                     raise UsageUnavailable("unauthorized", "CLI 登录或权限不足")
             raise UsageUnavailable("failed", "Codex 未返回可读取额度")
 
+        cached = {}
         reader = Thread(target=receive, daemon=True)
         reader.start()
         try:
-            call("initialize", 1, {"clientInfo": {"name": "agent-workbench", "version": "1"}})
+            send("initialize", 1, {"clientInfo": {"name": "agent-workbench", "version": "1"}})
+            unwrap(wait_for(1))
             send("initialized")
-            account = call("account/read", 2, {"refreshToken": False}).get("account")
+            # Send account/read and rateLimits/read concurrently: rateLimits/read typically responds
+            # ~4s faster than account/read on Codex app-server, avoiding false 15s timeouts.
+            send("account/read", 2, {"refreshToken": False})
+            send("account/rateLimits/read", 3)
+            limits_resp = wait_for(3)
+            if isinstance(limits_resp.get("result"), dict):
+                return limits_resp["result"]
+            account = unwrap(wait_for(2)).get("account")
             if not isinstance(account, dict):
                 raise UsageUnavailable("unauthorized", "请先登录 Codex")
             if account.get("type") not in {"chatgpt", "chatgptAuthTokens"}:
                 raise UsageUnavailable("unsupported", "该认证方式没有 ChatGPT 额度接口")
-            return call("account/rateLimits/read", 3)
+            return unwrap(limits_resp)
         finally:
             if process.poll() is None:
                 stop_process(process)
@@ -142,7 +158,7 @@ def _antigravity_supports_json_usage(executable, cwd):
     return supported
 
 
-def antigravity_buckets(executable, cwd, timeout=18):
+def antigravity_buckets(executable, cwd, timeout=25):
     if not _antigravity_supports_json_usage(executable, cwd):
         raise UsageUnavailable("unsupported", "当前 Antigravity 版本未提供 JSON 额度查询")
     code, out, err = read_command([*command_prefix(executable), "usage", "--json"], cwd, timeout)
@@ -150,7 +166,9 @@ def antigravity_buckets(executable, cwd, timeout=18):
     if code and any(word in message for word in ("not logged in", "unauthorized", "sign in", "login required")):
         raise UsageUnavailable("unauthorized", "请先登录 Antigravity")
     if code:
-        raise UsageUnavailable("failed", "Antigravity 额度查询失败")
+        detail = " ".join((err or out).split())[:120]
+        logger.warning("Antigravity 额度查询失败 (exit=%s): %s", code, detail or "无输出")
+        raise UsageUnavailable("failed", f"Antigravity 额度查询失败（exit {code}）")
     payload = json.loads(out)
     command = payload.get("command", {})
     if not isinstance(command, dict) or not isinstance(command.get("data"), dict):
@@ -190,50 +208,116 @@ def quota_status(agent, cwd, *, refresh=False):
             raise UsageUnavailable("failed", "CLI 未返回可识别的额度字段")
         return {**info, "status": "ready", "reason": "", "windows": rows}
     except UsageUnavailable as error:
+        logger.warning("%s 额度不可用 [%s]: %s", agent.id, error.status, error.reason)
         return {**info, "status": error.status, "reason": error.reason}
     except subprocess.TimeoutExpired:
+        logger.warning("%s 额度查询超时", agent.id)
         return {**info, "status": "failed", "reason": "额度查询超时"}
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError, AttributeError) as error:
+        logger.warning("%s 无法读取 CLI 额度响应: %s", agent.id, type(error).__name__)
         return {**info, "status": "failed", "reason": "无法读取 CLI 额度响应"}
 
 
 class QuotaCache:
-    def __init__(self):
+    def __init__(self, history=None):
+        self.history = history
         self.values = {}
-        self.refresh_lock = Lock()
+        self.refreshing = {}
+        self.paused = set()
         self.values_lock = Lock()
 
     @staticmethod
     def key(agent):
         return agent.id, agent.executable, resolve(agent)
 
-    def view(self, agent, cwd, *, now=None):
+    def resume(self, agent_id=None):
         with self.values_lock:
-            value = self.values.get(self.key(agent))
-        if value is None:
-            return quota_status(agent, cwd)
-        if value["status"] != "ready":
-            return value
-        now = now or datetime.now(timezone.utc)
-        if now - datetime.fromisoformat(value["updated"]) >= TTL:
-            return {**value, "status": "expired", "windows": [], "reason": "额度快照已过期，请刷新"}
-        windows = [row for row in value["windows"] if not row["reset"] or datetime.fromisoformat(row["reset"]) > now]
-        if not windows:
-            return {**value, "status": "expired", "windows": [], "reason": "额度窗口已重置，请刷新"}
-        return {**value, "windows": windows}
-
-    def refresh(self, agents, cwd):
-        if not self.refresh_lock.acquire(blocking=False):
-            raise UsageUnavailable("busy", "正在查询额度")
-        try:
-            agent_list = list(agents)
-            if len(agent_list) <= 1:
-                values = {self.key(agent): quota_status(agent, cwd, refresh=True) for agent in agent_list}
+            if agent_id is None:
+                self.paused.clear()
             else:
-                with ThreadPoolExecutor(max_workers=min(len(agent_list), 4)) as pool:
-                    futures = [(agent, pool.submit(quota_status, agent, cwd, refresh=True)) for agent in agent_list]
-                    values = {self.key(agent): future.result() for agent, future in futures}
-            with self.values_lock:
-                self.values = values
-        finally:
-            self.refresh_lock.release()
+                self.paused.discard(agent_id)
+
+    def cancel(self, agent_id=None):
+        with self.values_lock:
+            keys = [key for key in self.refreshing if agent_id is None or key[0] == agent_id]
+            self.paused.update(key[0] for key in keys)
+            if agent_id is not None:
+                self.paused.add(agent_id)
+            else:
+                self.paused.update(SOURCES)
+            processes = [self.refreshing.pop(key)["process"] for key in keys]
+        for process in processes:
+            if process is not None and process.poll() is None:
+                stop_process(process)
+
+    def view(self, agent, cwd, *, now=None, ttl=TTL):
+        key = self.key(agent)
+        with self.values_lock:
+            value = self.values.get(key)
+            loading = key in self.refreshing
+            paused = agent.id in self.paused
+        if value is None:
+            value = quota_status(agent, cwd)
+        if loading:
+            value = {**value, "status": "loading", "reason": "正在查询额度"}
+        elif value["status"] == "ready":
+            now = now or datetime.now(timezone.utc)
+            expired = ttl is not None and now - datetime.fromisoformat(value["updated"]) >= ttl
+            reset = any(row["reset"] and datetime.fromisoformat(row["reset"]) <= now for row in value["windows"])
+            if expired or reset:
+                value = {**value, "status": "expired", "stale": True, "reason": "额度快照已过期"}
+        return {**value, "paused": paused}
+
+    def refresh(self, agents, cwd, *, only_stale=False):
+        agent_list = list(agents)
+        if only_stale:
+            agent_list = [agent for agent in agent_list if self.view(agent, cwd)["status"] != "ready"]
+        with self.values_lock:
+            entries = [(agent, self.key(agent)) for agent in agent_list if agent.id not in self.paused]
+            # Each agent has its own lock slot in self.refreshing: other agents refresh
+            # concurrently, while refreshing one agent twice at once is rejected as busy.
+            busy_ids = {key[0] for key in self.refreshing}
+            free = [(agent, key) for agent, key in entries if key[0] not in busy_ids]
+            if entries and not free:
+                raise UsageUnavailable("busy", "正在查询额度")
+            jobs = [(agent, key, {"process": None}) for agent, key in free]
+            self.refreshing.update((key, job) for _, key, job in jobs)
+
+        def query(agent, key, job):
+            def register(process):
+                with self.values_lock:
+                    active = self.refreshing.get(key) is job
+                    if active:
+                        job["process"] = process
+                if not active:
+                    stop_process(process)
+                    raise UsageUnavailable("failed", "查询已停止")
+
+            token = quota_process_callback.set(register)
+            try:
+                value = quota_status(agent, cwd, refresh=True)
+                with self.values_lock:
+                    if self.refreshing.get(key) is job:
+                        if self.history is not None:
+                            try:
+                                self.history.record(agent.id, value)
+                            except Exception:
+                                logger.exception("Quota history write failed")
+                        previous = self.values.get(key, {})
+                        if value["status"] != "ready" and previous.get("windows"):
+                            value = {**value, "windows": previous["windows"],
+                                     "updated": previous["updated"], "stale": True}
+                        self.values[key] = value
+            finally:
+                quota_process_callback.reset(token)
+                with self.values_lock:
+                    if self.refreshing.get(key) is job:
+                        self.refreshing.pop(key)
+
+        if len(jobs) == 1:
+            query(*jobs[0])
+        elif jobs:
+            with ThreadPoolExecutor(max_workers=min(len(jobs), 4)) as pool:
+                futures = [pool.submit(query, *job) for job in jobs]
+                for future in futures:
+                    future.result()

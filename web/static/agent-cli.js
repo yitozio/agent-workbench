@@ -147,6 +147,14 @@ async function enableAgentCLISwitch(agent) {
 }
 
 async function disableAgentCLISwitch(agent) {
+  if (!await confirmCloseAgent(agent)) return;
+  try {
+    const response = await api("/settings/agent-cli/" + encodeURIComponent(agent.id) + "/disable", "POST");
+    reportAgentClosed(agent, response);
+  } catch (error) {
+    toast("关闭失败：" + error.message, "error");
+    return;
+  }
   const gen = (agentCLISwitchGen.get(agent.id) || 0) + 1;
   agentCLISwitchGen.set(agent.id, gen);
   agent.enabled = false;
@@ -158,11 +166,7 @@ async function disableAgentCLISwitch(agent) {
   agent.probe = off;
   agentCLIProbes.set(agent.id, off);
   renderAgentCLI();
-  try {
-    await api("/settings/agent-cli/" + encodeURIComponent(agent.id) + "/disable", "POST");
-  } catch {
-    // Unsaved custom agents are already off locally.
-  }
+  if (typeof loadAgentStats === "function") loadAgentStats(false);
 }
 
 async function fetchAgentCLIModels(agentId, redraw = renderAgentCLI) {

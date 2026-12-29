@@ -158,17 +158,17 @@ def test_manual_switch_lifecycle_concurrency_and_gates(tmp_path, monkeypatch):
     monkeypatch.setattr("workbench.agent_usage.resolve", lambda agent: "codex.exe" if agent.id == "codex" else None)
 
     with TestClient(create_app(home=home)) as client:
-        # 1. Initial load: all off, 0 CLI calls, paths & stages preserved.
+        # 1. Initial load: all dispatch switches off, paths and stages preserved.
         initial = client.get("/api/settings/agent-cli").json()
         assert all(item["enabled"] is False and item["probe"]["state"] == "off" for item in initial["agents"])
         assert initial["planning"]["agent"] == "codex"
-        assert calls == []
+        assert not any(kind == "probe" for kind, _ in calls)
 
-        # 2. Batch probe & quota refresh & dispatch while off: 0 CLI calls, dispatch rejected, card untouched.
+        # 2. Batch probe & quota refresh & dispatch while off: no dispatch probes, dispatch rejected, card untouched.
         batch = client.post("/api/settings/agent-cli/probe").json()
         assert all(item["state"] == "off" for item in batch["agents"])
         client.post("/api/agent-stats/refresh-quota")
-        assert calls == []
+        assert not any(kind == "probe" for kind, _ in calls)
 
         project = client.get("/api/projects").json()["projects"][0]
         task = client.post(f"/api/projects/{project['id']}/tasks", json={"title": "门禁测试", "status": "todo"}).json()
@@ -180,7 +180,7 @@ def test_manual_switch_lifecycle_concurrency_and_gates(tmp_path, monkeypatch):
             "project_id": project["id"], "stage": "planning", "tasks": [task["id"]], "agent": "codex", "accept_directory": True,
         }).status_code == 400
         assert (project_dir / ".workbench" / "tasks" / f"{task['id']}.md").read_bytes() == card_before
-        assert calls == []
+        assert not any(kind == "probe" for kind, _ in calls)
 
         # 3. Failure -> recovery on codex.
         fail_codex["value"] = True
@@ -219,12 +219,12 @@ def test_manual_switch_lifecycle_concurrency_and_gates(tmp_path, monkeypatch):
         # Disabling claude did not affect codex.
         assert next(a for a in after["agents"] if a["id"] == "codex")["enabled"] is True
 
-    # 6. Server restart resets all switches to off with 0 CLI calls.
-    calls_before_restart = len(calls)
+    # 6. Server restart resets dispatch switches without a probe.
+    probes_before_restart = [item for item in calls if item[0] == "probe"]
     with TestClient(create_app(home=home)) as restarted_client:
         restarted = restarted_client.get("/api/settings/agent-cli").json()
         assert all(item["enabled"] is False and item["probe"]["state"] == "off" for item in restarted["agents"])
-        assert len(calls) == calls_before_restart
+        assert [item for item in calls if item[0] == "probe"] == probes_before_restart
 
 
 def test_active_status_roundtrip_and_independence(tmp_path, monkeypatch):

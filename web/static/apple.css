@@ -412,7 +412,7 @@ button.state-picker {
   box-shadow: 0 0 0 3px rgba(10, 132, 255, .18); background: var(--surface, #fff); min-width: 220px; }
 .rename-hint { font-size: 12px; font-weight: 400; color: var(--muted); white-space: normal; line-height: 1.35; }
 .rename-hint.ready { color: var(--accent, #0a84ff); }
-.rename-hint.error { color: #d70015; }
+.rename-hint.error { color: #b45309; }
 .board-list .project-name.renaming { max-width: 55%; flex: 0 1 55%; overflow: visible; white-space: normal; }
 
 /* Board toolbar: one Apple-style row split into a left view group and a right action group */
@@ -897,6 +897,31 @@ input[type="color"].state-color::-webkit-color-swatch {
   .workspace:has(> :is(#board-sidebar, .rail-sidebar):not([hidden])) { overflow: visible; }
   :is(#board-sidebar, .rail-sidebar) { align-self: stretch; }
   .board-sidebar-inner { position: sticky; top: 108px; }
+  #board-sidebar:not(.collapsed) .board-sidebar-inner {
+    display: flex;
+    flex-direction: column;
+    height: calc(100dvh - 118px);
+    min-height: 320px;
+  }
+  #board-sidebar:not(.collapsed) #board-sidebar-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    max-height: none;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  #board-sidebar:not(.collapsed) #board-filters {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    padding-bottom: 10px;
+  }
+  #board-sidebar:not(.collapsed) #agent-stats-board {
+    margin-top: auto;
+    flex: none;
+  }
+  #board-sidebar.collapsed #agent-stats-board { display: none; }
   :is(#board-sidebar, .rail-sidebar).collapsed { cursor: pointer; }
   :is(#board-sidebar, .rail-sidebar).collapsed .view-sidebar-heading { padding-inline: 1px; }
   :is(#board-sidebar-body, .rail-sidebar .view-sidebar-body) { max-height: max(110px, calc(100dvh - 160px)); }
@@ -1709,7 +1734,7 @@ dialog.task-image-preview {
 #item-search:not(.mac-search) .todo-search-icon { display: none; }
 .state-todo-pending { --state: var(--sys-blue); }
 .state-todo-completed { --state: var(--sys-green); }
-.state-todo-overdue { --state: var(--danger); }
+.state-todo-overdue { --state: #b45309; }
 .state-todo-today { --state: var(--sys-orange); }
 .state-todo-undated { --state: var(--sys-gray); }
 .filter-summary-dots { display: inline-flex; align-items: center; margin-inline-end: 6px; }
@@ -1939,8 +1964,8 @@ button.ios-row-trail > span:last-child { font-size: 21px; color: var(--muted); }
 .gantt-bar-name.outside { left: calc(100% + 8px); right: auto; max-width: 220px; }
 .gantt-overdue {
   height: 14px;
-  background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--sys-red) 38%, transparent) 0 2px,
-    color-mix(in srgb, var(--sys-red) 8%, transparent) 2px 6px);
+  background: repeating-linear-gradient(135deg, color-mix(in srgb, #b45309 38%, transparent) 0 2px,
+    color-mix(in srgb, #b45309 8%, transparent) 2px 6px);
 }
 .gantt-handle { position: absolute; inset-block: 0; width: min(12px, 38%); cursor: ew-resize; z-index: 4; }
 .gantt-handle.start { left: 0; }

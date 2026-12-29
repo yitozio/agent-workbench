@@ -100,37 +100,6 @@
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
   pointer-events: none;
 }
-.agent-cli-switch {
-  position: relative;
-  flex: none;
-  width: 38px;
-  height: 22px;
-  padding: 0;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  background: #c7c7cc;
-  cursor: pointer;
-  transition: background-color 0.15s ease, border-color 0.15s ease;
-}
-.agent-cli-switch::after {
-  content: "";
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  background: #ffffff;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
-  transition: transform 0.15s ease;
-}
-.agent-cli-switch[aria-checked="true"] {
-  background: #228345;
-  border-color: #228345;
-}
-.agent-cli-switch[aria-checked="true"]::after {
-  transform: translateX(16px);
-}
 .agent-cli-row-actions { display: flex; gap: 6px; align-items: center; justify-content: flex-end; }
 .agent-cli-row-actions button { padding: 4px 10px; font-size: 12px; border-radius: 999px; }
 .agent-cli-settings .agent-cli-active-select {
@@ -159,7 +128,7 @@
   font-size: 13px;
 }
 .agent-cli-settings label { display: grid; gap: 4px; font-size: 13px; }
-.agent-cli-settings input, .agent-cli-settings select { width: 100%; min-width: 0; }
+.agent-cli-settings input:not([type="checkbox"]):not([type="radio"]), .agent-cli-settings select { width: 100%; min-width: 0; }
 .agent-cli-stage { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; display: grid; gap: 6px; }
 .agent-cli-stage legend { font-size: 13px; font-weight: 600; padding-inline: 4px; }
 .agent-cli-stage-grid {

@@ -328,7 +328,7 @@ main:has(#calendar-view:not([hidden]) > .calendar-scroll:not([hidden])) {
 .todo-meta { overflow-wrap: anywhere; }
 .task-review-conflict { font-size: 13px; color: #9a5400; overflow-wrap: anywhere; }
 .todo-dates { display: flex; gap: 7px; align-items: baseline; }
-.todo-dates.late { color: var(--danger); }
+.todo-dates.late { color: #b45309; }
 .todo-empty { padding: 14px; }
 .todo-pager { display: flex; align-items: center; gap: 9px; justify-content: flex-end; padding: 8px 12px; }
 
@@ -439,7 +439,7 @@ details > summary { cursor: pointer; overflow-wrap: anywhere; }
 .pending-meta { margin-left: 8px; color: var(--muted); font-size: 13px; }
 .pending-actions { display: flex; flex-wrap: wrap; gap: 5px; justify-content: flex-end; }
 .pending-actions button { min-height: 32px; padding: 5px 8px; }
-#toast { position: fixed; inset: auto 20px 20px auto; margin: 0; border: 0; max-width: min(450px, calc(100% - 40px)); max-height: 40vh; overflow: hidden; padding: 10px 14px; border-radius: 8px; background: #2c2c2e; color: white; box-shadow: 0 5px 18px #17294040; font-size: 14px; line-height: 1.45; overflow-wrap: anywhere; }
+#toast { position: fixed; inset: auto auto 12px 12px; margin: 0; border: 0; box-sizing: border-box; max-width: min(450px, calc(100% - 24px)); max-height: 40vh; overflow: hidden; padding: 10px 14px; border-radius: 8px; background: #2c2c2e; color: white; box-shadow: 0 5px 18px #17294040; font-size: 14px; line-height: 1.45; overflow-wrap: anywhere; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 @media (max-width: 780px) {
@@ -582,7 +582,7 @@ textarea.auto-grow, .board-editor textarea.auto-grow {
 .wb-list summary { cursor: pointer; color: var(--muted); font-size: 14px; }
 .wb-list ul { margin: 4px 0 0; padding-left: 18px; font-size: 14px; display: grid; gap: 3px; }
 .wb-list ul.todo-items { padding-left: 0; }
-.wb-risk summary { color: var(--danger); }
+.wb-risk summary { color: #b45309; }
 .wb-git, .wb-hint { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
 .wb-hint { padding: 8px 2px; }
 .wb-note { font-size: 14px; border-left: 3px solid var(--line); padding-left: 8px; }
@@ -660,7 +660,7 @@ textarea.auto-grow, .board-editor textarea.auto-grow {
 .mac-row.selected .mac-check::after { content: ""; width: 5px; height: 9px; border: solid #fff; border-width: 0 2px 2px 0; transform: translateY(-1px) rotate(45deg); }
 .mac-name { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
 .mac-name strong { font-weight: 590; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.missing-tag { color: #d70015; font-size: 12px; }
+.missing-tag { color: #b45309; font-size: 12px; }
 .mac-row.missing .mac-name strong { color: var(--sys-secondary); text-decoration: line-through; }
 .mac-muted { color: var(--sys-secondary); font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mac-count { font-variant-numeric: tabular-nums; font-weight: 600; }
@@ -843,7 +843,7 @@ textarea.auto-grow, .board-editor textarea.auto-grow {
 .outlook-row-meta { display: flex; min-width: 0; gap: 8px; color: var(--muted); font-size: 12px; }
 .outlook-row-meta > span { max-width: min(22vw, 13rem); }
 .outlook-row-meta > :last-child { flex: none; }
-.outlook-row-meta .late { color: var(--danger); }
+.outlook-row-meta .late { color: #b45309; }
 .outlook-todo-detail > .board-editor { min-width: 0; padding: 8px 12px; gap: 6px; }
 .outlook-todo-detail .board-editor > p { margin: 0; }
 .outlook-todo-detail .todo-meta { white-space: normal; }
@@ -944,14 +944,13 @@ textarea.auto-grow, .board-editor textarea.auto-grow {
   background: var(--soft, rgba(127, 127, 127, .08)); }
 
 /* Folders gone outside the workbench (T261208-06) */
-.state-missing { --state: #d70015; }
+.state-missing { --state: #b45309; }
 .missing-status { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.missing-state { display: inline-flex; align-items: center; gap: 5px; color: #d70015; font-weight: 600; font-size: 13px; white-space: nowrap; }
+.missing-state { display: inline-flex; align-items: center; gap: 5px; color: #b45309; font-weight: 600; font-size: 13px; white-space: nowrap; }
 .missing-was { color: var(--muted); font-size: 11px; white-space: nowrap; }
 .missing-status .missing-fix { min-height: 22px; padding: 1px 8px; }
 .missing-banner { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 0 0 10px; padding: 8px 12px;
-  border-radius: 8px; background: color-mix(in srgb, #d70015 9%, transparent); color: var(--text, inherit); font-size: 13px; }
-.source-row.missing { grid-template-columns: 180px minmax(0, 1fr) auto auto auto; }
+  border-radius: 8px; background: color-mix(in srgb, #b45309 9%, transparent); color: var(--text, inherit); font-size: 13px; }
 .source-row.missing .source-path { color: var(--muted); text-decoration: line-through; }
 .relink-candidates { display: grid; gap: 8px; margin: 10px 0; max-height: 46vh; overflow: auto; }
 .relink-candidate { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px; align-items: start; padding: 8px 10px;
@@ -1105,7 +1104,7 @@ main:has(#home-view:not([hidden])) { margin-block: 0; }
 }
 #home-view #agent-stats-home { flex: none; max-height: 38%; overflow: auto; margin: 0; }
 #home-view #agent-stats-home .agent-stats-list {
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 140px), 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 120px), 1fr));
 }
 @media (max-width: 1100px) {
   body:has(#home-view:not([hidden])) { grid-template-columns: minmax(0, 1fr); }

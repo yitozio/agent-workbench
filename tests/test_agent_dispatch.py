@@ -165,12 +165,13 @@ def test_dispatch_lifecycle(tmp_path, monkeypatch, git_project, selected):
         request["preview_token"] = client.post("/api/agent-dispatch/preview", json=request).json()["preview_token"]
         mode.write_text("wait", encoding="utf-8")
         stopped = client.post("/api/agent-dispatch", json=request).json()["run_id"]
-        assert client.post("/api/settings/agent-cli/codex/disable").json()["agent"]["enabled"] is False
-        assert any(r["id"] == stopped and r["result"] == "running" for r in client.get("/api/agent-dispatch/runs").json()["runs"])
-        assert client.post(f"/api/agent-dispatch/runs/{stopped}/stop").status_code == 200
+        closed = client.post("/api/settings/agent-cli/codex/disable").json()
+        assert closed["agent"]["enabled"] is False
+        assert closed["stopped_runs"] == 1
         wait_run(client, stopped, "stopped")
         assert client.post("/api/settings/agent-cli/codex/enable").json()["agent"]["enabled"] is True
 
+        request["preview_token"] = client.post("/api/agent-dispatch/preview", json=request).json()["preview_token"]
         mode.write_text("unknown", encoding="utf-8")
         unknown = client.post("/api/agent-dispatch", json=request).json()["run_id"]
         wait_run(client, unknown, "unknown")

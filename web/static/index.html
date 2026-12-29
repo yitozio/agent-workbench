@@ -99,7 +99,6 @@
             <option value="120">2 小时</option>
           </select>
         </label>
-        <button class="outline" id="calendar-expiries" data-mode="expiries" aria-pressed="false">到期事项</button>
         <button class="outline" id="calendar-today">今天</button>
         <div class="segmented" id="calendar-date-nav">
           <button id="calendar-prev" title="上一周" aria-label="上一周">‹</button>
@@ -117,8 +116,6 @@
         <button id="tasks-new" class="primary">新建任务</button>
       </div>
       <div id="projects-controls" class="view-controls" hidden>
-        <button id="projects-states" class="outline" aria-expanded="false">状态</button>
-        <button id="projects-sources" class="outline" aria-expanded="false">来源目录</button>
         <button id="projects-rescan" class="outline">重新扫描目录</button>
       </div>
       <div id="contact-controls" class="view-controls" hidden>
@@ -178,7 +175,7 @@
           </div>
           <div id="board-sidebar-body" class="view-sidebar-body">
             <div id="board-filters"></div>
-            <section id="agent-stats-board" class="agent-stats" aria-label="Agent 运行与额度"></section>
+            <section id="agent-stats-board" class="agent-stats" aria-label="Agents"></section>
           </div>
         </div>
       </aside>
@@ -220,7 +217,7 @@
         </div>
 
         <section id="quick-capture" class="quick-capture" aria-label="快速录入" hidden></section>
-        <section id="agent-stats-home" class="agent-stats" aria-label="Agent 运行与额度" hidden></section>
+        <section id="agent-stats-home" class="agent-stats" aria-label="Agents" hidden></section>
         <section id="home-view" class="home-view" aria-label="今天" hidden></section>
         <section id="board-view" class="board-view" aria-label="项目看板" hidden></section>
         <section id="workload-view" aria-label="工作量" hidden></section>
@@ -293,7 +290,6 @@
 
     <footer class="app-footer">
       <span><span class="local-dot"></span> 本机 SQLite · 东八区</span>
-      <button id="footer-sync" class="link"></button>
     </footer>
   </main>
   <div id="board-selection" class="board-selection" role="toolbar" aria-label="所选事项的批量操作" hidden></div>

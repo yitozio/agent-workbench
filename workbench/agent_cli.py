@@ -88,6 +88,9 @@ class Settings(StrictModel):
 
     planning_alternatives: list[Stage] = Field(default_factory=list, max_length=30)
     execution_alternatives: list[Stage] = Field(default_factory=list, max_length=30)
+    auto_fallback_on_quota: bool = True
+    quota_refresh_mode: Literal["after_run", "interval", "manual"] = "after_run"
+    quota_refresh_interval_minutes: int = Field(default=10, ge=1, le=1440)
 
     def stage_options(self, phase):
         return [getattr(self, phase), *getattr(self, phase + "_alternatives")]
@@ -168,10 +171,17 @@ def stop_process(process):
     process.wait()
 
 
+from contextvars import ContextVar
+
+quota_process_callback = ContextVar("quota_process_callback", default=None)
+
 def read_command(argv, cwd, timeout):
     options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
     with subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, **options) as process:
+        callback = quota_process_callback.get()
+        if callback:
+            callback(process)
         try:
             stdout, stderr = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -623,7 +633,18 @@ class CLIRuntimeState:
             self._models[agent.id] = result
             return dict(result)
 
-    def enable(self, agent, cwd, timeout=3):
+    def mark_running(self, agent_id):
+        with self._lock:
+            if agent_id in self._enabled and self._probes.get(agent_id, {}).get("state") == "available":
+                return
+            self._enabled.add(agent_id)
+            self._generations[agent_id] = self._generations.get(agent_id, 0) + 1
+            self._probes[agent_id] = {
+                **self._probes.get(agent_id, {}), "id": agent_id, "enabled": True,
+                "state": "available", "reason": "CLI 正在运行", "found": True,
+            }
+
+    def enable(self, agent, cwd, timeout=None):
         with self._lock:
             self._enabled.add(agent.id)
             gen = self._generations.get(agent.id, 0) + 1

@@ -457,6 +457,55 @@ function dialogError(error) {
   $("dialog-content").prepend(notice(error.message, "alert request-error"));
 }
 const toastLevels = ["info", "success", "warning", "error"];
+// Choose a free rectangle in the visible viewport, preferring the board content's left edge.
+function positionToast() {
+  const node = $("toast");
+  if (!node.matches(":popover-open")) return;
+  const gap = 12;
+  const viewport = window.visualViewport;
+  const left = (viewport?.offsetLeft || 0) + gap;
+  const top = (viewport?.offsetTop || 0) + gap;
+  const right = left + (viewport?.width || innerWidth) - 2 * gap;
+  const bottom = top + (viewport?.height || innerHeight) - 2 * gap;
+  const board = view === "board" && !node.closest("dialog");
+  const mainLeft = board ? Math.max(left, $("board-view").getBoundingClientRect().left + gap) : left;
+  const preferred = {left: mainLeft, top, right, bottom};
+  const panel = $(view === "board" ? "agent-stats-board" : "agent-stats-home");
+  const quota = panel?.getBoundingClientRect();
+  let regions = [preferred];
+  if (quota?.width && quota.height && quota.right > mainLeft && quota.left < right &&
+      quota.bottom > top && quota.top < bottom) {
+    regions = [
+      {...preferred, right: quota.left - gap},
+      {...preferred, left: quota.right + gap},
+      {...preferred, top: quota.bottom + gap},
+      {...preferred, bottom: quota.top - gap},
+    ];
+  }
+  const usable = regions.filter(r => r.right > r.left && r.bottom > r.top);
+  const width = Math.min(450, right - left);
+  const height = Math.min((bottom - top) * .4, 180);
+  const region = usable.find(r => r.right - r.left >= width && r.bottom - r.top >= height)
+    || usable.sort((a, b) => Math.min(width, b.right - b.left) * Math.min(height, b.bottom - b.top)
+      - Math.min(width, a.right - a.left) * Math.min(height, a.bottom - a.top))[0]
+    || {left, top, right, bottom};
+  const maxWidth = Math.min(width, region.right - region.left);
+  node.style.maxWidth = maxWidth + "px";
+  node.style.maxHeight = Math.min((bottom - top) * .4, region.bottom - region.top) + "px";
+  node.style.left = (board && region === preferred ? region.left :
+    region.left + Math.max(0, (region.right - region.left - node.offsetWidth) / 2)) + "px";
+  node.style.bottom = Math.max(0, innerHeight - region.bottom) + "px";
+}
+
+const toastLayoutObserver = new ResizeObserver(positionToast);
+for (const id of ["board-view", "agent-stats-board", "agent-stats-home"]) {
+  toastLayoutObserver.observe($(id));
+}
+window.addEventListener("resize", positionToast);
+window.addEventListener("scroll", positionToast, true);
+window.visualViewport?.addEventListener("resize", positionToast);
+window.visualViewport?.addEventListener("scroll", positionToast);
+
 // level: "info" (default), "success", "warning" or "error"; true/false still mean error/info.
 // Warnings and errors stay until closed so long messages can be read in full.
 function toast(message, level = "info", control = null, duration = 5500) {
@@ -480,6 +529,7 @@ function toast(message, level = "info", control = null, duration = 5500) {
   node.className = "toast-" + level;
   node.setAttribute("role", level === "error" ? "alert" : "status");
   node.showPopover();
+  positionToast();
   clearTimeout(toastTimer);
   if (level !== "error") toastTimer = setTimeout(() => node.hidePopover(), sticky ? Math.max(duration, 15000) : duration);
 }

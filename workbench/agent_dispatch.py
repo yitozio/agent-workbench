@@ -149,6 +149,7 @@ class RunStore:
         self.lock = RLock()
         self.processes = {}
         file.parent.mkdir(parents=True, exist_ok=True)
+        self.log_dir.mkdir(parents=True, exist_ok=True)
         with closing(self.connect()) as db, db:
             db.execute("""CREATE TABLE IF NOT EXISTS cli_runs (
                 id TEXT PRIMARY KEY, agent TEXT NOT NULL, stage TEXT NOT NULL,
@@ -251,6 +252,22 @@ class RunStore:
         finally:
             with self.lock:
                 self.processes.pop(run_id, None)
+                self.task_checks.pop(run_id, None)
+                self.task_stops.discard(run_id)
+                self._denied_runs.discard(run_id)
+                self._last_errors.pop(run_id, None)
+                self.watchers.pop(run_id, None)
+                self.quota_runs.discard(run_id)
+            if self.on_finish is not None and not self.shutdown.is_set():
+                callback = self.on_finish
+                agent_id = adapter.agent.id
+                stage = adapter.stage
+                def notify():
+                    try:
+                        callback(agent_id, stage, final_result)
+                    except Exception:
+                        pass
+                Thread(target=notify, name=f"cli-run-finish-{agent_id}", daemon=True).start()
 
     def finish(self, run_id, result, code=None, session=None, *, reason=None):
         with closing(self.connect()) as db, db:
@@ -265,6 +282,14 @@ class RunStore:
                 keys = unique.setdefault(row["agent"], {}).setdefault(stage, set())
                 keys.update((row["cwd"], task) for task in json.loads(row["tasks"]))
         return {agent: {stage: len(keys) for stage, keys in stages.items()} for agent, stages in unique.items()}
+
+    def active_runs(self):
+        self.converge_stale_running()
+        with closing(self.connect()) as db:
+            return [self._run_record(row) for row in db.execute(
+                "SELECT id, agent, stage, project, cwd, tasks, started, result, session, reason, model, effort, dispatches "
+                "FROM cli_runs WHERE result IN ('running','unknown') ORDER BY started DESC, rowid DESC"
+            )]
 
     def recent(self):
         with closing(self.connect()) as db:
