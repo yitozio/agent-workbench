@@ -179,6 +179,7 @@ function el(tag, attrs = {}, ...children) {
   node.append(...children.flat(Infinity).filter(value => value != null));
   return node;
 }
+
 function button(text, fn, style = "outline", attrs = {}) {
   return el("button", {type: "button", class: style, onclick: fn, ...attrs}, text);
 }
@@ -637,7 +638,7 @@ async function reload() {
   if (view === "todo" || view === "home") loadMoveProjects().catch(() => {});
 }
 function render() {
-  $("exit-app").disabled = !state.can_exit;
+  $("exit-app").hidden = $("exit-app").disabled = !state.can_exit;
   paintOutlookJob();
   if (location.hash !== "#" + view) history.replaceState(null, "", "#" + view);
   const workbench = workbenchViews.has(view);
@@ -651,7 +652,7 @@ function render() {
   $("calendar-subtabs").hidden = view !== "calendar";
   $("todo-sidebar").hidden = view !== "todo";
   $("board-sidebar").hidden = view !== "board";
-  $("agent-stats-home").hidden = view !== "home";
+  drawAgentStats();
   $("projects-sidebar").hidden = view !== "projects";
   $("filters").hidden = workbench;
   renderQuick();
@@ -1594,8 +1595,15 @@ function projectPicker({list = false, exclude = []} = {}) {
       .sort(([a, i], [b, j]) => (place.get(a.path.toLowerCase()) ?? Infinity) - (place.get(b.path.toLowerCase()) ?? Infinity) || i - j)
       .map(([source]) => source);
     const active = projects.filter(project => !project.missing && project.status === "active" && !exclude.includes(project.id));
-    const groups = ordered.map(source => [source.label, active.filter(project => project.source === source.label)
-      .sort((a, b) => a.name.localeCompare(b.name, "zh-CN", {numeric: true}))]).filter(([, list]) => list.length);
+    const bySource = new Map(ordered.map(source => [source.label, []]));
+    for (const project of active) {
+      if (!bySource.has(project.source)) bySource.set(project.source, []);
+      bySource.get(project.source).push(project);
+    }
+    const groups = [...bySource].filter(([, entries]) => entries.length);
+    for (const [, entries] of groups) {
+      entries.sort((a, b) => a.name.localeCompare(b.name, "zh-CN", {numeric: true}));
+    }
     if (list) {
       const current = picker.value;
       picker.replaceChildren(...(groups.length ? groups.flatMap(([label, projects]) => [
@@ -1608,11 +1616,10 @@ function projectPicker({list = false, exclude = []} = {}) {
       return;
     }
     picker.replaceChildren(...(groups.length ? groups.map(([label, list]) => el("optgroup", {label},
-      list.map(project => el("option", {value: project.id}, project.name)))) :
+      list.map(project => el("option", {value: project.id, title: project.path}, project.name)))) :
       [el("option", {value: "", disabled: true}, "没有活动项目，请先在项目管理中设为活动")]));
   };
-  if (moveProjects) fill(moveProjects);
-  loadMoveProjects().then(data => {
+  loadMoveProjects(true).then(data => {
     const current = picker.value;
     fill(data);
     if (!list && current) picker.value = current;

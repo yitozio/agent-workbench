@@ -16,8 +16,8 @@ const calendarModes = {day: "日", week: "周", month: "月"};
 const weekdays = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
 const todoPageSize = 30;
 const calendarPalette = [
-  "#2563eb", "#15803d", "#a21caf", "#b45309", "#b91c1c", "#0f766e", "#6d28d9",
-  "#be185d", "#0369a1", "#586120", "#9a3412", "#475569", "#4d7c0f", "#4338ca",
+  "#2563eb", "#15803d", "#a21caf", "#b45309", "#0284c7", "#0f766e", "#6d28d9",
+  "#8b5cf6", "#0369a1", "#586120", "#9a3412", "#475569", "#4d7c0f", "#4338ca",
 ];
 
 function colorDistance(a, b) {
@@ -757,7 +757,7 @@ function taskRow(item, listColors, categoryColors, selectable = false) {
       todoAnchor = item.local_id;
     }
     if (selectable && todoPicked.size > 1 && todoPicked.has(item.local_id)) {
-      return showContextMenu(event, todoBatchActions().map(entry =>
+      return showContextMenu(event, todoBatchActions().filter(item => !item.disabled).map(entry =>
         ({...entry, run: () => entry.managesAction ? entry.run() : action(null, entry.run)})));
     }
     showContextMenu(event, [
@@ -844,7 +844,7 @@ function setTodoSelection(selection) {
   toolbar.hidden = !show;
   toolbar.replaceChildren(...(show ? [
     el("span", {role: "status"}, "已选 " + selection.size + " 条"),
-    ...todoBatchActions().map(({label, run, disabled, managesAction}) =>
+    ...todoBatchActions().filter(item => !item.disabled).map(({label, run, disabled, managesAction}) =>
       button(label, event => managesAction ? run() : action(event.currentTarget, run), "outline", {disabled: Boolean(disabled)})),
   ] : []));
 }
@@ -1053,6 +1053,6 @@ function renderTasks({rows, listColors}) {
   };
   pager.replaceChildren(
     el("span", {}, (start + 1) + "–" + Math.min(start + todoPageSize, sorted.length) + " / " + sorted.length),
-    button("上一页", () => go(-1), "outline", {disabled: todoPage === 1}),
-    button("下一页", () => go(1), "outline", {disabled: todoPage === pages}));
+    button("上一页", () => go(-1), "outline", {hidden: todoPage === 1}),
+    button("下一页", () => go(1), "outline", {hidden: todoPage === pages}));
 }

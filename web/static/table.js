@@ -163,16 +163,22 @@ function updateActions() {
   if (!state) return;
   const selection = tableReady ? table.getSelectedData() : [];
   $("selection").textContent = "已选 " + selection.length + " 条";
+  $("open-bulk").hidden = !selection.length || tableDrafts.size > 0;
   $("open-bulk").disabled = busy || !selection.length || tableDrafts.size > 0;
+  $("undo").hidden = !state.can_undo || tableDrafts.size > 0;
   $("undo").disabled = busy || !state.can_undo || tableDrafts.size > 0;
   $("add-table-row").disabled = $("add-table-batch").disabled = busy || !tableReady;
+  $("edit-table-cell").hidden = !editableTableAnchor();
   $("edit-table-cell").disabled = !editableTableAnchor();
+  $("copy-table-rows").hidden = !selection.some(row => !row.draft?.deleted);
   $("copy-table-rows").disabled = busy || !selection.some(row => !row.draft?.deleted);
+  $("delete-table-rows").hidden = !selection.length;
   $("delete-table-rows").disabled = busy || !selection.length;
   $("delete-table-rows").textContent = selection.length && selection.every(row => row.draft?.deleted) ?
     "取消删除" : "删除所选";
   $("discard-table").hidden = !tableDrafts.size;
   $("discard-table").disabled = busy;
+  $("save-table").hidden = !tableDrafts.size;
   $("save-table").disabled = busy || !tableDrafts.size;
   $("save-table").textContent = tableDrafts.size ? "保存改动（" + tableDrafts.size + "）" : "保存改动";
 }

@@ -51,7 +51,7 @@ function openCategories() {
 
   function updateSelection() {
     const picked = entries.filter(row => row.checked.checked && !row.deleted);
-    colorSelected.disabled = deleteSelected.disabled = !picked.length;
+    colorSelected.hidden = deleteSelected.hidden = !picked.length;
   }
 
   function toggleDelete(row, deleted) {

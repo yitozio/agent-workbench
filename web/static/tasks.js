@@ -18,43 +18,338 @@ const taskLabels = Object.fromEntries(taskColumns.map(([key, label]) => [key, la
 const taskColorOptions = taskColumns.map(([key, label]) => [key, label, "task-" + key])
   .concat([["project-todo", "项目待办", "task-filter-neutral"]]);
 const taskColorKey = "wb-task-status-colors";
-let taskStatusColors = readStored(taskColorKey, {});
+const statusProjectKeys = ["active", "dormant", "archived"];
+const statusProjectLabels = {active: "活动", dormant: "休眠", archived: "存档"};
+const statusStageGroups = [
+  ["规划", ["todo", "planning", "project-todo"]],
+  ["执行", ["approved", "queued", "in-progress"]],
+  ["人工处理", ["draft", "blocked", "review"]],
+  ["终态", ["done", "closed", "archived"]],
+];
+const statusTaskLabel = key => taskLabels[key] || (key === "project-todo" ? "项目待办" : key);
+const isStatusColor = value => typeof value === "string" && /^#[0-9a-f]{6}$/i.test(value);
+const legacyRedStatusColors = {
+  review: new Set(["#e8608f", "#d946ef", "#ec4899", "#e11d48", "#f43f5e"]),
+  blocked: new Set(["#ff3b30", "#ef4444", "#dc2626", "#bf6360"]),
+};
+const isLegacyRedStatusColor = (key, value) => legacyRedStatusColors[key]?.has(String(value || "").toLowerCase()) || false;
+const storedTaskColors = readStored(taskColorKey, {});
+let taskStatusColors = storedTaskColors && typeof storedTaskColors === "object" && !Array.isArray(storedTaskColors) ?
+  {...storedTaskColors} : {};
+for (const key of Object.keys(legacyRedStatusColors)) {
+  if (isLegacyRedStatusColor(key, taskStatusColors[key])) delete taskStatusColors[key];
+}
+let statusColorsRequest = null;
 const taskColorStyle = document.createElement("style");
 document.head.append(taskColorStyle);
 
 function applyTaskStatusColors() {
   taskColorStyle.textContent = taskColorOptions.flatMap(([key, , className]) => {
     const color = taskStatusColors?.[key];
-    return typeof color === "string" && /^#[0-9a-f]{6}$/i.test(color) ?
-      ["." + className + " { --task: " + color + "; }"] : [];
+    return isStatusColor(color) ? ["." + className + " { --task: " + color + "; }"] : [];
   }).join("\n");
 }
 applyTaskStatusColors();
 
-function openTaskStatusColors() {
-  const rows = taskColorOptions.map(([key, label, className]) => {
-    const sample = el("span", {class: className, hidden: true});
-    document.body.append(sample);
-    const current = getComputedStyle(sample).getPropertyValue("--task").trim();
-    sample.remove();
-    const control = el("input", {type: "color", value: /^#[0-9a-f]{6}$/i.test(current) ? current : "#808080",
-      "aria-label": label + "的颜色"});
-    control.addEventListener("input", () => {
-      taskStatusColors = {...taskStatusColors, [key]: control.value};
+// Server config is the source of truth once saved; legacy localStorage overrides stay until then.
+function loadStatusColors() {
+  if (statusColorsRequest) return statusColorsRequest;
+  statusColorsRequest = api("/settings/status-colors").then(result => {
+    if (result.configured) {
+      taskStatusColors = {...result.effective_task_statuses};
       writeStored(taskColorKey, taskStatusColors);
-      applyTaskStatusColors();
-    });
-    return el("label", {class: "task-color-choice"}, control, label);
+    } else if (!Object.values(taskStatusColors).some(isStatusColor)) {
+      taskStatusColors = {...result.effective_task_statuses};
+    }
+    for (const key of Object.keys(legacyRedStatusColors)) {
+      if (isLegacyRedStatusColor(key, taskStatusColors[key]) && result.effective_task_statuses?.[key]) {
+        taskStatusColors[key] = result.effective_task_statuses[key];
+      }
+    }
+    applyTaskStatusColors();
+    return result;
+  }).catch(error => {
+    statusColorsRequest = null;
+    throw error;
   });
-  dialog("任务状态配色", el("div", {class: "task-color-options"}, rows),
-    el("div", {class: "form-actions"},
-      button("恢复默认配色", () => {
-        taskStatusColors = {};
-        writeStored(taskColorKey, taskStatusColors);
-        applyTaskStatusColors();
-        openTaskStatusColors();
-      }, "outline"),
-      button("完成", () => $("dialog").close(), "primary")));
+  return statusColorsRequest;
+}
+
+let configStatusColors = null;
+const configColorFirstRow = 5;
+
+function configColorsEffective(draft) {
+  return {
+    presetId: draft.presetId,
+    task: Object.fromEntries(taskColorOptions.map(([key]) => [key, String(draft.task[key] || "").toLowerCase()])),
+    project: Object.fromEntries(statusProjectKeys.map(key => [key, String(draft.project[key] || "").toLowerCase()])),
+  };
+}
+
+function configColorsDirty() {
+  return Boolean(configStatusColors) &&
+    JSON.stringify(configColorsEffective(configStatusColors.draft)) !== JSON.stringify(configStatusColors.saved);
+}
+
+function configColorsPayload() {
+  const {draft, presetById} = configStatusColors;
+  const preset = presetById[draft.presetId];
+  const taskColors = {};
+  for (const [key] of taskColorOptions) {
+    const value = String(draft.task[key] || "").toLowerCase();
+    if (value !== String(preset.task_statuses[key]).toLowerCase()) taskColors[key] = value;
+  }
+  const projectColors = Object.fromEntries(statusProjectKeys.map(key =>
+    [key, String(draft.project[key] || "").toLowerCase()]));
+  return {preset_id: draft.presetId, task_colors: taskColors, project_colors: projectColors};
+}
+
+async function openTaskStatusColors(container = null, options = {}) {
+  // Shortcut buttons pass a click event; only an element requests inline rendering.
+  if (!(container instanceof HTMLElement)) container = null;
+  const unified = Boolean(container && options.unified);
+  if (unified && !options.reset && configStatusColors && configStatusColors.container === container &&
+      container.childElementCount) {
+    container.replaceChildren(configStatusColors.body);
+    configStatusColors.refreshAll();
+    return;
+  }
+  let data, stateResult;
+  try {
+    [data, stateResult] = await Promise.all([api("/settings/status-colors"), api("/project-states")]);
+  } catch (error) {
+    toast(error.message, "error");
+    return;
+  }
+  applyStates(stateResult.states);
+  const states = stateResult.states || [];
+  const presets = data.presets || [];
+  const presetById = Object.fromEntries(presets.map(preset => [preset.id, preset]));
+  if (!presets.length) return;
+  const draft = {
+    presetId: presetById[data.preset_id] ? data.preset_id : (data.default_preset_id || presets[0].id),
+    task: {...(data.effective_task_statuses || {})},
+    project: {...(data.project_colors || {})},
+  };
+  for (const key of statusProjectKeys) {
+    const state = states.find(entry => entry.key === key);
+    if (!isStatusColor(draft.project[key])) draft.project[key] = state?.color || "#8e8e93";
+  }
+  const loadPreset = id => {
+    const preset = presetById[id];
+    draft.presetId = id;
+    draft.task = {...preset.task_statuses};
+    draft.project = {...preset.project_states};
+  };
+  const modifiedCount = () => {
+    const preset = presetById[draft.presetId];
+    let count = 0;
+    for (const key of statusProjectKeys) {
+      if (String(draft.project[key] || "").toLowerCase() !== String(preset.project_states[key] || "").toLowerCase()) count++;
+    }
+    for (const [key] of taskColorOptions) {
+      if (String(draft.task[key] || "").toLowerCase() !== String(preset.task_statuses[key] || "").toLowerCase()) count++;
+    }
+    return count;
+  };
+
+  const previewStyle = el("style");
+  const preview = el("div", {class: "status-color-preview"}, previewStyle);
+  const summary = el("p", {class: "status-color-summary", role: "status", "aria-live": "polite"});
+  const presetCards = new Map();
+  const controls = {project: {}, task: {}};
+
+  const renderPreview = () => {
+    previewStyle.textContent = [
+      ...states.map(state => ".status-color-preview .state-" + state.key + " { --state: " +
+        (statusProjectKeys.includes(state.key) ? draft.project[state.key] : state.color) + "; }"),
+      ...taskColorOptions.map(([key]) => ".status-color-preview .task-" + key + " { --task: " + draft.task[key] + "; }"),
+    ].join("\n");
+    preview.replaceChildren(previewStyle,
+      el("div", {class: "status-preview-section"},
+        el("h4", {}, "项目状态徽章与圆点"),
+        el("div", {class: "status-preview-row"}, states.map(state =>
+          el("span", {class: "status-preview-state state-" + state.key},
+            el("span", {class: "wb-state state-" + state.key}, state.label),
+            el("span", {class: "status-preview-dot state-" + state.key, "aria-hidden": "true"}))))),
+      el("div", {class: "status-preview-section"},
+        el("h4", {}, "任务状态徽章（12 项）"),
+        el("div", {class: "status-preview-row"}, taskColorOptions.map(([key]) =>
+          el("span", {class: "pill task-" + key}, el("i", {"aria-hidden": "true"}), statusTaskLabel(key))))),
+      el("div", {class: "status-preview-section"},
+        el("h4", {}, "看板筛选色点"),
+        el("div", {class: "status-preview-row status-preview-filters"}, taskColorOptions.map(([key]) =>
+          el("span", {class: "status-preview-filter"},
+            el("span", {class: "status-preview-dot task-" + key, "aria-hidden": "true"}), statusTaskLabel(key))))),
+      el("div", {class: "status-preview-section"},
+        el("h4", {}, "任务卡片与左边框示例"),
+        el("div", {class: "status-preview-groups"}, statusStageGroups.map(([group, keys]) =>
+          el("div", {class: "status-preview-group"}, el("h5", {}, group),
+            keys.map(key => el("div", {class: "status-preview-card task-" + key},
+              el("span", {class: "pill task-" + key}, el("i", {"aria-hidden": "true"}), statusTaskLabel(key)),
+              el("span", {class: "status-preview-card-title"}, "示例任务 · " + statusTaskLabel(key)))))))));
+  };
+
+  const refreshSummary = () => {
+    const preset = presetById[draft.presetId];
+    const changed = modifiedCount();
+    summary.textContent = changed ? "基于《" + preset.name + "》自定义（已改 " + changed + " 项）" : "当前预置：《" + preset.name + "》";
+    summary.dataset.changed = String(changed);
+    for (const [id, card] of presetCards) card.classList.toggle("selected", id === draft.presetId);
+  };
+
+  const refreshControls = () => {
+    const preset = presetById[draft.presetId];
+    for (const kind of ["project", "task"]) {
+      const base = kind === "project" ? preset.project_states : preset.task_statuses;
+      for (const [key, control] of Object.entries(controls[kind])) {
+        const value = draft[kind][key] || base[key];
+        control.input.value = value;
+        control.code.textContent = value;
+        control.reset.disabled = value.toLowerCase() === String(base[key]).toLowerCase();
+      }
+    }
+  };
+
+  const expanded = {open: false};
+  const refreshAll = () => {
+    renderPreview();
+    refreshControls();
+    refreshSummary();
+    if (typeof refreshConfigDirty === "function") refreshConfigDirty();
+  };
+
+  const addControl = (kind, key, label) => {
+    const control = el("input", {type: "color", value: draft[kind][key] || "#808080",
+      class: "state-color", "aria-label": label + "的颜色"});
+    const code = el("code", {class: "status-color-code"});
+    const reset = button("恢复", () => {
+      const preset = presetById[draft.presetId];
+      draft[kind][key] = (kind === "project" ? preset.project_states : preset.task_statuses)[key];
+      refreshAll();
+    }, "bar-btn plain status-color-reset", {"aria-label": "恢复「" + label + "」预置颜色", title: "恢复为当前预置颜色"});
+    control.addEventListener("input", () => {
+      draft[kind][key] = control.value.toLowerCase();
+      refreshAll();
+    });
+    controls[kind][key] = {input: control, code, reset};
+    return el("div", {class: "status-color-row"}, control,
+      el("span", {class: "status-color-name"}, label), code, reset);
+  };
+
+  const presetStrip = preset => el("span", {class: "status-preset-swatches", "aria-hidden": "true"},
+    Object.values(preset.project_states).map(color => el("i", {class: "status-swatch project", style: "background:" + color})),
+    taskColorOptions.map(([key]) => el("i", {class: "status-swatch", style: "background:" + preset.task_statuses[key]})));
+
+  const presetGrid = el("div", {class: "status-presets"}, presets.map(preset => {
+    const card = el("button", {type: "button", class: "status-preset-card" + (preset.id === draft.presetId ? " selected" : ""),
+      "data-preset": preset.id, "aria-pressed": String(preset.id === draft.presetId)},
+      el("span", {class: "status-preset-name"}, preset.name,
+        preset.id === (data.default_preset_id || "apple-soft") ? el("span", {class: "status-preset-default"}, "默认") : null),
+      presetStrip(preset),
+      unified ? null : el("span", {class: "status-preset-desc"}, preset.description));
+    card.addEventListener("click", () => {
+      loadPreset(preset.id);
+      refreshAll();
+      for (const [id, node] of presetCards) node.setAttribute("aria-pressed", String(id === draft.presetId));
+    });
+    presetCards.set(preset.id, card);
+    return card;
+  }));
+
+  const builtinOrder = [...statusProjectKeys].sort((a, b) =>
+    states.findIndex(state => state.key === a) - states.findIndex(state => state.key === b));
+  const projectEditor = el("div", {class: "status-color-grid"}, builtinOrder.map(key =>
+    addControl("project", key, states.find(state => state.key === key)?.label || statusProjectLabels[key])));
+  const taskGrid = unified ? null : el("div", {class: "status-color-grid"}, taskColorOptions.map(([key]) =>
+    addControl("task", key, statusTaskLabel(key))));
+  const taskEditor = unified ? (() => {
+    const head = el("div", {class: "status-color-grid status-color-first-row"},
+      taskColorOptions.slice(0, configColorFirstRow).map(([key]) => addControl("task", key, statusTaskLabel(key))));
+    const rest = taskColorOptions.slice(configColorFirstRow);
+    if (!rest.length) return head;
+    const more = el("div", {class: "status-color-grid status-color-more", hidden: true},
+      rest.map(([key]) => addControl("task", key, statusTaskLabel(key))));
+    const toggle = button("展开其他颜色（" + rest.length + "）", () => {
+      expanded.open = !expanded.open;
+      more.hidden = !expanded.open;
+      toggle.textContent = expanded.open ? "收起其他颜色" : "展开其他颜色（" + rest.length + "）";
+      toggle.setAttribute("aria-expanded", String(expanded.open));
+    }, "outline status-color-more-toggle", {"aria-expanded": "false"});
+    return el("div", {class: "status-color-task-editor"}, head, toggle, more);
+  })() : taskGrid;
+
+  const resetPresetButton = button("重置为当前预置", () => {
+    loadPreset(draft.presetId);
+    refreshAll();
+  }, "outline");
+  const presetsSection = el("section", {class: "status-color-section"},
+    el("h3", {}, "预置配色方案"),
+    presetGrid);
+  const previewSection = el("section", {class: "status-color-section status-color-preview-section"},
+    el("h3", {}, "实时预览"),
+    preview);
+  const projectSection = el("section", {class: "status-color-section"},
+    el("div", {class: "status-color-section-head"},
+      el("h3", {}, "项目状态颜色"),
+      unified ? null : el("span", {class: "status-color-hint"}, "仅内置状态随方案切换，自定义项目状态保持原色，可在「项目管理 → 项目状态」管理")),
+    projectEditor);
+  const taskSection = el("section", {class: "status-color-section"},
+    el("h3", {}, "任务状态颜色"),
+    taskEditor);
+  const body = unified
+    ? el("div", {class: "status-color-dialog is-embedded"},
+      el("div", {class: "status-color-top"}, summary, resetPresetButton),
+      el("div", {class: "status-color-layout"},
+        el("div", {class: "status-color-editor-col"}, presetsSection, projectSection, taskSection),
+        el("div", {class: "status-color-preview-col"}, previewSection)))
+    : el("div", {class: "status-color-dialog"},
+      summary, presetsSection, previewSection, projectSection, taskSection,
+      el("div", {class: "form-actions editor-actions"},
+        resetPresetButton,
+        button("取消", () => container ? openTaskStatusColors(container) : requestDialogClose($("dialog")), "outline"),
+        button("应用并保存", async event => {
+          const preset = presetById[draft.presetId];
+          const taskColors = {};
+          for (const [key] of taskColorOptions) {
+            const value = String(draft.task[key] || "").toLowerCase();
+            if (value !== String(preset.task_statuses[key]).toLowerCase()) taskColors[key] = value;
+          }
+          const projectColors = Object.fromEntries(statusProjectKeys.map(key => [key, String(draft.project[key]).toLowerCase()]));
+          const control = event.currentTarget;
+          control.disabled = true;
+          try {
+            const result = await api("/settings/status-colors", "PUT",
+              {preset_id: draft.presetId, task_colors: taskColors, project_colors: projectColors});
+            taskStatusColors = {...result.effective_task_statuses};
+            writeStored(taskColorKey, taskStatusColors);
+            applyTaskStatusColors();
+            if (result.states) applyStates(result.states);
+            if (container) {
+              if (container.isConnected) await openTaskStatusColors(container);
+            } else {
+              dialogChanges.delete($("dialog"));
+              $("dialog").close();
+            }
+            toast("状态配色已保存", "success");
+          } catch (error) {
+            control.disabled = false;
+            if (container) toast(error.message, "error");
+            else dialogError(error);
+          }
+        }, "primary")));
+
+  if (unified) {
+    configStatusColors = {container, body, draft, presetById, saved: configColorsEffective(draft),
+      refreshAll, loadPreset, expanded};
+    container.replaceChildren(body);
+    refreshAll();
+    return;
+  }
+  moveEditorActions(body);
+  if (container) container.replaceChildren(body);
+  else dialog("状态配色方案", body);
+  refreshAll();
 }
 
 const tk = {tasks: null, projects: [], project: "", timer: null, version: 0, refreshTimer: null, showArchived: false, dragging: null,
@@ -1298,6 +1593,7 @@ function showContextMenu(event, items, host = document.body) {
       item.dot ? el("i", {class: "dot state-" + item.dot, "aria-hidden": "true"}) : null,
       item.icon ? el("span", {class: "task-action-icon", "aria-hidden": "true"}, item.icon) : null,
       el("span", {class: "context-menu-label"}, item.label),
+      item.badge ? el("span", {class: "context-menu-badge", title: hasSubmenu ? null : item.badge}, item.badge) : null,
       hasSubmenu ? el("span", {class: "context-submenu-arrow", "aria-hidden": "true"}, "›") : null);
       if (hasSubmenu && !item.disabled) {
         const openSub = ({focusFirst = false} = {}) => {
@@ -1341,7 +1637,15 @@ function showContextMenu(event, items, host = document.body) {
           if (document.activeElement !== menu && menu.contains(document.activeElement)) menu.focus({preventScroll: true});
           openSub();
         });
-        btn.addEventListener("click", e => { e.stopPropagation(); openSub({focusFirst: e.detail === 0}); });
+        btn.addEventListener("click", e => {
+          e.stopPropagation();
+          if (item.run && e.detail > 0) {
+            closeContextMenu();
+            item.run();
+            return;
+          }
+          openSub({focusFirst: e.detail === 0});
+        });
       } else {
         btn.addEventListener("pointerenter", e => {
           if (e.pointerType === "touch") return;
@@ -1352,7 +1656,10 @@ function showContextMenu(event, items, host = document.body) {
       }
       return btn;
     });
-    menu.append(...renderItems(entries));
+    const available = entries.filter(item => item === "-" || !item.disabled || (!item.run && !item.children));
+    const visible = available.filter((item, index) => item !== "-" ||
+      (index > 0 && index < available.length - 1 && available[index - 1] !== "-"));
+    menu.append(...renderItems(visible));
     menu.addEventListener("pointermove", e => {
       if (e.pointerType !== "touch" && document.activeElement !== menu && menu.contains(document.activeElement)) {
         menu.focus({preventScroll: true});
@@ -1424,8 +1731,10 @@ function boardTitleMenu(selected) {
   return [
     ...cliDispatchMenu(selected),
     ...(selected.some(({kind}) => kind === "todo") ? [{label: "移到其他项目…", run: () => openProjectTodoMove(selected)}] : []),
-    {label: "复制标题", run: () => copyBoardTitles(selected, false)},
-    {label: "复制编号和标题", run: () => copyBoardTitles(selected, true)},
+    {label: "复制信息", children: [
+      {label: "复制标题", run: () => copyBoardTitles(selected, false)},
+      {label: "复制编号和标题", run: () => copyBoardTitles(selected, true)},
+    ]},
   ];
 }
 function taskMenu(event, task) {
@@ -1434,27 +1743,106 @@ function taskMenu(event, task) {
     const selected = selectedBoardTitles();
     if (selected.length > 1) return showBoardBatchMenu(event, selected);
   }
+  const entry = {kind: "task", item: task};
   const next = taskNextActions(task);
-  const item = action => ({label: action.label, primary: action.kind === "primary", danger: action.kind === "danger",
-    icon: action.kind === "primary" ? action.icon : null, title: action.title, run: () => runNextTaskAction(task, action)});
-  const statusActions = next.filter(action => action.name !== "edit" && action.kind !== "danger").map(item);
+  const toItem = act => ({label: act.label, primary: false, danger: act.kind === "danger",
+    title: act.title, run: () => runNextTaskAction(task, act)});
   const openWith = app => action(null, async () => {
     await api("/projects/" + task.project_id + "/open", "POST", {app});
     toast("已打开 " + task.project_name);
   });
   const repository = reviewRepositoryAction(task);
-  showContextMenu(event, [
-    ...statusActions, ...(repository ? [repository] : []), ...(statusActions.length ? ["-"] : []),
+  const status = columnOf(task);
+  let primaryItem = singleTaskDispatchItem(task);
+  if (!primaryItem && status === "in-progress" && typeof openCLIRuns === "function") {
+    primaryItem = {label: "查看 CLI 运行日志…", primary: true, run: () => openCLIRuns(null)};
+  } else if (!primaryItem && status === "review") {
+    const accept = next.find(a => a.name === "accept");
+    if (accept) primaryItem = {...toItem(accept), primary: true};
+  } else if (!primaryItem && status === "done") {
+    const cal = calendarRecordMenu(calendarSourceKey(task, "task"))[0];
+    if (cal) primaryItem = {...cal, primary: true};
+  }
+
+  const secondary = next
+    .filter(a => a.name !== "edit" && a.kind !== "danger" && a.name !== "plan" && a.name !== "repeatPlan" && a.name !== "execute" && a.name !== "repeat" && a.name !== "approveCopy")
+    .filter(a => !(status === "review" && a.name === "accept"))
+    .map(toItem);
+  if (canRemoveDependencies(task)) secondary.push({label: "解除依赖", run: () => removeDependencies(task)});
+  if (repository) secondary.push(repository);
+
+  const openProjectSubmenu = {
+    label: "打开项目",
+    children: [
+      {label: "用 VS Code 打开项目", run: () => openWith("code")},
+      {label: "在资源管理器中打开项目", run: () => openWith("explorer")},
+    ],
+  };
+  const copyInfoSubmenu = {
+    label: "复制信息",
+    children: [
+      {label: "复制标题", run: () => copyBoardTitles([entry], false)},
+      {label: "复制编号和标题", run: () => copyBoardTitles([entry], true)},
+      {label: "复制任务文件路径", run: () => navigator.clipboard.writeText(task.file).then(() => toast("已复制路径"), () => toast(task.file))},
+    ],
+  };
+  const packCard = typeof taskPackCard === "function" ? taskPackCard(task.project_id) : null;
+  const packTools = [];
+  const packUnit = event.target.closest(".task-row")?.packUnit;
+  if (packCard && packUnit) {
+    packTools.push({label: "任务包操作", children: taskPackMenuItems(packCard, packUnit)});
+  }
+  if (packCard) {
+    const packs = packCard.task_packs || [];
+    const owner = packs.find(pack => pack.tasks.includes(task.id));
+    if (owner) {
+      packTools.push({label: "移出当前任务包", run: () => updateTaskPacks(packCard,
+        list => list.map(pack => pack.id === owner.id
+          ? {...pack, tasks: pack.tasks.filter(id => id !== task.id)} : pack),
+        "已移出任务包")});
+    } else if (packs.length) {
+      packTools.push({label: "加入任务包", children: packs.map(pack => ({
+        label: pack.name + "（" + pack.tasks.length + " 项）",
+        run: () => updateTaskPacks(packCard,
+          list => list.map(item => item.id === pack.id
+            ? {...item, tasks: [...item.tasks, task.id]} : item),
+          "已加入任务包「" + pack.name + "」"),
+      }))});
+    }
+  }
+  const activeSchedule = typeof taskActiveSchedule === "function" ? taskActiveSchedule(task) : null;
+  const scheduleTools = activeSchedule ? [{
+    label: "定时管理 · " + scheduleStageText(activeSchedule) + " " + scheduleShortText(activeSchedule.due),
+    children: [
+      {label: "改期…", disabled: !["pending", "missed"].includes(activeSchedule.status),
+        run: () => openScheduleReschedule({ids: [activeSchedule.id], title: "改期定时"})},
+      {label: "从定时包移除", disabled: !["pending", "missed"].includes(activeSchedule.status),
+        run: () => removeTaskFromSchedule(task)},
+      ...(activeSchedule.status === "missed"
+        ? [{label: "立即补跑", run: () => resumeMissedSchedule(activeSchedule.id)}] : []),
+      {label: "取消整个定时包", disabled: !["pending", "missed"].includes(activeSchedule.status), danger: true,
+        run: () => cancelSchedulePackage(activeSchedule.id)},
+      {label: "管理定时任务…", run: () => showDispatchSchedules()},
+    ],
+  }] : [];
+  const tools = [
+    ...(status !== "in-progress" && ["planning", "queued"].includes(status) && typeof openCLIRuns === "function"
+      ? [{label: "查看 CLI 运行日志…", run: () => openCLIRuns(null)}] : []),
     {label: "展开详情", run: () => openTask(task)},
-    ...(task.status === "done" ? calendarRecordMenu(calendarSourceKey(task, "task")) : []),
-    ...next.filter(action => action.name === "edit").map(item),
+    ...next.filter(a => a.name === "edit").map(toItem),
+    ...packTools,
+    ...scheduleTools,
+    openProjectSubmenu,
+    copyInfoSubmenu,
+  ];
+  const dangers = next.filter(a => a.kind === "danger").map(toItem);
+
+  showContextMenu(event, [
+    ...(primaryItem ? [primaryItem] : []),
+    ...(secondary.length ? ["-", ...secondary] : []),
     "-",
-    {label: "用 VS Code 打开项目", run: () => openWith("code")},
-    {label: "在资源管理器中打开项目", run: () => openWith("explorer")},
-    ...(canRemoveDependencies(task) ? [{label: "解除依赖", run: () => removeDependencies(task)}] : []),
-    ...boardTitleMenu([{kind: "task", item: task}]),
-    {label: "复制任务文件路径", run: () => navigator.clipboard.writeText(task.file).then(() => toast("已复制路径"), () => toast(task.file))},
-    ...(next.some(action => action.kind === "danger") ? ["-", ...next.filter(action => action.kind === "danger").map(item)] : []),
+    ...tools,
+    ...(dangers.length ? ["-", ...dangers] : []),
   ]);
 }
 function columnOf(task) {
@@ -1523,7 +1911,9 @@ function boardMarquee(down, selector, projects = false, homeScope = null) {
     }
     return;
   }
-  const control = target.closest("button,input,select,a,textarea,.task-number,[draggable=true]");
+  // Task handles temporarily disable native dragging on pointerdown. Their
+  // gesture ownership must remain stable when this event bubbles to the board.
+  const control = target.closest("button,input,select,a,textarea,.task-number,[draggable=true],.task-row[data-task-bucket] .task-row-title,.task-row[data-task-bucket] .task-row-status");
   if (down.button || busy || tk.dragging || wb.dragging || target.closest(".board-editor-row, .task-drawer") ||
       (control && !control.matches(".todo-title"))) return;
   const board = homeScope ?? (down.currentTarget instanceof Element ? down.currentTarget : $("board-view"));
@@ -1646,15 +2036,20 @@ function taskDispatchMarker(task) {
     return el("span", {class: "task-dispatch-mark overdue", title: "超过 2 小时未更新，可中止并重新派发。请先确认执行者已经停止"},
       "可能已中断");
   }
-  if (!task.dispatched || !["planning", "queued", "in-progress"].includes(task.status)) return null;
-  const time = new Date(task.dispatched);
-  if (Number.isNaN(time.valueOf())) return null;
-  const planning = task.status === "planning";
-  const overdue = task.status !== "in-progress" && Date.now() - time > 7200000;
-  const label = new Intl.DateTimeFormat("zh-CN", {timeZone: "Asia/Shanghai", hour: "2-digit", minute: "2-digit", hourCycle: "h23"}).format(time);
-  return el("span", {class: "task-dispatch-mark" + (overdue ? " overdue" : ""),
-    title: overdue ? (planning ? "规划已超过 2 小时，可撤回规划" : "派发 2 小时未开始，可撤回派发") : null},
-    (planning ? "规划中 " : "已派发 ") + label);
+  // Only active CLI runs (above) show identity, model, stage and time. Historical dispatch data stays in the task file.
+  if ((task.status === "planning" || task.status === "queued") && task.dispatched) {
+    const time = Date.parse(task.dispatched);
+    if (Number.isFinite(time) && Date.now() - time > 7200000) {
+      return el("span", {class: "task-dispatch-mark overdue",
+        title: task.status === "planning" ? "规划已超过 2 小时，可撤回规划" : "派发 2 小时未开始，可撤回派发"},
+        task.status === "planning" ? "规划超时" : "派发超时");
+    }
+  }
+  return null;
+}
+function batchWaitingTasks(tasks) {
+  const resolved = new Set(resolveBatchExecutionEntries(tasks.map(item => ({kind: "task", item}))).map(({item}) => taskKey(item)));
+  return tasks.filter(task => task.waiting_on?.length && !resolved.has(taskKey(task)));
 }
 function promptDependencyWarnings(tasks, after, cancel) {
   const waiting = tasks.filter(task => task.waiting_on?.length);

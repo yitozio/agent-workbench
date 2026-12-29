@@ -938,11 +938,17 @@ def test_database_todos_move_into_folder_once(tmp_path):
 def test_board_layout_saved_as_file_and_follows_rename(tmp_path):
     app_root, repos, _ = make_sources(tmp_path)
     client = TestClient(create_app(home=app_root))
-    assert client.get("/api/board/layout").json() == {"sort": "auto", "group": "none", "order": [], "group_order": []}
+    assert client.get("/api/board/layout").json() == {
+        "sort": "auto", "group": "none", "order": [], "group_order": [],
+        "custom_groups": [], "project_groups": {},
+    }
     ids = {p["name"]: p["id"] for p in client.get("/api/projects").json()["projects"]}
     order = [str(repos / "beta"), str(repos / "alpha"), str(repos / "beta")]
     saved = client.put("/api/board/layout", json={"sort": "manual", "order": order}).json()
-    assert saved == {"sort": "manual", "group": "none", "order": order[:2], "group_order": []}
+    assert saved == {
+        "sort": "manual", "group": "none", "order": order[:2], "group_order": [],
+        "custom_groups": [], "project_groups": {},
+    }
     groups = [str(tmp_path / "work"), str(repos)]
     assert client.put("/api/board/layout", json={"group_order": groups}).json()["group_order"] == groups
     assert client.put("/api/board/layout", json={"group": "source"}).json()["order"] == order[:2]
@@ -995,6 +1001,70 @@ def test_project_sources_can_be_added_renamed_and_removed(tmp_path):
     assert back["status"] == "active" and back["note"] == "保留"
 
 
+def test_create_source_project_validates_and_registers(tmp_path):
+    app_root, repos, work = make_sources(tmp_path)
+    client = TestClient(create_app(home=app_root))
+    url = "/api/sources/projects"
+
+    # Success creates directory on disk and registers as active immediately
+    res = client.post(url, json={"source_path": str(repos), "name": "gamma"})
+    assert res.status_code == 200, res.text
+    created = res.json()
+    assert created["name"] == "gamma"
+    assert created["status"] == "active"
+    assert (repos / "gamma").is_dir()
+    board_names = {p["name"] for p in client.get("/api/board").json()["projects"]}
+    assert "gamma" in board_names
+
+    # Duplicate rejected with 409
+    assert client.post(url, json={"source_path": str(repos), "name": "gamma"}).status_code == 409
+    assert client.post(url, json={"source_path": str(repos), "name": "alpha"}).status_code == 409
+
+    # Invalid names / traversal rejected with 400
+    for bad in ("", ".hidden", "../escape", "a/b", "a\\b", "bad:name", "CON", "end.", "end "):
+        assert client.post(url, json={"source_path": str(repos), "name": bad}).status_code == 400, bad
+
+    # Unregistered source rejected with 400
+    assert client.post(url, json={"source_path": str(tmp_path / "unknown"), "name": "ok"}).status_code == 400
+
+
+def test_source_colors_and_custom_groups(tmp_path):
+    app_root, repos, work = make_sources(tmp_path)
+    client = TestClient(create_app(home=app_root))
+
+    # Reject invalid source color
+    assert client.put("/api/project-sources", json={
+        "sources": [{"path": str(repos), "label": "代码", "color": "not-a-color"}],
+    }).status_code == 400
+
+    # Save valid source colors
+    saved_sources = client.put("/api/project-sources", json={
+        "sources": [
+            {"path": str(repos), "label": "代码", "color": "#2266CC"},
+            {"path": str(work), "label": "论文"},
+        ],
+    }).json()["sources"]
+    assert saved_sources[0]["color"] == "#2266cc"
+    assert "color" not in saved_sources[1]
+
+    # Save custom groups & project mappings
+    ids = {p["name"]: p["id"] for p in client.get("/api/projects").json()["projects"]}
+    layout = client.put("/api/board/layout", json={
+        "group": "custom",
+        "custom_groups": [{"id": "g1", "name": "核心研发", "color": "#34a875"}],
+        "project_groups": {ids["alpha"]: "g1", ids["beta"]: "missing-group"},
+    }).json()
+    assert layout["group"] == "custom"
+    assert layout["custom_groups"] == [{"id": "g1", "name": "核心研发", "color": "#34a875"}]
+    # Invalid group reference automatically dropped
+    assert layout["project_groups"] == {ids["alpha"]: "g1"}
+
+    # Deleting a custom group returns its projects to ungrouped
+    after_del = client.put("/api/board/layout", json={"custom_groups": []}).json()
+    assert after_del["custom_groups"] == []
+    assert after_del["project_groups"] == {}
+
+
 def test_project_states_are_configurable(tmp_path):
     app_root, repos, _ = make_sources(tmp_path)
     client = TestClient(create_app(home=app_root))
@@ -1023,6 +1093,116 @@ def test_project_states_are_configurable(tmp_path):
     assert alpha["status"] == "archived"
     assert client.post("/api/projects", json={"ids": [ids["alpha"]], "status": "s1"}).status_code == 400
 
+
+def test_status_color_presets_and_overrides(tmp_path):
+    app_root, _, _ = make_sources(tmp_path)
+    client = TestClient(create_app(home=app_root))
+    data = client.get("/api/settings/status-colors").json()
+    assert data["preset_id"] == "apple-soft" and data["configured"] is False
+    assert [preset["id"] for preset in data["presets"]] == [
+        "classic", "apple-soft", "semantic-vivid", "muted-morandi", "warm-cool"]
+    task_keys = {"todo", "planning", "draft", "approved", "queued", "in-progress",
+                 "blocked", "review", "done", "closed", "archived", "project-todo"}
+    for preset in data["presets"]:
+        assert set(preset["project_states"]) == {"active", "dormant", "archived"}
+        assert set(preset["task_statuses"]) == task_keys
+        for color in [*preset["project_states"].values(), *preset["task_statuses"].values()]:
+            assert re.fullmatch(r"#[0-9a-f]{6}", color)
+    apple = next(preset for preset in data["presets"] if preset["id"] == "apple-soft")
+    assert data["effective_task_statuses"] == apple["task_statuses"]
+    assert data["project_colors"] == apple["project_states"]
+    states = client.get("/api/project-states").json()["states"]
+    assert {state["key"]: state["color"] for state in states} == apple["project_states"]
+
+    custom = [*[{"key": state["key"], "label": state["label"], "color": state["color"]} for state in states],
+              {"label": "等待反馈", "color": "#287744"}]
+    states = client.put("/api/project-states", json={"states": custom}).json()["states"]
+    custom_state = next(state for state in states if state["label"] == "等待反馈")
+    order = [state["key"] for state in states]
+
+    url = "/api/settings/status-colors"
+    assert client.put(url, json={"preset_id": "nope"}).status_code == 400
+    assert client.put(url, json={"preset_id": "classic", "task_colors": {"draft": "red"}}).status_code == 400
+    assert client.put(url, json={"preset_id": "classic", "task_colors": {"nope": "#112233"}}).status_code == 400
+    assert client.put(url, json={"preset_id": "classic", "project_colors": {"active": "#12345"}}).status_code == 400
+    assert client.put(url, json={"preset_id": "classic",
+                                 "project_colors": {custom_state["key"]: "#112233"}}).status_code == 400
+
+    classic = next(preset for preset in data["presets"] if preset["id"] == "classic")
+    result = client.put(url, json={
+        "preset_id": "classic", "task_colors": {"draft": "#123456"},
+        "project_colors": {"active": "#111111", "dormant": "#222222", "archived": "#333333"},
+    }).json()
+    assert result["preset_id"] == "classic" and result["configured"] is True
+    assert result["effective_task_statuses"]["draft"] == "#123456"
+    assert result["effective_task_statuses"]["todo"] == classic["task_statuses"]["todo"]
+    states = client.get("/api/project-states").json()["states"]
+    by_key = {state["key"]: state for state in states}
+    assert [by_key[key]["color"] for key in ("active", "dormant", "archived")] == ["#111111", "#222222", "#333333"]
+    assert by_key[custom_state["key"]]["label"] == "等待反馈"
+    assert by_key[custom_state["key"]]["color"] == "#287744"
+    assert [state["key"] for state in states] == order
+    saved = json.loads((app_root / "config.json").read_text(encoding="utf-8"))
+    assert saved["status_colors"] == {"preset_id": "classic", "task_colors": {"draft": "#123456"}}
+    assert [state["key"] for state in saved["project_states"]] == order
+
+    # Applying a preset with no explicit project colours recolours built-ins only.
+    result = client.put(url, json={"preset_id": "semantic-vivid"}).json()
+    vivid = next(preset for preset in data["presets"] if preset["id"] == "semantic-vivid")
+    assert result["project_colors"] == vivid["project_states"]
+    assert result["task_colors"] == {}
+    states = client.get("/api/project-states").json()["states"]
+    by_key = {state["key"]: state for state in states}
+    assert by_key["active"]["color"] == vivid["project_states"]["active"]
+    assert by_key[custom_state["key"]]["color"] == "#287744"
+    assert [state["key"] for state in states] == order
+
+
+def test_status_presets_and_saved_overrides_have_no_red_or_rose(tmp_path):
+    import colorsys
+    from workbench.projects import LEGACY_RED_STATUS_COLORS, STATUS_PRESETS
+
+    banned = {"#e8608f", "#d946ef", "#ec4899", "#e11d48", "#f43f5e",
+              "#ff3b30", "#ef4444", "#dc2626", "#bf6360",
+              "#d4647a", "#b91c1c", "#be185d"}
+
+    def is_red_or_rose(value):
+        r, g, b = (int(value[i:i + 2], 16) / 255 for i in (1, 3, 5))
+        hue, _lightness, saturation = colorsys.rgb_to_hls(r, g, b)
+        degrees = hue * 360
+        return saturation > 0.15 and (degrees < 20 or degrees >= 320)
+
+    for preset in STATUS_PRESETS:
+        for color in [*preset["project_states"].values(), *preset["task_statuses"].values()]:
+            assert color.lower() not in banned, (preset["id"], color)
+            assert not is_red_or_rose(color), (preset["id"], color)
+    for colors in LEGACY_RED_STATUS_COLORS.values():
+        assert colors <= banned
+
+    app_root, _, _ = make_sources(tmp_path)
+    config_path = app_root / "config.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config["status_colors"] = {"preset_id": "apple-soft", "task_colors": {
+        "review": "#e8608f", "blocked": "#ff3b30", "draft": "#123456"}}
+    config_path.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
+    client = TestClient(create_app(home=app_root))
+    data = client.get("/api/settings/status-colors").json()
+    apple = next(preset for preset in STATUS_PRESETS if preset["id"] == "apple-soft")
+    assert data["task_colors"] == {"review": apple["task_statuses"]["review"],
+                                   "blocked": apple["task_statuses"]["blocked"],
+                                   "draft": "#123456"}
+    assert data["effective_task_statuses"]["review"] == apple["task_statuses"]["review"]
+    assert data["effective_task_statuses"]["blocked"] == apple["task_statuses"]["blocked"]
+    assert data["effective_task_statuses"]["draft"] == "#123456"
+
+    data = client.put("/api/settings/status-colors", json={
+        "preset_id": "warm-cool",
+        "task_colors": {"review": "#ec4899", "blocked": "#dc2626", "approved": "#0e7490"},
+    }).json()
+    warm = next(preset for preset in STATUS_PRESETS if preset["id"] == "warm-cool")
+    assert data["effective_task_statuses"]["review"] == warm["task_statuses"]["review"]
+    assert data["effective_task_statuses"]["blocked"] == warm["task_statuses"]["blocked"]
+    assert data["effective_task_statuses"]["approved"] == "#0e7490"
 
 
 def test_project_task_order_persists_and_respects_dependencies(tmp_path):
@@ -1069,6 +1249,149 @@ def test_project_task_order_persists_and_respects_dependencies(tmp_path):
     assert ordered() == [fourth["id"], first["id"], second["id"], third["id"], fifth["id"]]
     third_file.unlink()
     assert ordered() == [fourth["id"], first["id"], second["id"], fifth["id"]]
+
+
+def test_project_task_order_ignores_satisfied_dependencies(tmp_path):
+    from pathlib import Path
+
+    app_root, repos, _ = make_sources(tmp_path)
+    client = TestClient(create_app(home=app_root))
+    project = next(p for p in client.get("/api/projects").json()["projects"] if p["name"] == "alpha")
+    root = f"/api/projects/{project['id']}"
+    tasks_url = "/api/tasks?project=" + project["id"]
+
+    def create(title, depends=""):
+        response = client.post(root + "/tasks", json={"title": title, "depends": depends, "goal": "测试"})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def move(task, target, after=False):
+        return client.put(root + "/task-order", json={"ids": [task], "target": target, "after": after})
+
+    def ordered():
+        return [task["id"] for task in client.get(tasks_url).json()["tasks"]]
+
+    finished = create("已完成前置")
+    waiting = create("依赖已完成前置", finished["id"])
+    response = move(waiting["id"], finished["id"], after=False)
+    assert response.status_code == 400
+    assert "依赖" in response.json()["detail"]
+
+    path = Path(finished["file"])
+    path.write_text(path.read_text(encoding="utf-8").replace("status: draft", "status: review"), encoding="utf-8")
+    assert client.post("/api/tasks/action", json={
+        "project_id": project["id"], "task_id": finished["id"], "action": "accept",
+    }).json()["status"] == "done"
+    assert move(waiting["id"], finished["id"], after=False).status_code == 200
+    assert ordered()[-2:] == [waiting["id"], finished["id"]]
+
+    active = create("未完成前置")
+    blocked_task = create("依赖未完成前置", active["id"])
+    response = move(blocked_task["id"], active["id"], after=False)
+    assert response.status_code == 400
+    assert "依赖" in response.json()["detail"]
+    assert move(blocked_task["id"], active["id"], after=True).status_code == 200
+    assert ordered()[-2:] == [active["id"], blocked_task["id"]]
+
+
+def test_project_task_packs_persist_validate_and_filter(tmp_path):
+    from pathlib import Path
+
+    app_root, repos, _ = make_sources(tmp_path)
+    client = TestClient(create_app(home=app_root))
+    projects = client.get("/api/projects").json()["projects"]
+    alpha = next(p for p in projects if p["name"] == "alpha")
+    beta = next(p for p in projects if p["name"] == "beta")
+    root = f"/api/projects/{alpha['id']}"
+    project_file = repos / "alpha" / ".workbench" / "project.json"
+
+    def create(title):
+        response = client.post(root + "/tasks", json={"title": title, "goal": "任务包测试"})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def put(packs):
+        return client.put(root + "/task-packs", json={"task_packs": packs})
+
+    first, second, third = create("任务 A"), create("任务 B"), create("任务 C")
+    beta_tasks = repos / "beta" / ".workbench" / "tasks"
+    beta_tasks.mkdir(parents=True, exist_ok=True)
+    other_id = "T261226-99"
+    (beta_tasks / f"{other_id}.md").write_text(
+        f"---\nid: {other_id}\ntitle: 其他项目\nstatus: draft\n---\n\n## 目标\n\nx\n", encoding="utf-8")
+
+    # Old project.json without task_packs remains compatible.
+    project_file.parent.mkdir(parents=True, exist_ok=True)
+    project_file.write_text(json.dumps({"start": "2026-12-01", "end": "2026-12-31"}), encoding="utf-8")
+    assert client.get(root).json()["task_packs"] == []
+
+    packs = [{"id": "pack-core", "name": "核心包", "color": "#4F83F1", "tasks": [first["id"], second["id"]]}]
+    response = put(packs)
+    assert response.status_code == 200, response.text
+    expected = [{"id": "pack-core", "name": "核心包", "color": "#4f83f1", "tasks": [first["id"], second["id"]]}]
+    assert response.json()["task_packs"] == expected
+    saved = json.loads(project_file.read_text(encoding="utf-8"))
+    assert saved["task_packs"] == expected
+    assert saved["start"] == "2026-12-01" and saved["end"] == "2026-12-31"
+    assert client.get(root).json()["task_packs"] == expected
+    card = next(card for card in client.get("/api/board?status=" + alpha["status"]).json()["projects"]
+                if card["id"] == alpha["id"])
+    assert card["task_packs"] == expected
+
+    before = project_file.read_bytes()
+    invalid = [
+        [{"id": "bad id!", "name": "包", "color": "#112233", "tasks": [first["id"]]}],
+        [{"id": "pack-ok", "name": " ", "color": "#112233", "tasks": [first["id"]]}],
+        [{"id": "pack-ok", "name": "包", "color": "blue", "tasks": [first["id"]]}],
+        [{"id": "pack-ok", "name": "包", "color": "#112233", "tasks": []}],
+        [{"id": "pack-ok", "name": "包", "color": "#112233", "tasks": [first["id"], first["id"]]}],
+        [{"id": "pack-ok", "name": "包", "color": "#112233", "tasks": ["T000000-99"]}],
+        [{"id": "pack-ok", "name": "包", "color": "#112233", "tasks": [other_id]}],
+        [
+            {"id": "pack-one", "name": "一", "color": "#112233", "tasks": [first["id"]]},
+            {"id": "pack-two", "name": "二", "color": "#445566", "tasks": [first["id"], third["id"]]},
+        ],
+        [
+            {"id": "pack-same", "name": "一", "color": "#112233", "tasks": [first["id"]]},
+            {"id": "pack-same", "name": "二", "color": "#445566", "tasks": [second["id"]]},
+        ],
+    ]
+    for entries in invalid:
+        response = put(entries)
+        assert response.status_code == 400, (entries, response.text)
+        assert response.json()["detail"]
+        assert project_file.read_bytes() == before
+
+    # Reading filters archived and missing task ids; packs left empty disappear.
+    archived = create("已归档")
+    assert client.post("/api/tasks/action", json={
+        "project_id": alpha["id"], "task_id": archived["id"], "action": "close",
+    }).status_code == 200
+    assert client.post("/api/tasks/action", json={
+        "project_id": alpha["id"], "task_id": archived["id"], "action": "archive",
+    }).status_code == 200
+    saved = json.loads(project_file.read_text(encoding="utf-8"))
+    saved["task_packs"] = [{
+        "id": "pack-read", "name": "旧包", "color": "#112233",
+        "tasks": [third["id"], archived["id"], "T000000-99"],
+    }]
+    project_file.write_text(json.dumps(saved, ensure_ascii=False), encoding="utf-8")
+    assert client.get(root).json()["task_packs"] == [{"id": "pack-read", "name": "旧包", "color": "#112233",
+                                                      "tasks": [third["id"]]}]
+    saved["task_packs"] = [{"id": "pack-gone", "name": "空包", "color": "#112233", "tasks": [archived["id"]]}]
+    project_file.write_text(json.dumps(saved, ensure_ascii=False), encoding="utf-8")
+    assert client.get(root).json()["task_packs"] == []
+    stale = create("将删除")
+    assert put([{"id": "pack-stale", "name": "失效包", "color": "#112233", "tasks": [stale["id"]]}]).status_code == 200
+    Path(stale["file"]).unlink()
+    assert client.get(root).json()["task_packs"] == []
+
+    assert put([{"id": "pack-clear", "name": "可解散", "color": "#112233", "tasks": [first["id"]]}]).status_code == 200
+    assert put([]).json()["task_packs"] == []
+    saved = json.loads(project_file.read_text(encoding="utf-8"))
+    assert "task_packs" not in saved
+    assert saved["start"] == "2026-12-01" and saved["end"] == "2026-12-31"
+    assert client.get(root).json()["task_packs"] == []
 
 
 def test_task_dependencies_and_prompt(tmp_path):

@@ -39,8 +39,9 @@ from core.store import (
 from core.store import Store
 from core.syncing import bind_account, plan, pull, push, recover, resolve
 from workbench.projects import (
-    AGENT_ROLES, AGENT_TOOLS, Registry, board, details, file_manager_arguments, file_manager_candidates,
-    file_manager_executable, git_info, git_infos, open_folder, open_path, sources_from, with_activity,
+    AGENT_ROLES, AGENT_TOOLS, DEFAULT_STATUS_PRESET, STATUS_PRESETS, Registry, board, details,
+    file_manager_arguments, file_manager_candidates, file_manager_executable, git_info, git_infos,
+    open_folder, open_path, sources_from, with_activity,
 )
 from threading import RLock
 
@@ -165,6 +166,30 @@ def move_todo_images(text, source, target, identifier, copies):
         return match[1] + copies[relative][0] + match[3]
 
     return re.sub(r"(!\[[^\]\n]*\]\()([^\n)]+)(\))", replace, text)
+
+def move_task_images(text, source, target, identifier, copies):
+    def replace(match):
+        relative = match[2]
+        if urlsplit(relative).scheme in {"http", "https"} or relative.startswith("//"):
+            return match[0]
+        if relative not in copies:
+            try:
+                path = attachment_path(source, "task", relative)
+            except ValueError as error:
+                raise ValueError(f"任务 {identifier} 图片 {relative}：{error}") from error
+            if not path.is_file():
+                raise ValueError(f"源图片不存在：{relative}，请恢复图片后重试")
+            with path.open("rb") as stream:
+                data = stream.read(MAX_TASK_IMAGE + 1)
+            if len(data) > MAX_TASK_IMAGE:
+                raise ValueError(f"图片超过 10 MB：{relative}，请压缩后重试")
+            try:
+                copies[relative] = write_attachment(target, "task", identifier, data, task_image_type(data))
+            except ValueError as error:
+                raise ValueError(f"任务 {identifier} 图片 {relative}：{error}") from error
+        return match[1] + copies[relative][0] + match[3]
+    return re.sub(r"(!\[[^\]\n]*\]\()([^\n)]+)(\))", replace, text)
+
 
 def attachment_response(project, kind, relative):
     image = attachment_path(project, kind, relative)
@@ -342,6 +367,16 @@ class StateList(BaseModel, extra="forbid"):
     move_to: str = "dormant"
 
 
+class StatusColorsBody(BaseModel, extra="forbid"):
+    preset_id: str
+    task_colors: dict[str, str] = Field(default_factory=dict)
+    project_colors: dict[str, str] | None = None
+
+
+class QuotaAutoRefreshBody(BaseModel, extra="forbid"):
+    enabled: bool
+
+
 class SourceEntry(BaseModel, extra="forbid"):
     path: str
     label: str = ""
@@ -386,9 +421,11 @@ class SourceRelocation(BaseModel, extra="forbid"):
 
 class BoardLayout(BaseModel, extra="forbid"):
     sort: Literal["auto", "manual"] | None = None
-    group: Literal["none", "source"] | None = None
+    group: Literal["none", "source", "custom"] | None = None
     order: list[str] | None = None
     group_order: list[str] | None = None
+    custom_groups: list[dict] | None = None
+    project_groups: dict[str, str] | None = None
 
 
 class AgentConfig(BaseModel, extra="forbid"):
@@ -436,6 +473,24 @@ class TaskOrderMove(BaseModel, extra="forbid"):
     ids: list[str]
     target: str
     after: bool = False
+
+
+class TaskTransfer(BaseModel, extra="forbid"):
+    ids: list[str]
+    target_id: str
+    target: str | None = None
+    after: bool = False
+
+
+class TaskPackEntry(BaseModel, extra="forbid"):
+    id: str
+    name: str
+    color: str
+    tasks: list[str]
+
+
+class TaskPackList(BaseModel, extra="forbid"):
+    task_packs: list[TaskPackEntry]
 
 
 class TaskRef(BaseModel, extra="forbid"):
@@ -1314,6 +1369,20 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
     def put_project_states(body: StateList):
         return {"states": registry.set_states([entry.model_dump() for entry in body.states], move_to=body.move_to)}
 
+    @app.get("/api/settings/status-colors")
+    def get_status_colors():
+        return {"presets": STATUS_PRESETS, "default_preset_id": DEFAULT_STATUS_PRESET, **registry.status_colors()}
+
+    @app.put("/api/settings/status-colors")
+    def put_status_colors(body: StatusColorsBody):
+        try:
+            result = registry.set_status_colors(preset_id=body.preset_id, task_colors=body.task_colors,
+                                                project_colors=body.project_colors)
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error))
+        return {**result, "presets": STATUS_PRESETS, "default_preset_id": DEFAULT_STATUS_PRESET,
+                "states": registry.states}
+
     @app.post("/api/projects")
     def change_projects(body: ProjectChange):
         return {"projects": registry.update(body.ids, status=body.status, note=body.note)}
@@ -1444,8 +1513,12 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
 
     @app.put("/api/board/layout")
     def put_board_layout(body: BoardLayout):
-        return registry.save_layout(sort=body.sort, group=body.group, order=body.order,
-                                    group_order=body.group_order)
+        return registry.save_layout(
+            sort=body.sort, group=body.group, order=body.order,
+            group_order=body.group_order,
+            custom_groups=body.custom_groups,
+            project_groups=body.project_groups,
+        )
 
     @app.get("/api/board")
     def get_board(status: str = "active", refresh: bool = False):
@@ -1768,6 +1841,25 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
         with TASK_CHANGES:
             project = project_of(identifier)
             return {"tasks": registry.move_tasks(project, body.ids, body.target, body.after)}
+
+    @app.post("/api/projects/{identifier}/task-transfer")
+    def transfer_task_order(identifier: str, body: TaskTransfer):
+        with lock, TASK_CHANGES:
+            scheduled = active_schedule_metadata()
+            reserved = [key for key in body.ids if (identifier, key) in scheduled]
+            if reserved:
+                raise ValueError(f"任务 {', '.join(reserved)} 已预约派发，请取消预约后重试")
+            try:
+                return registry.transfer_tasks(project_of(identifier), project_of(body.target_id),
+                    body.ids, body.target, body.after, move_task_images)
+            except OSError as error:
+                raise ValueError(f"迁移文件失败，请检查目录权限和文件占用后重试：{error}") from error
+
+    @app.put("/api/projects/{identifier}/task-packs")
+    def put_task_packs(identifier: str, body: TaskPackList):
+        with TASK_CHANGES:
+            return {"task_packs": registry.set_task_packs(
+                identifier, [entry.model_dump() for entry in body.task_packs])}
 
     @app.get("/api/task-display-order")
     def get_task_display_order():
@@ -2118,7 +2210,20 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
 
             def prepare():
                 try:
-                    builder(prompt_body)
+                    builder(prompt_body, mode="cli", agent_name=info["agent"])
+                    for path in paths:
+                        task = read_task(path)
+                        raw = path.read_text(encoding="utf-8-sig")
+                        model, effort = adapter.effective_model_effort()
+                        for field, value in (
+                            ("dispatch_identity_at", task["dispatched"]),
+                            ("dispatch_identity_stage", body.stage),
+                            ("dispatch_agent", info["agent"]),
+                            ("dispatch_model", model or ""),
+                            ("dispatch_effort", effort or ""),
+                        ):
+                            raw = set_field(raw, field, value)
+                        write_atomic(path, raw)
                 finally:
                     for path, original in before.items():
                         if path.is_file():

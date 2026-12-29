@@ -573,6 +573,8 @@ def change_status(project, identifier, action, feedback="", *, schedule_review=N
         text = set_field(text, "completed", now if target == "done" else "")
     if action in {"plan", "unplan", "dispatch", "undispatch", "redispatch"}:
         text = set_field(text, "dispatched", now if action in {"plan", "dispatch", "redispatch"} else "")
+        if task.get("dispatch_identity_at"):
+            text = set_field(text, "dispatch_identity_at", "")
     if task["status"] == "in-progress":
         outcome = {"redispatch": "已重新派发", "halt": "已退回待执行", "close": "已放弃"}[action]
         executor = task["executor"] or "未填写"

@@ -134,6 +134,7 @@ async function loadWorkbench({background = false, refresh = false} = {}) {
   const generation = current === "board" ? ++wb.boardLoad : current === "projects" ? ++wb.projectsLoad : null;
   const statesReady = !wb.states && current !== "projects" ?
     api("/project-states").then(result => applyStates(result.states)) : Promise.resolve();
+  const colorsReady = loadStatusColors().catch(error => { statusColorsRequest = null; throw error; });
   let forceRefreshPromise = null;
   if (current === "home") {
     tasks.push(api("/board?status=active").then(result => { wb.active = result.projects; }));
@@ -186,7 +187,7 @@ async function loadWorkbench({background = false, refresh = false} = {}) {
       if (view === "projects" && !wb.renaming && !projectList.openFilter) renderProjects();
     }).catch(() => {});
   }
-  tasks.push(statesReady);
+  tasks.push(statesReady, colorsReady);
   wb.loading = true;
   if (!background) {
     watchTasks();
@@ -421,13 +422,7 @@ function projectTodoRow(todo, {showProject = false} = {}) {
       const selected = boardSelectedItems();
       if (selected.length > 1) return showBoardBatchMenu(event, selected);
       const run = todoActions(todo);
-      showContextMenu(event, [
-        {label: "编辑", run: edit},
-        ...boardTitleMenu(selected),
-        {label: "标记完成", run: () => run.toggle(null)},
-        {label: "转为任务", run: () => run.promote(null)},
-        {label: "删除", danger: true, run: () => run.remove(null)},
-      ]);
+      showContextMenu(event, buildSingleTodoMenu(todo, {view: edit, edit, run}));
     });
   }
   return row;
@@ -917,18 +912,7 @@ function boardTodoRow(todo, {home = false} = {}) {
     pickContextRow(row);
     const selected = boardSelectedItems();
     if (selected.length > 1) return showBoardBatchMenu(event, selected);
-    const promoteActions = boardBatchActions(selected).filter(item => ["promote", "plan"].includes(item.name));
-    showContextMenu(event, [
-      ...boardActionMenu(promoteActions),
-      ...(promoteActions.length ? ["-"] : []),
-      {label: "展开", run: view},
-      {label: "编辑", run: edit},
-      ...boardTitleMenu([{kind: "todo", item: todo}]),
-      "-",
-      {label: done ? "重新打开" : "标记完成", run: () => run.toggle(null)},
-      "-",
-      {label: "删除", danger: true, run: () => run.remove(null)},
-    ]);
+    showContextMenu(event, buildSingleTodoMenu(todo, {view, edit, run}));
   });
   if (!open) return row;
   if (wb.editing.mode === "view") {
@@ -984,28 +968,254 @@ function sortDisplayedTasks(entries, getTask = entry => entry) {
     .map(entry => projects.get(getTask(entry).project_id).shift());
 }
 
+function projectTaskNodes(row) {
+  const scope = row.closest("#board-view");
+  const projectId = row.boardItem?.item?.project_id;
+  if (!scope || !projectId) return [];
+  const bucket = row.dataset.taskBucket;
+  return [...scope.querySelectorAll(".task-row[data-task-bucket]")].filter(node =>
+    node.dataset.taskBucket === bucket && node.boardItem?.kind === "task" &&
+    node.boardItem.item.project_id === projectId);
+}
+
+function activeDependencyChain(task, nodes) {
+  const byId = new Map(nodes.map(node => [node.boardItem.item.id, node]));
+  if (!byId.has(task.id)) return null;
+  const neighbors = new Map();
+  const link = (a, b) => {
+    if (!neighbors.has(a)) neighbors.set(a, new Set());
+    neighbors.get(a).add(b);
+  };
+  for (const node of nodes) {
+    const item = node.boardItem.item;
+    for (const depId of new Set(item.waiting_on || [])) {
+      if (depId === item.id || !byId.has(depId)) continue;
+      link(item.id, depId);
+      link(depId, item.id);
+    }
+  }
+  const seen = new Set([task.id]);
+  const pending = [task.id];
+  while (pending.length) {
+    for (const next of neighbors.get(pending.pop()) || []) {
+      if (!seen.has(next)) {
+        seen.add(next);
+        pending.push(next);
+      }
+    }
+  }
+  if (seen.size < 2) return null;
+  const domOrder = nodes.map(node => node.boardItem.item.id).filter(id => seen.has(id));
+  const domRank = new Map(domOrder.map((id, index) => [id, index]));
+  const indegree = new Map(domOrder.map(id => [id, 0]));
+  const dependents = new Map(domOrder.map(id => [id, []]));
+  for (const id of domOrder) {
+    const item = byId.get(id).boardItem.item;
+    for (const depId of new Set(item.waiting_on || [])) {
+      if (depId === id || !seen.has(depId)) continue;
+      indegree.set(id, indegree.get(id) + 1);
+      dependents.get(depId).push(id);
+    }
+  }
+  const ordered = [];
+  const ready = domOrder.filter(id => indegree.get(id) === 0);
+  while (ready.length) {
+    ready.sort((a, b) => domRank.get(a) - domRank.get(b));
+    const id = ready.shift();
+    ordered.push(id);
+    for (const next of dependents.get(id)) {
+      indegree.set(next, indegree.get(next) - 1);
+      if (indegree.get(next) === 0) ready.push(next);
+    }
+  }
+  if (ordered.length < seen.size) {
+    const placed = new Set(ordered);
+    ordered.push(...domOrder.filter(id => !placed.has(id)));
+  }
+  return ordered;
+}
+
 function clearTaskDrag() {
+  for (const node of document.querySelectorAll(".task-row.is-dep-linked-drag, .task-row.is-dep-linked-hover")) {
+    node.classList.remove("is-dep-linked-drag", "is-dep-linked-hover");
+  }
   if (!taskDrag) return;
+  taskDrag.cleanup?.();
+  clearTransferMarker();
   for (const node of taskDrag.rows) node.classList.remove("dragging", "drop-before", "drop-after");
   for (const zone of taskDrag.zones) zone.classList.remove("task-drop-zone");
   taskDrag = null;
   tk.dragging = null;
 }
 
+function attachTaskDragBadge(drag, text, event, rect) {
+  const badge = el("div", {class: "dep-drag-badge", role: "status"}, text);
+  document.body.append(badge);
+  const place = event => {
+    if (!event.clientX && !event.clientY) return;
+    badge.style.left = Math.max(8, Math.min(window.innerWidth - 16, event.clientX + 16)) + "px";
+    badge.style.top = Math.max(8, Math.min(window.innerHeight - 16, event.clientY + 18)) + "px";
+  };
+  place(event);
+  if (!badge.style.left) {
+    badge.style.left = (rect.left + 16) + "px";
+    badge.style.top = (rect.top + 18) + "px";
+  }
+  window.addEventListener("dragover", place, true);
+  window.addEventListener("drag", place, true);
+  drag.cleanup = () => {
+    window.removeEventListener("dragover", place, true);
+    window.removeEventListener("drag", place, true);
+    badge.remove();
+  };
+}
+
+function applyTaskOrderResult(projectId, tasks) {
+  ++tk.version;
+  for (const card of [...(wb.board || []), ...(wb.active || [])]) {
+    if (card.id === projectId) card.tasks = tasks;
+  }
+  if (tk.tasks) {
+    const fresh = tasks[Symbol.iterator]();
+    tk.tasks = tk.tasks.map(entry => entry.project_id === projectId ? fresh.next().value : entry)
+      .filter(Boolean);
+    tk.tasks.push(...fresh);
+  }
+  if (view === "board" || view === "home") renderWorkbench();
+}
+
+function clearTransferMarker() {
+  document.querySelectorAll(".task-transfer-target, .task-transfer-before, .task-transfer-after").forEach(node =>
+    node.classList.remove("task-transfer-target", "task-transfer-before", "task-transfer-after"));
+}
+
+function markTaskTransfer(card, row, after) {
+  clearTransferMarker();
+  document.querySelectorAll(".task-row.drop-before, .task-row.drop-after").forEach(node =>
+    node.classList.remove("drop-before", "drop-after"));
+  card.classList.add("task-transfer-target");
+  if (row) row.classList.add(after ? "task-transfer-after" : "task-transfer-before");
+}
+
+async function transferDraggedTasks(targetId, target = null, after = false) {
+  const {sourceId, picked} = taskDrag;
+  clearTaskDrag();
+  try {
+    const result = await api("/projects/" + sourceId + "/task-transfer", "POST",
+      {ids: picked.map(key => JSON.parse(key)[2]), target_id: targetId, target, after});
+    setBoardTaskSort("manual");
+    clearPicked();
+    await loadWorkbench({background: true});
+    if (wb.editing?.mode === "view") renderWorkbench();
+    const renamed = Object.entries(result.id_mapping || {}).filter(([old, next]) => old !== next);
+    toast("已移动 " + picked.length + " 项任务" + (renamed.length ? "，新编号：" + renamed.map(([old, next]) => old + " → " + next).join("、") : ""));
+  } catch (error) {
+    toast(error.message, "warning");
+  }
+}
+
 function bindTaskDrag(row, task, shared) {
   const bucket = JSON.stringify(shared ? ["", task.status, task.archived] : [task.project_id, task.archived]);
   row.dataset.taskBucket = bucket;
+  let hoverLinked = [];
+  const clearHoverLinked = () => {
+    for (const node of hoverLinked) node.classList.remove("is-dep-linked-hover");
+    hoverLinked = [];
+  };
+  row.addEventListener("pointerenter", () => {
+    if (shared || taskDrag) return;
+    clearHoverLinked();
+    const nodes = projectTaskNodes(row);
+    const highlightIds = new Set();
+    for (const member of row.packUnit?.tasks || []) highlightIds.add(member.id);
+    const chain = activeDependencyChain(task, nodes);
+    if (chain) for (const id of chain) highlightIds.add(id);
+    if (highlightIds.size < 2) return;
+    const byId = new Map(nodes.map(node => [node.boardItem.item.id, node]));
+    hoverLinked = [...highlightIds].map(id => byId.get(id)).filter(Boolean);
+    for (const node of hoverLinked) node.classList.add("is-dep-linked-hover");
+  });
+  row.addEventListener("pointerleave", clearHoverLinked);
   for (const handle of row.querySelectorAll(".task-row-title, .task-row-status")) {
     handle.addEventListener("pointerdown", event => {
-      if (!event.altKey) return;
+      if (event.button !== 0) return;
       handle.draggable = false;
-      const restore = () => {
-        handle.draggable = true;
-        window.removeEventListener("pointerup", restore, true);
-        window.removeEventListener("blur", restore, true);
+      const restore = () => { handle.draggable = true; };
+      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
+        const release = () => {
+          restore();
+          window.removeEventListener("pointerup", release, true);
+          window.removeEventListener("pointercancel", release, true);
+          window.removeEventListener("blur", release, true);
+        };
+        window.addEventListener("pointerup", release, true);
+        window.addEventListener("pointercancel", release, true);
+        window.addEventListener("blur", release, true);
+        return;
+      }
+      const origin = {x: event.clientX, y: event.clientY};
+      const dataTransfer = new DataTransfer();
+      let point = origin, active = false;
+      const dispatch = (node, type) => node?.dispatchEvent(new DragEvent(type, {
+        bubbles: true, cancelable: true, dataTransfer, clientX: point.x, clientY: point.y
+      }));
+      const hit = () => document.elementFromPoint(point.x, point.y);
+      const update = () => {
+        if (!active || !taskDrag) return;
+        clearTransferMarker();
+        document.querySelectorAll(".task-row.drop-before, .task-row.drop-after").forEach(node =>
+          node.classList.remove("drop-before", "drop-after"));
+        dispatch(hit(), "dragover");
       };
-      window.addEventListener("pointerup", restore, true);
-      window.addEventListener("blur", restore, true);
+      const move = e => {
+        point = {x: e.clientX, y: e.clientY};
+        if (!active && Math.hypot(point.x - origin.x, point.y - origin.y) >= 6) {
+          active = true;
+          dispatch(handle, "dragstart");
+          window.getSelection()?.removeAllRanges();
+        }
+        if (active) {
+          e.preventDefault();
+          update();
+        }
+      };
+      const finish = e => {
+        window.removeEventListener("pointermove", move, true);
+        window.removeEventListener("pointerup", finish, true);
+        window.removeEventListener("pointercancel", finish, true);
+        window.removeEventListener("keydown", cancel, true);
+        window.removeEventListener("blur", cancel, true);
+        window.removeEventListener("scroll", update, true);
+        restore();
+        if (!active) return;
+        if (e.type === "pointerup") {
+          point = {x: e.clientX, y: e.clientY};
+          dispatch(hit(), "drop");
+        }
+        dispatch(handle, "dragend");
+        clearTaskDrag();
+        const suppress = click => { click.preventDefault(); click.stopImmediatePropagation(); };
+        window.addEventListener("click", suppress, {capture: true, once: true});
+        const releaseClick = () => setTimeout(() => window.removeEventListener("click", suppress, true), 0);
+        if (e.type === "keydown") window.addEventListener("pointerup", releaseClick, {once: true});
+        else releaseClick();
+      };
+      const cancel = e => {
+        if (e.type === "keydown") {
+          if (e.key !== "Escape") return;
+          if (active) {
+            e.preventDefault();
+            e.stopPropagation();
+          }
+        }
+        finish(e);
+      };
+      window.addEventListener("pointermove", move, true);
+      window.addEventListener("pointerup", finish, true);
+      window.addEventListener("pointercancel", finish, true);
+      window.addEventListener("keydown", cancel, true);
+      window.addEventListener("blur", cancel, true);
+      window.addEventListener("scroll", update, true);
     });
     handle.addEventListener("dragstart", event => {
       if (event.target !== handle) return;
@@ -1013,16 +1223,73 @@ function bindTaskDrag(row, task, shared) {
         event.preventDefault();
         return;
       }
+      clearHoverLinked();
       const scope = shared ? row.parentElement : row.closest("#board-view");
       const rows = [...scope.querySelectorAll(".task-row[data-task-bucket]")]
         .filter(node => node.dataset.taskBucket === bucket);
-      const moving = tk.picked.has(row.dataset.key) ? rows.filter(node => tk.picked.has(node.dataset.key)) : [row];
+      const baseMoving = tk.picked.has(row.dataset.key) ? rows.filter(node => tk.picked.has(node.dataset.key)) : [row];
+      let moving = baseMoving;
+      let linked = [];
+      let chainLinked = false;
+      if (!shared) {
+        const nodes = projectTaskNodes(row);
+        const movingIds = new Set(baseMoving.map(node => node.boardItem?.item?.id).filter(Boolean));
+        const highlightIds = new Set();
+        for (const node of baseMoving) {
+          for (const member of node.packUnit?.tasks || []) {
+            movingIds.add(member.id);
+            highlightIds.add(member.id);
+          }
+        }
+        for (const node of baseMoving) {
+          const chain = activeDependencyChain(node.boardItem.item, nodes);
+          if (!chain) continue;
+          chainLinked = true;
+          for (const id of chain) {
+            movingIds.add(id);
+            highlightIds.add(id);
+          }
+        }
+        for (const id of [...movingIds]) {
+          const node = nodes.find(candidate => candidate.boardItem.item.id === id);
+          if (!node) continue;
+          const chain = activeDependencyChain(node.boardItem.item, nodes);
+          if (!chain) continue;
+          chainLinked = true;
+          for (const depId of chain) {
+            movingIds.add(depId);
+            highlightIds.add(depId);
+          }
+        }
+        if (movingIds.size > baseMoving.length || (movingIds.size === baseMoving.length &&
+            baseMoving.some(node => !movingIds.has(node.boardItem?.item?.id)))) {
+          moving = nodes.filter(node => movingIds.has(node.boardItem.item.id));
+        }
+        if (highlightIds.size >= 2) {
+          const byId = new Map(nodes.map(node => [node.boardItem.item.id, node]));
+          linked = [...highlightIds].map(id => byId.get(id)).filter(Boolean);
+        }
+      }
       const picked = moving.map(node => node.dataset.key);
       const zones = new Set(rows.map(node => node.parentElement));
-      const drag = {bucket, picked, scope, rows, zones};
+      const drag = {bucket, picked, scope, rows, zones, sourceId: shared ? null : task.project_id};
       taskDrag = drag;
+      if (!shared || linked.length) {
+        const text = chainLinked ? "联动移动 " + moving.length + " 项（含依赖链）"
+          : linked.length ? "联动移动 " + moving.length + " 项（任务包）" : "移动 " + moving.length + " 项";
+        attachTaskDragBadge(drag, text, event, row.getBoundingClientRect());
+      }
+      const details = [...document.querySelectorAll("#board-view .board-editor-row, #board-view .task-drawer")];
+      const displays = details.map(node => node.style.display);
+      details.forEach(node => node.style.setProperty("display", "none", "important"));
+      const cleanup = drag.cleanup;
+      drag.cleanup = () => {
+        cleanup?.();
+        details.forEach((node, index) => { node.style.display = displays[index]; });
+      };
       requestAnimationFrame(() => {
         if (taskDrag !== drag) return;
+        for (const node of linked) node.classList.add("is-dep-linked-drag");
         for (const node of moving) node.classList.add("dragging");
         for (const zone of zones) zone.classList.add("task-drop-zone");
       });
@@ -1042,7 +1309,8 @@ function bindTaskDrag(row, task, shared) {
   function clearDrop(node = row) {
     node.classList.remove("drop-before", "drop-after");
   }
-  const accepts = () => taskDrag?.bucket === bucket && !taskDrag.picked.includes(row.dataset.key) &&
+  const crossProject = () => !shared && taskDrag?.sourceId && taskDrag.sourceId !== task.project_id;
+  const accepts = () => (crossProject() || taskDrag?.bucket === bucket) && !taskDrag.picked.includes(row.dataset.key) &&
     taskDrag.scope.contains(row);
   const dropsAfter = event => {
     const {top, height} = row.getBoundingClientRect();
@@ -1050,23 +1318,35 @@ function bindTaskDrag(row, task, shared) {
   };
   row.addEventListener("dragover", event => {
     if (!accepts()) {
-      if (taskDrag) event.dataTransfer.dropEffect = "none";
+      if (taskDrag && event.dataTransfer) event.dataTransfer.dropEffect = "none";
       return;
     }
     event.preventDefault();
     event.stopPropagation();
-    event.dataTransfer.dropEffect = "move";
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
     const after = dropsAfter(event);
+    if (crossProject()) {
+      markTaskTransfer(row.closest(".project-card"), row, after);
+      return;
+    }
+    clearTransferMarker();
     row.classList.toggle("drop-before", !after);
     row.classList.toggle("drop-after", after);
   });
   row.addEventListener("dragleave", event => {
-    if (!row.contains(event.relatedTarget)) clearDrop();
+    if (!row.contains(event.relatedTarget)) { clearDrop(); row.classList.remove("task-transfer-before", "task-transfer-after"); }
   });
   row.addEventListener("drop", async event => {
     if (!accepts()) return;
     event.preventDefault();
     event.stopPropagation();
+    if (crossProject()) {
+      const after = dropsAfter(event);
+      const members = row.packUnit?.tasks || [];
+      const anchor = (after ? members.at(-1) : members[0])?.id || task.id;
+      await transferDraggedTasks(task.project_id, anchor, after);
+      return;
+    }
     const {scope, rows} = taskDrag;
     const picked = new Set(taskDrag.picked);
     const after = dropsAfter(event);
@@ -1083,28 +1363,37 @@ function bindTaskDrag(row, task, shared) {
         toast("已保存任务顺序");
         return;
       }
-      const payload = {ids: [...picked].map(key => JSON.parse(key)[2]), target: task.id, after};
+      const targets = row.packUnit?.tasks.filter(member => Boolean(member.archived) === Boolean(task.archived));
+      const target = after ? targets?.at(-1) : targets?.[0];
+      const payload = {ids: [...picked].map(key => JSON.parse(key)[2]), target: target?.id || task.id, after};
       const {tasks} = await api("/projects/" + task.project_id + "/task-order", "PUT", payload);
       if (boardTaskSort === "status" && rows.some(node =>
         picked.has(node.dataset.key) && node.boardItem.item.status !== task.status)) {
         setBoardTaskSort("manual");
       }
-      ++tk.version;
-      for (const card of [...(wb.board || []), ...(wb.active || [])]) {
-        if (card.id === task.project_id) card.tasks = tasks;
-      }
-      if (tk.tasks) {
-        const fresh = tasks[Symbol.iterator]();
-        tk.tasks = tk.tasks.map(entry => entry.project_id === task.project_id ? fresh.next().value : entry)
-          .filter(Boolean);
-        tk.tasks.push(...fresh);
-      }
-      if (view === "board" || view === "home") renderWorkbench();
+      applyTaskOrderResult(task.project_id, tasks);
       toast("已保存任务顺序");
     } catch (error) {
       toast(error.message, "warning");
     }
   });
+}
+
+function taskStallMarker(task, now = Date.now()) {
+  if (!["planning", "queued", "in-progress"].includes(task.status) || task.archived) return null;
+  if (typeof taskActiveSchedule === "function" && taskActiveSchedule(task)) return null;
+  if (typeof activeCLIRunForTask === "function" && activeCLIRunForTask(task)) return null;
+  if (typeof agentStatsData === "undefined" || !agentStatsData) return null;
+  const active = agentStatsData.agents.some(agent => (agent.active_runs || []).some(run =>
+    run.project === task.project_id && run.tasks.includes(task.id)));
+  if (active) return null;
+  const times = [task.updated, task.dispatched].map(value => Date.parse(value)).filter(Number.isFinite);
+  if (!times.length) return null;
+  const minutes = Math.floor((now - Math.max(...times)) / 60000);
+  if (minutes < 30) return null;
+  const duration = minutes < 60 ? minutes + "m" : Math.floor(minutes / 60) + "h " + minutes % 60 + "m";
+  return el("span", {class: "task-stall-marker", title:
+    `已超过 ${minutes} 分钟未更新，如外部 GUI 已因额度不足或异常停止，可右键撤回或中止。`}, "已停留 " + duration);
 }
 
 function boardTaskRow(task, position = 0, {home = false, shared = home} = {}) {
@@ -1118,8 +1407,9 @@ function boardTaskRow(task, position = 0, {home = false, shared = home} = {}) {
   el("span", {class: "task-row-status", draggable: "true"}, taskPill(task.status),
     task.archived ? el("span", {class: "task-archived-mark"}, "已存档") : null),
   el("div", {class: "todo-detail"}, title),
-  el("span", {class: "todo-meta task-row-id"}, taskDependencyMarkers(task), position ? position + " · " : null, taskNumber(task), taskDispatchMarker(task),
-    task.status === "done" ? calendarRecordMark(calendarSourceKey(task, "task")) : null),
+  el("span", {class: "todo-meta task-row-id"}, taskDependencyMarkers(task), taskDispatchMarker(task), taskStallMarker(task),
+    task.status === "done" ? calendarRecordMark(calendarSourceKey(task, "task")) : null,
+    position ? position + " · " : null, taskNumber(task)),
   home ? el("span", {class: "todo-meta home-task-project", title: task.project_name}, task.project_name) : null);
   selectableBoardRow(row, "task", task, box);
   bindTaskDrag(row, task, shared);
@@ -1639,10 +1929,261 @@ function renderBoardItemGroup(status, label, entries, makeRow, groupKeys) {
   return [heading, collapsed ? null : entries.map((entry, index) => makeRow(entry, index))];
 }
 const boardGroupHints = {review: "核对执行结果后验收", approved: "Ctrl 点击标题全选后复制执行提示词",
-  queued: "已交给执行者，可再次复制", planning: "已交给规划者，可再次复制或撤回", draft: "核对后批准", todo: "Ctrl 点击标题全选后复制规划提示词"};
+  queued: "已交给执行者，可再次复制", planning: "已交给规划者，可再次复制或撤回", draft: "核对后批准",
+  todo: "Ctrl 点击标题全选后复制规划提示词",
+  "scheduled-planning": "已预约规划时间，到点自动派发；右键可改期或取消",
+  "scheduled-execution": "已预约执行时间，到点逐项复核后派发；右键可改期或取消"};
+function dependentNeighbors(tasks) {
+  const byId = new Map(tasks.map(task => [task.id, task]));
+  const neighbors = new Map(tasks.map(task => [task.id, new Set()]));
+  for (const task of tasks) {
+    for (const depId of new Set(task.waiting_on || [])) {
+      if (depId === task.id || !byId.has(depId)) continue;
+      neighbors.get(task.id).add(depId);
+      neighbors.get(depId).add(task.id);
+    }
+  }
+  return neighbors;
+}
+
+function dependencyComponent(id, neighbors) {
+  const seen = new Set([id]);
+  const pending = [id];
+  while (pending.length) {
+    for (const next of neighbors.get(pending.pop()) || []) {
+      if (!seen.has(next)) {
+        seen.add(next);
+        pending.push(next);
+      }
+    }
+  }
+  return seen;
+}
+
+function topologicalTaskOrder(ids, byId, rank) {
+  const wanted = new Set(ids);
+  const indegree = new Map(ids.map(id => [id, 0]));
+  const dependents = new Map(ids.map(id => [id, []]));
+  for (const id of ids) {
+    const task = byId.get(id);
+    for (const depId of new Set(task?.waiting_on || [])) {
+      if (depId === id || !wanted.has(depId)) continue;
+      indegree.set(id, indegree.get(id) + 1);
+      dependents.get(depId).push(id);
+    }
+  }
+  const rankOf = id => rank.get(id) ?? Infinity;
+  const ready = ids.filter(id => indegree.get(id) === 0);
+  const ordered = [];
+  while (ready.length) {
+    ready.sort((a, b) => rankOf(a) - rankOf(b));
+    const id = ready.shift();
+    ordered.push(id);
+    for (const next of dependents.get(id)) {
+      indegree.set(next, indegree.get(next) - 1);
+      if (indegree.get(next) === 0) ready.push(next);
+    }
+  }
+  if (ordered.length < ids.length) {
+    const placed = new Set(ordered);
+    ordered.push(...ids.filter(id => !placed.has(id)));
+  }
+  return ordered;
+}
+
+function taskPackUnits(card, tasks) {
+  const visible = new Map(tasks.map(task => [task.id, task]));
+  const displayIndex = new Map(tasks.map((task, index) => [task.id, index]));
+  const neighbors = dependentNeighbors(tasks);
+  const manualPacks = (Array.isArray(card.task_packs) ? card.task_packs : [])
+    .filter(pack => pack && Array.isArray(pack.tasks));
+  const manualOwner = new Map();
+  for (const pack of manualPacks) {
+    for (const id of pack.tasks) {
+      if (visible.has(id) && !manualOwner.has(id)) manualOwner.set(id, pack.id);
+    }
+  }
+  const claimed = new Set();
+  const units = [];
+  for (const pack of manualPacks) {
+    const initial = [];
+    const memberIds = new Set();
+    for (const id of pack.tasks) {
+      const task = visible.get(id);
+      if (!task || manualOwner.get(id) !== pack.id || memberIds.has(id)) continue;
+      initial.push(task);
+      memberIds.add(id);
+    }
+    if (!initial.length) continue;
+    for (const task of initial.slice()) {
+      if (!neighbors.has(task.id)) continue;
+      for (const otherId of dependencyComponent(task.id, neighbors)) {
+        if (memberIds.has(otherId) || claimed.has(otherId)) continue;
+        const owner = manualOwner.get(otherId);
+        if (owner && owner !== pack.id) continue;
+        const other = visible.get(otherId);
+        if (!other) continue;
+        initial.push(other);
+        memberIds.add(otherId);
+      }
+    }
+    const byId = new Map(initial.map(task => [task.id, task]));
+    const order = topologicalTaskOrder(initial.map(task => task.id), byId,
+      new Map(initial.map((task, index) => [task.id, index])));
+    const members = order.map(id => byId.get(id));
+    for (const task of members) claimed.add(task.id);
+    units.push({kind: "pack", automatic: false, pack, id: pack.id, name: pack.name || "任务包",
+      color: pack.color || "#4f83f1", tasks: members,
+      index: Math.min(...members.map(task => displayIndex.get(task.id)))});
+  }
+  const remaining = tasks.filter(task => !claimed.has(task.id));
+  const remainingById = new Map(remaining.map(task => [task.id, task]));
+  const remainingNeighbors = dependentNeighbors(remaining);
+  const visited = new Set();
+  for (const task of remaining) {
+    if (visited.has(task.id)) continue;
+    const component = dependencyComponent(task.id, remainingNeighbors);
+    const members = remaining.filter(item => component.has(item.id));
+    for (const item of members) visited.add(item.id);
+    if (members.length >= 2) {
+      const order = topologicalTaskOrder(members.map(item => item.id), remainingById,
+        new Map(members.map(item => [item.id, displayIndex.get(item.id)])));
+      const ordered = order.map(id => remainingById.get(id));
+      const id = "auto:" + ordered.map(item => item.id).sort().join("+");
+      units.push({kind: "pack", automatic: true, id, name: ordered[0].title, color: "#6b8afd", tasks: ordered,
+        index: Math.min(...ordered.map(item => displayIndex.get(item.id)))});
+    } else {
+      units.push({kind: "task", task, index: displayIndex.get(task.id)});
+    }
+  }
+  return units.sort((a, b) => a.index - b.index);
+}
+
+const taskPackColorPalette = ["#4f83f1", "#34a875", "#e08b2e", "#9368d8", "#6c8c6e", "#2d9eb0"];
+function taskPackCard(projectId) {
+  return [...(wb.board || []), ...(wb.active || [])].find(card => card.id === projectId) || null;
+}
+async function putTaskPacks(card, packs) {
+  const {task_packs: saved} = await api("/projects/" + card.id + "/task-packs", "PUT", {task_packs: packs});
+  for (const entry of [...(wb.board || []), ...(wb.active || [])]) {
+    if (entry.id === card.id) entry.task_packs = saved;
+  }
+  return saved;
+}
+function updateTaskPacks(card, change, message) {
+  return action(null, async () => {
+    const current = (card.task_packs || []).map(pack => ({...pack, tasks: [...pack.tasks]}));
+    const next = change(current).filter(pack => pack.tasks.length);
+    const saved = await putTaskPacks(card, next);
+    if (view === "home") renderWorkbench();
+    else renderBoard();
+    if (message) toast(typeof message === "function" ? message(saved) : message, "success");
+  });
+}
+function openTaskPackDialog({card, tasks, pack = null}) {
+  if (!card || !tasks?.length) return;
+  const existing = (card.task_packs || []).map(item => ({...item, tasks: [...item.tasks]}));
+  const editing = Boolean(pack);
+  const defaultName = (pack?.name || ("任务包 · " + (tasks[0]?.title || "任务"))).slice(0, 60);
+  const name = input("text", defaultName, {maxlength: "60", placeholder: "例如：发布前检查", "aria-label": "任务包名称"});
+  const initialColor = pack?.color || taskPackColorPalette[existing.length % taskPackColorPalette.length];
+  const color = input("color", initialColor, {class: "source-color-input", "aria-label": "任务包颜色"});
+  const colorText = el("span", {class: "task-pack-color-value"}, initialColor.toUpperCase());
+  color.addEventListener("input", () => { colorText.textContent = color.value.toUpperCase(); });
+  const save = button("保存", event => action(event.currentTarget, async () => {
+    const packName = name.value.trim();
+    if (!packName) throw new Error("请填写任务包名称");
+    let next;
+    if (editing) {
+      next = existing.map(item => item.id === pack.id
+        ? {...item, name: packName, color: color.value.toLowerCase()} : item);
+    } else {
+      const ids = new Set(tasks.map(task => task.id));
+      next = existing.map(item => ({...item, tasks: item.tasks.filter(id => !ids.has(id))}))
+        .filter(item => item.tasks.length);
+      const id = "pack-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 6);
+      next.push({id, name: packName, color: color.value.toLowerCase(), tasks: tasks.map(task => task.id)});
+    }
+    await putTaskPacks(card, next);
+    $("dialog").close();
+    if (view === "home") renderWorkbench();
+    else renderBoard();
+    toast(editing ? "已更新任务包" : "已创建任务包「" + packName + "」", "success");
+  }, dialogError), "primary", {"data-save": ""});
+  name.addEventListener("keydown", event => {
+    if (event.key === "Enter" && !event.isComposing) {
+      event.preventDefault();
+      save.click();
+    }
+  });
+  dialog(editing ? "重命名 / 改色任务包" : "打包为任务包",
+    el("div", {class: "task-pack-dialog"},
+      field("任务包名称", name),
+      field("颜色", el("div", {class: "task-pack-color-field"}, color, colorText)),
+      el("p", {class: "todo-meta"}, editing
+        ? "包含 " + pack.tasks.length + " 个任务；可在任务右键菜单中移出或加入任务包"
+        : "将包含 " + tasks.length + " 个任务：" + tasks.map(task => task.id).join("、"))),
+    el("div", {class: "form-actions editor-actions"}, button("取消", () => $("dialog").close(), "outline"), save));
+  name.focus();
+  name.select();
+}
+function selectTaskPack(unit) {
+  const keys = unit.tasks.map(task => boardItemKey("task", task));
+  tk.picked = new Set(keys);
+  tk.anchor = keys.at(-1) ?? null;
+  paintPicked();
+}
+function taskPackDispatchMenu(tasks) {
+  const items = [];
+  if (typeof buildSchemeADispatchItem !== "function") return items;
+  const entries = tasks.map(task => ({kind: "task", item: task}));
+  const execEntries = typeof resolveBatchExecutionEntries === "function" ? resolveBatchExecutionEntries(entries) : [];
+  const planEntries = resolveBatchPlanningEntries(entries);
+  if (execEntries.length) {
+    const approveFirst = typeof isBatchApproval === "function" && execEntries.some(isBatchApproval);
+    items.push(buildSchemeADispatchItem("execution", approveFirst ? "整包批准并执行" : "整包执行",
+      execEntries, entries.length - execEntries.length, {approveFirst, primary: true}));
+  }
+  if (planEntries.length) {
+    items.push(buildSchemeADispatchItem("planning", "整包规划", planEntries, entries.length - planEntries.length,
+      {primary: !items.length}));
+  }
+  return items;
+}
+function taskPackMenuItems(card, unit) {
+  const dispatchItems = taskPackDispatchMenu(unit.tasks);
+  const actions = [];
+  if (!unit.automatic && unit.pack) {
+    actions.push({label: "重命名 / 改色…", run: () => openTaskPackDialog({card, tasks: unit.tasks, pack: unit.pack})});
+    actions.push({label: "解散任务包（保留所有任务）", run: () => updateTaskPacks(card,
+      packs => packs.filter(pack => pack.id !== unit.pack.id), "已解散任务包，任务已保留")});
+  } else {
+    actions.push({label: "转为命名任务包…", run: () => openTaskPackDialog({card, tasks: unit.tasks})});
+  }
+  actions.push({label: "全选包内任务", run: () => selectTaskPack(unit)});
+  return [...dispatchItems, ...(dispatchItems.length ? ["-"] : []), ...actions];
+}
+
 function boardCardItems(card, {open, finished, agentTasks}) {
-  const rows = agentTasks.map(task => boardTaskRow(task));
-  const lastDone = agentTasks.findLastIndex(task => task.status === "done");
+  const visibleIds = new Set(agentTasks.map(task => task.id));
+  const rank = new Map(agentTasks.map((task, index) => [task.id, index]));
+  const hidden = (card.tasks || []).filter(task => !visibleIds.has(task.id));
+  const units = taskPackUnits(card, [...agentTasks, ...hidden]).flatMap(unit => {
+    if (unit.kind === "task") return visibleIds.has(unit.task.id) ? [unit] : [];
+    const tasks = unit.tasks.filter(task => visibleIds.has(task.id));
+    return tasks.length ? [{...unit, tasks, index: Math.min(...tasks.map(task => rank.get(task.id)))}] : [];
+  }).sort((a, b) => a.index - b.index);
+  const rows = units.map(unit => {
+    if (unit.kind === "task") return boardTaskRow(unit.task);
+    return unit.tasks.map(task => {
+      const result = boardTaskRow(task);
+      const row = Array.isArray(result) ? result[0] : result;
+      row.packUnit = unit;
+      return result;
+    });
+  });
+  const lastDone = units.findLastIndex(unit => unit.kind === "task"
+    ? unit.task.status === "done" : unit.tasks.some(task => task.status === "done"));
   if (lastDone >= 0) rows.splice(lastDone + 1, 0, ...finished.map(boardTodoRow));
   else rows.push(...finished.map(boardTodoRow));
   return [rows, open.map(boardTodoRow)];
@@ -1675,6 +2216,43 @@ function crossProjectGroups(cards, items) {
       ],
     }));
 }
+
+function crossProjectScheduledGroups(cards, items) {
+  const keys = ["scheduled-planning", "scheduled-execution"];
+  const groups = Object.fromEntries(keys.map(key => [key, []]));
+  for (const card of cards) {
+    const {agentTasks} = items.get(card.id);
+    for (const item of agentTasks) {
+      const schedule = item.schedule;
+      const key = schedule?.stage === "planning" ? "scheduled-planning" : "scheduled-execution";
+      groups[key].push({card, kind: "task", item});
+    }
+  }
+  return keys.map(key => ({
+    key,
+    label: key === "scheduled-planning" ? "定时规划" : "定时执行",
+    entries: groups[key],
+  }));
+}
+const boardCollapsedProjectsKey = "wb-board-collapsed-projects";
+const boardCollapsedProjects = new Set(readStored(boardCollapsedProjectsKey, []));
+
+function saveCollapsedProjects() {
+  writeStored(boardCollapsedProjectsKey, [...boardCollapsedProjects]);
+}
+function setProjectCollapsed(projectId, collapsed) {
+  if (collapsed) boardCollapsedProjects.add(projectId);
+  else boardCollapsedProjects.delete(projectId);
+  saveCollapsedProjects();
+}
+function setAllProjectsCollapsed(projectIds, collapsed) {
+  for (const id of projectIds) {
+    if (collapsed) boardCollapsedProjects.add(id);
+    else boardCollapsedProjects.delete(id);
+  }
+  saveCollapsedProjects();
+}
+
 function projectCard(card, items) {
   const changeStatus = async (value, control) => {
     let saved = false;
@@ -1692,7 +2270,27 @@ function projectCard(card, items) {
   // One full-width row per project: a one-line header, then one compact row per open item,
   // and the add-todo form as the last row.
   const count = el("span", {class: "project-count" + (pending ? "" : " none")}, pending ? "未完成 " + pending : "无未完成");
-  return el("article", {class: "project-card project-row" + (card.available ? "" : " missing")},
+  const hasOpenEditor = Boolean(wb.editing && (
+    (wb.editing.kind === "task" && (card.tasks || []).some(task => taskKey(task) === wb.editing.key)) ||
+    (wb.editing.kind === "todo" && (card.todos || []).some(todo => String(todo.id) === wb.editing.key))
+  ));
+  if (hasOpenEditor && boardCollapsedProjects.has(card.id)) {
+    setProjectCollapsed(card.id, false);
+  }
+  const collapsed = !hasOpenEditor && boardCollapsedProjects.has(card.id);
+  const foldBtn = el("button", {
+    type: "button",
+    class: "project-fold-btn",
+    "aria-expanded": String(!collapsed),
+    "aria-label": (collapsed ? "展开 " : "折叠 ") + card.name,
+    title: collapsed ? "展开项目" : "折叠项目",
+    onclick: event => {
+      event.stopPropagation();
+      setProjectCollapsed(card.id, !collapsed);
+      renderBoard();
+    },
+  }, collapsed ? "▸" : "▾");
+  return el("article", {class: "project-card project-row" + (card.available ? "" : " missing") + (collapsed ? " is-collapsed" : "")},
     el("header", {class: "project-head", "data-key": boardProjectKey(card), onclick: event => {
       if (!(event.ctrlKey || event.metaKey || event.shiftKey) ||
           event.target.closest("button, input, select, textarea, a, [draggable=true]")) return;
@@ -1710,8 +2308,8 @@ function projectCard(card, items) {
       card.description ? el("span", {class: "wb-goal", title: card.description_full}, card.description) : null,
       count,
       status),
-    card.available || card.missing ? null : notice("目录不存在或无法访问", "alert"),
-    el("ul", {class: "todo-items board-rows", "aria-label": card.name + " 的未完成事项"},
+    collapsed ? null : (card.available || card.missing ? null : notice("目录不存在或无法访问", "alert")),
+    collapsed ? null : el("ul", {class: "todo-items board-rows", "aria-label": card.name + " 的未完成事项"},
       boardCardItems(card, items),
       matched ? null : el("li", {class: "board-empty"}, "无匹配事项"),
       el("li", {class: "board-add"}, addTodoForm(card))));
@@ -1878,6 +2476,182 @@ function selectedBoardProjects() {
   return [...$("board-view").querySelectorAll(".project-head[data-key]")]
     .map(head => tk.picked.has(head.dataset.key) ? cards.get(head.dataset.key) : null).filter(Boolean);
 }
+const DEFAULT_SOURCE_COLORS = [
+  "#4f83f1", "#34a875", "#e08b2e", "#9368d8",
+  "#2d9eb0", "#6c8c6e", "#78859b", "#c59824",
+];
+
+function getSourceGroupColor(group) {
+  if (group?.color) return group.color;
+  const sources = wb.sources || [];
+  const idx = sources.findIndex(s => s.path === group.path || s.label === group.label);
+  if (idx >= 0) return sources[idx].color || DEFAULT_SOURCE_COLORS[idx % DEFAULT_SOURCE_COLORS.length];
+  return DEFAULT_SOURCE_COLORS[0];
+}
+
+function boardCustomGroups(cards, layout) {
+  const defs = layout.custom_groups || [];
+  const mapping = layout.project_groups || {};
+  const validIds = new Set(defs.map(g => g.id));
+  const groups = defs.map(g => ({
+    key: "custom:" + g.id,
+    id: g.id,
+    label: g.name,
+    color: g.color || DEFAULT_SOURCE_COLORS[0],
+    cards: [],
+    isCustom: true,
+  }));
+  const byId = new Map(groups.map(g => [g.id, g]));
+  const ungrouped = [];
+  for (const card of cards) {
+    const gid = mapping[card.id];
+    if (gid && validIds.has(gid)) byId.get(gid).cards.push(card);
+    else ungrouped.push(card);
+  }
+  if (ungrouped.length || !groups.length) {
+    groups.push({key: "custom:__ungrouped__", id: "", label: "未分组", color: "#8e8e93", cards: ungrouped, isCustom: true, isUngrouped: true});
+  }
+  return groups;
+}
+
+function openGroupProjectsDialog(group, boardCards = []) {
+  const layout = wb.layout || {};
+  const projectGroups = {...(layout.project_groups || {})};
+  const allDefs = layout.custom_groups || [];
+  const defMap = new Map(allDefs.map(g => [g.id, g]));
+  const rawPool = boardCards.length ? boardCards : (wb.cards?.length ? wb.cards : (wb.projects || []));
+  const allProjects = rawPool.filter(p => !p.status || p.status === "active");
+  const pool = allProjects.length ? allProjects : rawPool;
+  const checked = new Set(pool.filter(p => projectGroups[p.id] === group.id).map(p => p.id));
+
+  const search = input("search", "", {placeholder: "搜索项目名称或路径…", "aria-label": "搜索项目"});
+  const listEl = el("div", {class: "group-projects-list"});
+
+  const visibleProjects = () => {
+    const q = search.value.trim().toLowerCase();
+    if (!q) return pool;
+    return pool.filter(p => (p.name || "").toLowerCase().includes(q) || (p.path || "").toLowerCase().includes(q));
+  };
+
+  const drawList = () => {
+    const items = visibleProjects();
+    if (!items.length) {
+      listEl.replaceChildren(el("p", {class: "muted group-projects-empty"}, "无匹配项目"));
+      return;
+    }
+    listEl.replaceChildren(...items.map(p => {
+      const box = el("input", {type: "checkbox", checked: checked.has(p.id)});
+      box.addEventListener("change", () => {
+        if (box.checked) checked.add(p.id);
+        else checked.delete(p.id);
+      });
+      const currentGid = projectGroups[p.id];
+      const otherGroup = currentGid && currentGid !== group.id ? defMap.get(currentGid) : null;
+      return el("label", {class: "group-project-option"},
+        box,
+        el("span", {class: "group-project-name"}, p.name),
+        otherGroup ? el("small", {class: "group-project-origin", title: "保存后将从此分组移入「" + group.label + "」"}, otherGroup.name) : null);
+    }));
+  };
+
+  search.addEventListener("input", drawList);
+  drawList();
+
+  const save = button("保存", event => action(event.currentTarget, async () => {
+    const next = {...projectGroups};
+    for (const p of pool) {
+      if (checked.has(p.id)) next[p.id] = group.id;
+      else if (next[p.id] === group.id) delete next[p.id];
+    }
+    await saveLayout({project_groups: next});
+    $("dialog").close();
+    toast(`已更新「${group.label}」分组（共 ${checked.size} 个项目）`, "success");
+  }, dialogError), "primary");
+
+  dialog(`「${group.label}」· 勾选项目`,
+    el("div", {class: "group-projects-dialog"},
+      el("div", {class: "group-projects-tools"},
+        search,
+        button("全选当前", () => { visibleProjects().forEach(p => checked.add(p.id)); drawList(); }, "outline"),
+        button("清空当前", () => { visibleProjects().forEach(p => checked.delete(p.id)); drawList(); }, "outline")),
+      listEl),
+    el("div", {class: "dialog-actions editor-actions"}, save, button("取消", () => $("dialog").close(), "outline")));
+}
+
+function assignProjectCustomGroup(projectIds, groupId) {
+  const ids = [...new Set(projectIds.filter(Boolean))];
+  if (!ids.length) return;
+  const layout = wb.layout || {};
+  const next = {...(layout.project_groups || {})};
+  for (const pid of ids) {
+    if (groupId) next[pid] = groupId;
+    else delete next[pid];
+  }
+  const target = (layout.custom_groups || []).find(g => g.id === groupId);
+  return saveLayout({project_groups: next}).then(() => {
+    toast(target ? `已将 ${ids.length} 个项目移到「${target.name}」` : `已将 ${ids.length} 个项目移回「未分组」`, "success");
+  });
+}
+
+function openCustomGroupsDialog() {
+  let working = (wb.layout?.custom_groups || []).map(g => ({...g}));
+  const listWrap = el("div", {class: "custom-groups-list"});
+  const redrawList = () => {
+    const rows = working.map((g, idx) => {
+      const color = input("color", g.color || DEFAULT_SOURCE_COLORS[idx % DEFAULT_SOURCE_COLORS.length], {class: "source-color-input", "aria-label": g.name + " 颜色"});
+      color.addEventListener("change", () => { g.color = color.value; });
+      const name = input("text", g.name, {"aria-label": "分组名称"});
+      name.addEventListener("input", () => { g.name = name.value; });
+      return el("div", {class: "custom-group-edit-row"},
+        color,
+        name,
+        button("↑", () => {
+          if (idx === 0) return;
+          [working[idx - 1], working[idx]] = [working[idx], working[idx - 1]];
+          redrawList();
+        }, "outline", {title: "上移", disabled: idx === 0}),
+        button("↓", () => {
+          if (idx >= working.length - 1) return;
+          [working[idx + 1], working[idx]] = [working[idx], working[idx + 1]];
+          redrawList();
+        }, "outline", {title: "下移", disabled: idx >= working.length - 1}),
+        button("删除", () => {
+          working.splice(idx, 1);
+          redrawList();
+        }, "outline danger"));
+    });
+    listWrap.replaceChildren(...(rows.length ? rows : [emptyLine("还没有自定义分组，在下方新建一个")]));
+  };
+  const newName = input("text", "", {placeholder: "新分组名称，例如 核心研发", "aria-label": "新分组名称"});
+  const newColor = input("color", DEFAULT_SOURCE_COLORS[working.length % DEFAULT_SOURCE_COLORS.length], {class: "source-color-input", "aria-label": "新分组颜色"});
+  const addGroup = () => {
+    const label = newName.value.trim();
+    if (!label) return newName.focus();
+    const id = "cg-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 6);
+    working.push({id, name: label, color: newColor.value});
+    newName.value = "";
+    newColor.value = DEFAULT_SOURCE_COLORS[working.length % DEFAULT_SOURCE_COLORS.length];
+    redrawList();
+  };
+  newName.addEventListener("keydown", event => {
+    if (event.key === "Enter" && !event.isComposing) { event.preventDefault(); addGroup(); }
+  });
+  redrawList();
+  dialog("管理自定义分组",
+    listWrap,
+    el("div", {class: "custom-group-add-row"}, newColor, newName, button("新增分组", addGroup, "outline")),
+    el("div", {class: "form-actions editor-actions"},
+      button("取消", () => $("dialog").close(), "outline"),
+      button("保存", event => action(event.currentTarget, async () => {
+        const clean = working.map(g => ({id: g.id, name: g.name.trim(), color: g.color})).filter(g => g.name);
+        const valid = new Set(clean.map(g => g.id));
+        const pg = Object.fromEntries(Object.entries(wb.layout?.project_groups || {}).filter(([, gid]) => valid.has(gid)));
+        await saveLayout({custom_groups: clean, project_groups: pg});
+        if ($("dialog").open) $("dialog").close();
+        toast("已保存自定义分组", "success");
+      }, dialogError), "primary")));
+}
+
 function boardProjectActions(cards) {
   const states = Object.entries(projectStates).map(([state, label]) => {
     const eligible = cards.filter(card => card.status !== state);
@@ -1894,6 +2668,30 @@ function boardProjectActions(cards) {
   return [...states, {label: "复制规划提示词", count: available.length,
     run: control => planBoardProjects(available, control, cards.length - available.length)}].filter(item => item.count);
 }
+function boardProjectGroupMenu(cards) {
+  const ids = cards.map(c => c.id);
+  const customDefs = wb.layout?.custom_groups || [];
+  const projectGroups = wb.layout?.project_groups || {};
+  if (!customDefs.length) {
+    return [{label: "新建自定义分组…", run: openCustomGroupsDialog}];
+  }
+  const allUngrouped = ids.every(id => !projectGroups[id]);
+  const children = [
+    ...customDefs.map(g => {
+      const allIn = ids.length > 0 && ids.every(id => projectGroups[id] === g.id);
+      return {
+        label: allIn ? `${g.name}（当前）` : g.name,
+        disabled: allIn,
+        run: () => assignProjectCustomGroup(ids, g.id),
+      };
+    }),
+    "-",
+    {label: "移出自定义分组（未分组）", disabled: allUngrouped, run: () => assignProjectCustomGroup(ids, "")},
+    "-",
+    {label: "管理自定义分组…", run: openCustomGroupsDialog},
+  ];
+  return [{label: "移动到分组", children}];
+}
 function boardProjectMenu(event, card) {
   const key = boardProjectKey(card);
   if (!tk.picked.has(key)) {
@@ -1905,8 +2703,14 @@ function boardProjectMenu(event, card) {
   const folder = selected.length !== 1 ? [] : card.available ?
     [{label: "打开项目目录…", run: () => openProjectDialog(card)}, ...projectMenuItems(card), "-"] :
     card.missing ? [...relinkMenuItems(card), "-"] : [];
-  showContextMenu(event, [...folder, ...boardActionMenu(boardProjectActions(selected)),
-    "-", {label: "取消选择", run: clearPicked}]);
+  showContextMenu(event, [
+    ...folder,
+    ...boardActionMenu(boardProjectActions(selected)),
+    "-",
+    ...boardProjectGroupMenu(selected),
+    "-",
+    {label: "取消选择", run: clearPicked},
+  ]);
 }
 function planBoardProjects(cards, control, skipped = 0) {
   return action(control, async () => {
@@ -1916,28 +2720,134 @@ function planBoardProjects(cards, control, skipped = 0) {
   });
 }
 function boardActionLabel({label, count}) {
-  return label + "（" + count + "）";
+  return count === undefined ? label : label + "（" + count + "）";
 }
 function boardActionMenu(actions) {
-  return actions.map(item => ({
+  return actions.map(item => item === "-" ? "-" : ({
     label: boardActionLabel(item), dot: item.dot, primary: item.primary, icon: item.icon,
     danger: ["close", "deleteTodo"].includes(item.name), run: () => item.run(null),
   }));
 }
+function buildSingleTodoMenu(todo, {view, edit, run}) {
+  const done = todo.status === "done";
+  const todoEntry = {kind: "todo", item: todo};
+  const primaryPlan = !done && typeof buildSchemeADispatchItem === "function"
+    ? buildSchemeADispatchItem("planning", "转为任务并规划", [todoEntry], 0, {primary: true})
+    : null;
+  const tools = [
+    ...(view && view !== edit ? [{label: "展开", run: view}] : []),
+    ...(edit ? [{label: "编辑", run: edit}] : []),
+    {label: "移到其他项目…", run: () => openProjectTodoMove([todoEntry])},
+    {label: "复制信息", children: [
+      {label: "复制标题", run: () => copyBoardTitles([todoEntry], false)},
+      {label: "复制编号和标题", run: () => copyBoardTitles([todoEntry], true)},
+    ]},
+  ];
+  return [
+    ...(primaryPlan ? [primaryPlan, "-"] : []),
+    ...(!done ? [{label: "仅转为 Agent 任务", run: () => convertBoardItems([todoEntry], "task", null)}] : []),
+    {label: done ? "重新打开" : "标记完成", run: () => run.toggle(null)},
+    "-",
+    ...tools,
+    "-",
+    {label: "删除待办", danger: true, run: () => run.remove(null)},
+  ];
+}
 function showBoardBatchMenu(event, selected) {
   const finished = selected.filter(({kind, item}) => kind === "task" && item.status === "done");
+  const planEntries = resolveBatchPlanningEntries(selected);
+  const execEntries = resolveBatchExecutionEntries(selected);
+  const hasPromote = planEntries.some(canPromoteTodo);
+  const hasApprove = execEntries.some(isBatchApproval);
+  const hasApproved = execEntries.some(({item}) => columnOf(item) === "approved");
+
+  const primaryItems = [];
+  if (typeof buildSchemeADispatchItem === "function") {
+    if (planEntries.length) {
+      primaryItems.push(buildSchemeADispatchItem(
+        "planning",
+        `${hasPromote ? "转为任务并规划" : "规划任务"}（${planEntries.length}）`,
+        planEntries,
+        selected.length - planEntries.length,
+        {primary: true}
+      ));
+    }
+    if (execEntries.length) {
+      const execLabel = hasApprove ? "批准并执行" : hasApproved ? "执行任务" : "再次派发执行";
+      primaryItems.push(buildSchemeADispatchItem(
+        "execution",
+        `${execLabel}（${execEntries.length}）`,
+        execEntries,
+        selected.length - execEntries.length,
+        {approveFirst: hasApprove, primary: true}
+      ));
+    }
+  }
+
   const actions = boardBatchActions(selected, {includeStatus: true});
-  const convert = actions.filter(item => item.name === "promote" ||
-    (item.name === "plan" && selected.some(canPromoteTodo)));
-  showContextMenu(event, [
-    ...(finished.length ? [{label: "加入日历…", run: () =>
-      openCalendarRecords(finished.map(({item}) => calendarSourceKey(item, "task")), selected.length - finished.length)}] : []),
-    ...boardActionMenu(convert),
-    ...boardActionMenu(actions.filter(item => item.name !== "close" && !convert.includes(item))),
-    ...(actions.length ? ["-"] : []), ...boardTitleMenu(selected),
+  const mergedNames = new Set(["plan", "approveCopy", "execute", "repeat"]);
+  const dangerNames = new Set(["close", "deleteTodo"]);
+  const secondaryActions = actions
+    .filter(item => !mergedNames.has(item.name) && !dangerNames.has(item.name))
+    .map(item => item.name === "approve" && hasApprove ? {...item, label: "仅批准"} : item);
+  const dangerActions = actions.filter(item => dangerNames.has(item.name));
+
+  let calendarItem = finished.length ? {label: "加入日历…", run: () =>
+    openCalendarRecords(finished.map(({item}) => calendarSourceKey(item, "task")), selected.length - finished.length)} : null;
+
+  for (const name of ["accept", "reject"]) {
+    const reviewAction = secondaryActions.find(item => item.name === name);
+    if (reviewAction) {
+      primaryItems.push(...boardActionMenu([{...reviewAction, primary: true}]));
+      secondaryActions.splice(secondaryActions.indexOf(reviewAction), 1);
+    }
+  }
+
+  if (!primaryItems.length) {
+    const promoted = secondaryActions.find(item => item.primary);
+    if (promoted) {
+      primaryItems.push(...boardActionMenu([{...promoted, primary: true}]));
+      const idx = secondaryActions.indexOf(promoted);
+      if (idx >= 0) secondaryActions.splice(idx, 1);
+    } else if (calendarItem) {
+      primaryItems.push({...calendarItem, primary: true});
+      calendarItem = null;
+    }
+  }
+
+  const secondaryItems = [
+    ...(calendarItem ? [calendarItem] : []),
+    ...boardActionMenu(secondaryActions.map(item => ({...item, primary: false}))),
+  ];
+  const packTasks = selected.length >= 2 && selected.every(({kind, item}) =>
+    kind === "task" && !item.archived && item.project_id === selected[0].item.project_id)
+    ? selected.map(({item}) => item) : [];
+  const scheduledEntries = typeof taskActiveSchedule === "function"
+    ? selected.filter(({kind, item}) => kind === "task" && taskActiveSchedule(item)) : [];
+  const scheduledEditable = scheduledEntries.filter(({item}) =>
+    ["pending", "missed"].includes(taskActiveSchedule(item).status));
+  const scheduledPackageIds = [...new Set(scheduledEditable.map(({item}) => taskActiveSchedule(item).id))];
+  const tools = [
+    ...(packTasks.length >= 2 ? [{label: "打包为任务包…", run: () => {
+      const card = typeof taskPackCard === "function" ? taskPackCard(packTasks[0].project_id) : null;
+      if (card) openTaskPackDialog({card, tasks: packTasks});
+    }}] : []),
+    ...(scheduledEntries.length ? [
+      {label: "批量改期定时（" + scheduledPackageIds.length + " 个定时包）…", disabled: !scheduledPackageIds.length,
+        run: () => openScheduleReschedule({ids: scheduledPackageIds, title: "批量改期定时"})},
+      {label: "批量取消所选任务的定时（" + scheduledEditable.length + "）", disabled: !scheduledEditable.length,
+        run: () => cancelScheduledTasks(scheduledEntries)},
+      {label: "管理定时任务…", run: () => showDispatchSchedules()},
+    ] : []),
+    ...boardTitleMenu(selected),
     {label: "取消选择", run: clearPicked},
-    ...boardActionMenu(actions.filter(item => item.name === "close")),
-  ]);
+  ];
+  const dangers = boardActionMenu(dangerActions);
+
+  const groups = [primaryItems, secondaryItems, tools, dangers]
+    .map(items => items.filter(item => !item.disabled))
+    .filter(items => items.length);
+  showContextMenu(event, groups.flatMap((items, index) => index ? ["-", ...items] : items));
 }
 function paintBoardProjectBatch(toolbar, cards) {
   toolbar.replaceChildren(el("span", {"aria-live": "polite"}, "已选 " + cards.length + " 个项目"),
@@ -2162,8 +3072,10 @@ function renderBoardControls() {
   const execution = boardExecutionChoice(selected.map(item => ({kind: "task", item})));
   const approved = execution.tasks.length;
   $("board-plan").textContent = "复制选中的规划提示词（" + todo + "）";
+  $("board-plan").hidden = !todo;
   $("board-plan").disabled = !todo;
   $("board-execute").textContent = (execution.label !== "复制执行提示词" ? execution.label : "复制选中的执行提示词") + "（" + approved + "）";
+  $("board-execute").hidden = !approved;
   $("board-execute").disabled = !approved;
   $("board-plan").title = $("board-plan").disabled ? "选中项中没有待规划任务或未完成待办" : "";
   $("board-execute").title = $("board-execute").disabled ? "没有相应的待执行任务" : "";
@@ -2275,6 +3187,161 @@ async function rescanProjects() {
     button("去项目管理", () => document.querySelector('.nav[data-view="projects"]').click(), "toast-action")), 10000);
 }
 
+let openApplePopup = null;
+function closeApplePopup(returnFocus = false) {
+  if (!openApplePopup) return;
+  const {trigger, menu} = openApplePopup;
+  openApplePopup = null;
+  trigger.setAttribute("aria-expanded", "false");
+  trigger.removeAttribute("aria-controls");
+  trigger.closest(".apple-popup-field")?.classList.remove("is-open");
+  menu.remove();
+  if (returnFocus) trigger.focus({preventScroll: true});
+}
+function positionApplePopup() {
+  if (!openApplePopup) return;
+  const {trigger, menu} = openApplePopup;
+  if (!trigger.isConnected) return closeApplePopup();
+  const anchor = trigger.getBoundingClientRect();
+  const margin = 8;
+  menu.style.minWidth = Math.max(128, Math.round(anchor.width)) + "px";
+  const below = innerHeight - anchor.bottom - margin;
+  const above = anchor.top - margin;
+  const flip = below < menu.scrollHeight + 6 && above > below;
+  menu.style.maxHeight = Math.max(48, Math.min(320, flip ? above : below)) + "px";
+  const left = Math.max(margin, Math.min(anchor.left, innerWidth - menu.offsetWidth - margin));
+  const top = Math.max(margin, Math.min(
+    flip ? anchor.top - menu.offsetHeight - 4 : anchor.bottom + 4,
+    innerHeight - menu.offsetHeight - margin,
+  ));
+  menu.style.left = Math.round(left) + "px";
+  menu.style.top = Math.round(top) + "px";
+}
+document.addEventListener("pointerdown", event => {
+  if (openApplePopup && !openApplePopup.menu.contains(event.target) && !openApplePopup.trigger.contains(event.target)) {
+    closeApplePopup();
+  }
+}, true);
+document.addEventListener("focusin", event => {
+  if (openApplePopup && !openApplePopup.menu.contains(event.target) && event.target !== openApplePopup.trigger) {
+    closeApplePopup();
+  }
+});
+addEventListener("resize", positionApplePopup);
+addEventListener("scroll", event => {
+  if (openApplePopup && !openApplePopup.menu.contains(event.target)) positionApplePopup();
+}, true);
+
+function applePopupSelect(label, choices, value, onChange, {ariaLabel = label, disabled = false} = {}) {
+  let current = value;
+  const textOf = val => choices.find(([k]) => k === val)?.[1] ?? val;
+  const svgNS = "http://www.w3.org/2000/svg";
+  const chevron = document.createElementNS(svgNS, "svg");
+  chevron.setAttribute("viewBox", "0 0 12 16");
+  chevron.setAttribute("width", "10");
+  chevron.setAttribute("height", "12");
+  chevron.setAttribute("fill", "none");
+  chevron.setAttribute("stroke", "currentColor");
+  chevron.setAttribute("stroke-width", "1.6");
+  chevron.setAttribute("stroke-linecap", "round");
+  chevron.setAttribute("stroke-linejoin", "round");
+  chevron.setAttribute("class", "apple-popup-chevron");
+  chevron.setAttribute("aria-hidden", "true");
+  for (const d of ["M3 6l3-3 3 3", "M3 10l3 3 3-3"]) {
+    const p = document.createElementNS(svgNS, "path");
+    p.setAttribute("d", d);
+    chevron.append(p);
+  }
+  const valueEl = el("span", {class: "apple-popup-value"}, textOf(current));
+  const trigger = el("button", {
+    type: "button",
+    class: "apple-popup-field" + (disabled ? " is-disabled" : ""),
+    "aria-haspopup": "listbox",
+    "aria-expanded": "false",
+    "aria-label": ariaLabel + "：" + textOf(current),
+    disabled: Boolean(disabled),
+  },
+  el("span", {class: "apple-popup-label"}, label),
+  valueEl,
+  chevron);
+
+  const showMenu = () => {
+    if (disabled) return;
+    if (openApplePopup?.trigger === trigger) return closeApplePopup(true);
+    closeApplePopup();
+    const menuId = "apple-popup-menu-" + Math.random().toString(36).slice(2, 8);
+    const menu = el("div", {
+      id: menuId,
+      class: "apple-popup-menu",
+      role: "listbox",
+      "aria-label": ariaLabel,
+    });
+    const options = choices.map(([optValue, optLabel]) => {
+      const selected = optValue === current;
+      const opt = el("button", {
+        type: "button",
+        role: "option",
+        tabindex: "-1",
+        class: "apple-popup-option" + (selected ? " is-selected" : ""),
+        "aria-selected": String(selected),
+        onclick: async () => {
+          closeApplePopup(true);
+          if (optValue === current) return;
+          const prev = current;
+          current = optValue;
+          valueEl.textContent = optLabel;
+          trigger.setAttribute("aria-label", ariaLabel + "：" + optLabel);
+          const kept = await onChange(optValue);
+          if (kept === false) {
+            current = prev;
+            valueEl.textContent = textOf(prev);
+            trigger.setAttribute("aria-label", ariaLabel + "：" + textOf(prev));
+          }
+        },
+      },
+      el("span", {class: "apple-popup-check", "aria-hidden": "true"}, selected ? "✓" : ""),
+      el("span", {class: "apple-popup-opt-label"}, optLabel));
+      return opt;
+    });
+    menu.append(...options);
+    menu.addEventListener("keydown", event => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        closeApplePopup(true);
+      } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        const from = options.indexOf(document.activeElement);
+        const to = event.key === "ArrowDown"
+          ? (from < 0 ? 0 : (from + 1) % options.length)
+          : (from < 0 ? options.length - 1 : (from - 1 + options.length) % options.length);
+        options[to]?.focus();
+      } else if (event.key === "Home") {
+        event.preventDefault();
+        options[0]?.focus();
+      } else if (event.key === "End") {
+        event.preventDefault();
+        options[options.length - 1]?.focus();
+      }
+    });
+    openApplePopup = {trigger, menu};
+    trigger.setAttribute("aria-controls", menuId);
+    trigger.setAttribute("aria-expanded", "true");
+    trigger.classList.add("is-open");
+    document.body.append(menu);
+    positionApplePopup();
+    (options.find(opt => opt.getAttribute("aria-selected") === "true") || options[0])?.focus();
+  };
+  trigger.addEventListener("click", showMenu);
+  trigger.addEventListener("keydown", event => {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === " " || event.key === "Enter") {
+      event.preventDefault();
+      showMenu();
+    }
+  });
+  return trigger;
+}
+
 function renderBoard() {
   const focusedKey = document.activeElement?.closest(".board-choice")?.parentElement.dataset.key;
   renderBoardControls();
@@ -2293,40 +3360,94 @@ function renderBoard() {
   const cards = orderedCards(available.filter(card => byStatus || !wb.hideEmptyBoardProjects || items.get(card.id).matched), layout);
   $("view-summary").textContent = wb.board ? "显示 " + cards.length + " 个项目" : "正在读取项目进度…";
   const groups = byStatus ? crossProjectGroups(cards, items) :
+    byScheduled ? crossProjectScheduledGroups(cards, items) :
+    grouping === "custom" ? boardCustomGroups(cards, layout) :
     grouping === "source" ? boardGroups(cards, layout) : [{key: "", cards}];
-  const collapseKeys = byStatus ? groups.map(group => group.key) :
+  const collapseKeys = crossGroup ? groups.map(group => group.key) :
+    grouping === "custom" ? groups.map(group => group.key) :
     grouping === "source" ? groups.map(sourceCollapseKey) : [];
   const collapseAll = collapseKeys.some(key => !projectGroupIsCollapsed(grouping, key));
-  const taskSort = segmentedFilter([["status", "按状态"], ["manual", "手动"]], boardTaskSort,
-    "任务排序", async value => {
-      if (value === boardTaskSort || !await leaveEditor()) return;
+  const projectSortControl = applePopupSelect("项目排序", [["auto", "自动"], ["manual", "手动"]],
+    layout.sort, value => saveLayout({sort: value}), {ariaLabel: "项目排序"});
+  const taskSortControl = applePopupSelect("任务排序",
+    [["status", "按状态"], ["scheduled", "按定时时间"], ["manual", "手动"]],
+    boardTaskSort, async value => {
+      if (value === boardTaskSort) return true;
+      if (!await leaveEditor()) return false;
       setBoardTaskSort(value);
       renderBoard();
-    });
-  if (byStatus) {
-    for (const option of taskSort.querySelectorAll("button")) option.disabled = true;
-  }
-  const bar = el("div", {class: "board-layout-bar"},
-    el("span", {class: "layout-label"}, "项目排序"),
-    segmentedFilter([["auto", "自动"], ["manual", "手动"]], layout.sort, "项目排序", value => saveLayout({sort: value})),
-    el("span", {class: "layout-label"}, "任务排序"),
-    taskSort,
-    el("span", {class: "layout-label"}, "分组"),
-    segmentedFilter([["none", "不分组"], ["source", "按来源目录"], ["status", "按任务状态"]], grouping, "项目分组", async value => {
-      if (!await leaveEditor()) return;
+      return true;
+    }, {ariaLabel: "任务排序", disabled: byStatus});
+  const groupingControl = applePopupSelect("分组",
+    [["none", "不分组"], ["source", "按来源目录"], ["custom", "自定义分组"], ["status", "按任务状态"], ["scheduled", "定时任务"]],
+    grouping, async value => {
+      if (!await leaveEditor()) return false;
       boardGroupsPreference.grouping = value;
       writeStored("wb-board-grouping", value);
       clearPicked();
       renderBoard();
-    }),
-    collapseKeys.length ? button(collapseAll ? "折叠全部分组" : "展开全部分组",
-      () => setProjectGroupsCollapsed(grouping, collapseKeys, collapseAll), "outline") : null,
-    el("span", {class: "wb-hint layout-hint"}, layout.sort === "manual" ?
-      "拖动项目名左侧的 ⋮⋮ 调整顺序" : "按阻塞、进行中、最近活动排序；拖动 ⋮⋮ 即切换为手动排序",
-      grouping !== "none" ? "；拖动分组标题的 ⋮⋮ 调整分组顺序" : ""),
-    calendarSuggestButton("board-calendar-suggest"));
+      return true;
+    }, {ariaLabel: "项目分组"});
+  const allGroupsCollapsed = collapseKeys.length > 0 && collapseKeys.every(key => projectGroupIsCollapsed(grouping, key));
+  const anyGroupsCollapsed = collapseKeys.some(key => projectGroupIsCollapsed(grouping, key));
+  const visibleIds = cards.map(card => card.id);
+  const allProjectsCollapsed = !crossGroup && visibleIds.length > 0 && visibleIds.every(id => boardCollapsedProjects.has(id));
+  const anyProjectsCollapsed = !crossGroup && visibleIds.some(id => boardCollapsedProjects.has(id));
+  const foldChoices = crossGroup
+    ? [["expand_all", "展开全部分组"], ["collapse_groups", "折叠全部分组"]]
+    : grouping === "none"
+      ? [["expand_all", "全部展开"], ["collapse_projects", "折叠全部项目"]]
+      : [["expand_all", "全部展开"], ["collapse_projects", "折叠全部项目"], ["collapse_groups", "折叠全部分组"]];
+  const foldState = allGroupsCollapsed
+    ? "collapse_groups"
+    : allProjectsCollapsed
+      ? "collapse_projects"
+      : (!anyGroupsCollapsed && !anyProjectsCollapsed)
+        ? "expand_all"
+        : "partial";
+  const foldChoicesWithLabel = foldState === "partial"
+    ? [["partial", "部分折叠"], ...foldChoices]
+    : foldChoices;
+  const foldControl = applePopupSelect("折叠", foldChoicesWithLabel, foldState, value => {
+    if (value === "partial") return false;
+    if (value === "expand_all") {
+      if (collapseKeys.length) setProjectGroupsCollapsed(grouping, collapseKeys, false);
+      if (!crossGroup) setAllProjectsCollapsed(visibleIds, false);
+    } else if (value === "collapse_projects") {
+      if (!crossGroup) {
+        if (collapseKeys.length) setProjectGroupsCollapsed(grouping, collapseKeys, false);
+        setAllProjectsCollapsed(visibleIds, true);
+      }
+    } else if (value === "collapse_groups") {
+      if (collapseKeys.length) setProjectGroupsCollapsed(grouping, collapseKeys, true);
+    }
+    renderBoard();
+    return true;
+  }, {ariaLabel: "折叠选项"});
+  const sortHint = layout.sort === "manual"
+    ? "拖动项目名左侧的 ⋮⋮ 调整顺序；拖动 ⋮⋮ 即切换为手动排序"
+    : "按阻塞、进行中、最近活动排序；拖动项目名左侧的 ⋮⋮ 即切换为手动排序";
+  projectSortControl.title = sortHint;
+  taskSortControl.title = "切换任务排序方式";
+  const groupHint = grouping !== "none" ? "；拖动分组标题的 ⋮⋮ 调整分组顺序" : "";
+  groupingControl.title = "选择分组方式" + groupHint;
+  foldControl.title = "批量折叠或展开项目与分组" + groupHint;
+  const layoutHost = $("board-layout-controls");
+  const layoutNodes = [
+    projectSortControl,
+    taskSortControl,
+    groupingControl,
+    ...(grouping === "custom" ? [button("管理分组", openCustomGroupsDialog, "outline")] : []),
+    foldControl,
+  ];
+  if (layoutHost) layoutHost.replaceChildren(...layoutNodes);
+  const actionHost = $("board-controls");
+  if (actionHost) {
+    actionHost.querySelector("#board-calendar-suggest")?.remove();
+    actionHost.prepend(calendarSuggestButton("board-calendar-suggest"));
+  }
   const banner = discoveryBanner();
-  const top = banner ? [banner, bar] : [bar];
+  const top = banner ? [banner] : [];
   const emptyTaskFilter = wb.boardTaskFilter === "none" ? emptyLine("未选择任何任务状态，勾选要显示的项") : null;
   const guide = noSourcesGuide();
   if (guide && !cards.length && wb.boardProjectFilter !== "none" && !emptyTaskFilter) {
@@ -2357,31 +3478,61 @@ function renderBoard() {
     return;
   }
   $("board-view").replaceChildren(...top, ...[emptyTaskFilter].filter(Boolean), ...groups.map(group => {
-    const key = sourceCollapseKey(group);
-    const collapsed = grouping === "source" && projectGroupIsCollapsed("source", key);
+    const isCustom = grouping === "custom";
+    const key = isCustom ? group.key : sourceCollapseKey(group);
+    const collapsed = (grouping === "source" || isCustom) && projectGroupIsCollapsed(grouping, key);
     const list = collapsed ? null : el("div", {class: "board-list", "data-group": group.key});
     list?.append(...group.cards.map(card => {
       const node = projectCard(card, items.get(card.id));
       bindProjectDrag(node, card, list, cards);
       return node;
     }));
-    if (grouping !== "source") return list;
-    const toggle = () => setProjectGroupsCollapsed("source", [key], !collapsed);
-    const section = el("section", {class: "board-group"},
-      el("h3", {class: "board-group-title", oncontextmenu: event => showContextMenu(event, [
+    if (grouping !== "source" && !isCustom) return list;
+    const groupColor = isCustom ? group.color : getSourceGroupColor(group);
+    const toggle = () => setProjectGroupsCollapsed(grouping, [key], !collapsed);
+    const section = el("section", {class: "board-group has-group-color"},
+      el("h3", {class: "board-group-title", oncontextmenu: event => showContextMenu(event, isCustom ? [
+        ...(group.id ? [{label: "勾选项目…", run: () => openGroupProjectsDialog(group, cards)}] : []),
+        {label: "管理自定义分组…", run: openCustomGroupsDialog},
+        ...groupCollapseMenu("custom", collapseKeys),
+      ] : [
+        ...(group.path ? [{label: "新建子项目…", run: () => openCreateSubprojectDialog(group.path, group.label)}] : []),
         ...groupCollapseMenu("source", collapseKeys),
         ...(!group.path || group === groups[0] ? [] : [{label: "上移这一组", run: () => moveGroup(groups, group, -1)}]),
         ...(!group.path || group === groups.at(-1) ? [] : [{label: "下移这一组", run: () => moveGroup(groups, group, 1)}]),
         ...(layout.group_order?.length ? [{label: "恢复默认分组顺序", run: () => saveLayout({group_order: []})}] : []),
       ])},
-        group.path ? projectGroupHandle() : null,
+        !isCustom && group.path ? projectGroupHandle() : null,
         button(collapsed ? "▸" : "▾", toggle, "board-item-group-toggle",
           {"aria-expanded": String(!collapsed), "aria-label": (collapsed ? "展开 " : "折叠 ") + group.label}),
+        el("span", {class: "board-group-swatch", "aria-hidden": "true"}),
         el("span", {class: "board-group-label"}, group.label),
-        el("span", {class: "board-group-path"}, group.path),
+        !isCustom ? el("span", {class: "board-group-path"}, group.path) : null,
         el("span", {class: "board-group-count"}, group.cards.length + " 个")), list);
-    if (group.path) bindGroupDrag(section, group, groups, entry => entry.path,
+    section.style.setProperty("--group-color", groupColor);
+    if (!isCustom && group.path) bindGroupDrag(section, group, groups, entry => entry.path,
       paths => saveLayout({group_order: groupOrderWith(paths)}));
+    if (isCustom) {
+      section.addEventListener("dragover", event => {
+        if (wb.dragging?.ids?.length || event.dataTransfer?.types?.includes("text/plain") || document.querySelector(".project-card.dragging")) {
+          event.preventDefault();
+          section.classList.add("is-drop-group");
+        }
+      });
+      section.addEventListener("dragleave", event => {
+        if (!section.contains(event.relatedTarget)) section.classList.remove("is-drop-group");
+      });
+      section.addEventListener("drop", event => {
+        section.classList.remove("is-drop-group");
+        const dragIds = wb.dragging?.ids?.length
+          ? wb.dragging.ids
+          : [document.querySelector(".project-card.dragging")?.dataset?.projectId ||
+            event.dataTransfer?.getData("text/plain")?.replace(/^project:/, "")].filter(Boolean);
+        if (!dragIds.length) return;
+        event.preventDefault();
+        assignProjectCustomGroup(dragIds, group.id);
+      });
+    }
     return section;
   }));
   finishProjectSelectionRender(focusedKey);
@@ -2486,12 +3637,35 @@ function bindGroupDrag(section, group, groups, groupKey, saveOrder) {
 // Drag a project by its ⋮⋮ handle; dropping it on another project of the same group places it
 // above or below that project and switches the board to manual order.
 function bindProjectDrag(node, card, list, ordered) {
+  const acceptsTransfer = () => taskDrag?.sourceId && taskDrag.sourceId !== card.id && card.available;
+  node.addEventListener("dragover", event => {
+    if (!acceptsTransfer()) {
+      if (taskDrag?.sourceId === card.id) clearTransferMarker();
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+    markTaskTransfer(node, null, false);
+  });
+  node.addEventListener("dragleave", event => {
+    if (!node.contains(event.relatedTarget)) clearTransferMarker();
+  });
+  node.addEventListener("drop", event => {
+    if (!acceptsTransfer()) return;
+    event.preventDefault();
+    event.stopPropagation();
+    transferDraggedTasks(card.id);
+  });
   const handle = node.querySelector(".drag-handle");
   node.dataset.path = card.path;
+  node.dataset.projectId = card.id;
   handle.addEventListener("dragstart", event => {
-    wb.dragging = {path: card.path, list};
+    const key = boardProjectKey(card);
+    const pickedIds = tk.picked.has(key) ? selectedBoardProjects().map(c => c.id) : [card.id];
+    wb.dragging = {id: card.id, ids: pickedIds.length ? pickedIds : [card.id], path: card.path, list};
     event.dataTransfer.effectAllowed = "move";
-    event.dataTransfer.setData("text/plain", card.name);
+    event.dataTransfer.setData("text/plain", "project:" + card.id);
     event.dataTransfer.setDragImage(node, 24, 18);
     startDragScroll(handle, '.project-card:is(.drop-before, .drop-after)');
     requestAnimationFrame(() => node.classList.add("dragging"));
@@ -2499,7 +3673,9 @@ function bindProjectDrag(node, card, list, ordered) {
   handle.addEventListener("dragend", () => {
     wb.dragging = null;
     node.classList.remove("dragging");
-    document.querySelectorAll(".drop-before, .drop-after").forEach(entry => entry.classList.remove("drop-before", "drop-after"));
+    document.querySelectorAll(".drop-before, .drop-after, .is-drop-group").forEach(entry => {
+      entry.classList.remove("drop-before", "drop-after", "is-drop-group");
+    });
   });
   node.addEventListener("dragover", event => {
     if (!wb.dragging?.list || wb.dragging.list !== list || wb.dragging.path === card.path) return;
@@ -2533,6 +3709,11 @@ async function switchView(name) {
   if (name !== view) closeMultiFilter();
   if ((view === "board" || view === "home") && name !== view) {
     clearPicked();
+  }
+  if (view === "board" && name !== view) {
+    closeApplePopup();
+    $("board-layout-controls")?.replaceChildren();
+    $("board-calendar-suggest")?.remove();
   }
   if ((view === "home" || view === "todo") && name !== view) clearTodoSelection();
   if (view === "projects" && name !== "projects") {

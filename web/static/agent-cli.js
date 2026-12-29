@@ -133,7 +133,7 @@ function agentCLIPhase(stage, label) {
   const add = el("select", {"aria-label": label + "新增 Agent"},
     el("option", {value: ""}, config[stage].agent ? "新增备选…" : "选择默认 Agent…"),
     ...available.map(agent => el("option", {value: agent.id}, agent.name)));
-  add.disabled = !available.length;
+  add.hidden = !available.length;
   add.addEventListener("change", () => {
     if (!add.value) return;
     const choice = {agent: add.value, model: "", effort: ""};

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import uuid
 import os
 import re
 import shlex
@@ -20,11 +21,11 @@ from html import unescape
 from pathlib import Path
 
 from core.models import CHINA
-from .folder import (format_todos, read_note, read_schedule, read_todos,
-                     write_note, write_schedule, write_todos)
+from .folder import (format_todos, read_note, read_schedule, read_task_packs, read_todos,
+                     write_note, write_schedule, write_task_packs, write_todos)
 from .progress import headline, read_progress, read_text
 from .logs import logger
-from .tasks import list_tasks, project_agent_lock
+from .tasks import list_tasks, project_agent_lock, task_dir, dependency_ids, with_dependencies
 
 # No built-in folders: each user adds their own from 「来源目录」 (saved as project_sources in config.json).
 DEFAULT_SOURCES = []
@@ -32,12 +33,80 @@ STATES = {"active": "活动", "dormant": "休眠", "archived": "存档"}
 # Built-in states keep their meaning (活动 drives 今天 and the board default, new folders start as
 # 休眠, 存档 is left out of Agent tasks); they can be renamed and recoloured but not removed.
 DEFAULT_STATES = [
-    {"key": "active", "label": "活动", "color": "#22c55e", "builtin": True},
-    {"key": "dormant", "label": "休眠", "color": "#9ca3af", "builtin": True},
-    {"key": "archived", "label": "存档", "color": "#6366f1", "builtin": True},
+    {"key": "active", "label": "活动", "color": "#34c759", "builtin": True},
+    {"key": "dormant", "label": "休眠", "color": "#8e8e93", "builtin": True},
+    {"key": "archived", "label": "存档", "color": "#5856d6", "builtin": True},
 ]
 STATE_KEY = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 STATE_COLOR = re.compile(r"^#[0-9a-fA-F]{6}$")
+TASK_COLOR_KEYS = ("todo", "planning", "draft", "approved", "queued", "in-progress",
+                   "blocked", "review", "done", "closed", "archived", "project-todo")
+DEFAULT_STATUS_PRESET = "apple-soft"
+# Built-in status colour presets. Applying one only recolours the three built-in project states
+# and the task statuses; user-defined project states keep their own colours, names and order.
+STATUS_PRESETS = [
+    {
+        "id": "classic",
+        "name": "经典默认",
+        "description": "工作台沿用至今的默认配色，蓝紫流畅、绿色终态，可随时一键切回。",
+        "project_states": {"active": "#22c55e", "dormant": "#9ca3af", "archived": "#6366f1"},
+        "task_statuses": {
+            "todo": "#7c93b0", "planning": "#6366f1", "draft": "#f59e0b", "approved": "#0a84ff",
+            "queued": "#14b8a6", "in-progress": "#0ea5e9", "blocked": "#b45309", "review": "#a855f7",
+            "done": "#22c55e", "closed": "#a1a1aa", "archived": "#6366f1", "project-todo": "#b08968",
+        },
+    },
+    {
+        "id": "apple-soft",
+        "name": "苹果柔和",
+        "description": "贴合 Apple 系统色系，饱和度克制、低视觉疲劳，相邻流转状态色相清晰分开。",
+        "project_states": {"active": "#34c759", "dormant": "#8e8e93", "archived": "#5856d6"},
+        "task_statuses": {
+            "todo": "#8e8e93", "planning": "#6366f1", "draft": "#e8922f", "approved": "#3b82f6",
+            "queued": "#00b3a4", "in-progress": "#007aff", "blocked": "#c97a16", "review": "#9b6bcc",
+            "done": "#34c759", "closed": "#aeaeb2", "archived": "#6b7280", "project-todo": "#a2845e",
+        },
+    },
+    {
+        "id": "semantic-vivid",
+        "name": "语义高亮",
+        "description": "强化阻塞、待确认、待审核等人工处理状态，压低终态与休眠态存在感，适合大看板快速扫视。",
+        "project_states": {"active": "#16a34a", "dormant": "#94a3b8", "archived": "#64748b"},
+        "task_statuses": {
+            "todo": "#94a3b8", "planning": "#7c3aed", "draft": "#f97316", "approved": "#2563eb",
+            "queued": "#64748b", "in-progress": "#06b6d4", "blocked": "#b45309", "review": "#a855f7",
+            "done": "#6bbf8a", "closed": "#a8a29e", "archived": "#7c8797", "project-todo": "#a16207",
+        },
+    },
+    {
+        "id": "muted-morandi",
+        "name": "莫兰迪舒缓",
+        "description": "温润低饱和的莫兰迪色盘，浅底徽章文字依然清晰，适合长时间专注办公。",
+        "project_states": {"active": "#7da98a", "dormant": "#b3aca4", "archived": "#918ca8"},
+        "task_statuses": {
+            "todo": "#98a2a8", "planning": "#9388b6", "draft": "#c6956e", "approved": "#7f93c4",
+            "queued": "#9db38f", "in-progress": "#4f8a9c", "blocked": "#b07a3f", "review": "#a97fb8",
+            "done": "#6f9e7f", "closed": "#aaa59e", "archived": "#8b8783", "project-todo": "#a98b72",
+        },
+    },
+    {
+        "id": "warm-cool",
+        "name": "冷暖分流",
+        "description": "冷色表达 AI 规划与执行流水线，暖色标示人工决策与介入点，绿与中性灰表达终态与归档。",
+        "project_states": {"active": "#22c55e", "dormant": "#9ca3af", "archived": "#64748b"},
+        "task_statuses": {
+            "todo": "#8b9cb5", "planning": "#7c3aed", "draft": "#f59e0b", "approved": "#2563eb",
+            "queued": "#0891b2", "in-progress": "#10a37f", "blocked": "#b45309", "review": "#a855f7",
+            "done": "#34c759", "closed": "#9ca3af", "archived": "#6b7280", "project-todo": "#a08a70",
+        },
+    },
+]
+STATUS_PRESETS_BY_ID = {preset["id"]: preset for preset in STATUS_PRESETS}
+# Red/rose values kept by older presets for review/blocked; saved overrides are smoothed on read.
+LEGACY_RED_STATUS_COLORS = {
+    "review": {"#e8608f", "#d946ef", "#ec4899", "#e11d48", "#f43f5e"},
+    "blocked": {"#ff3b30", "#ef4444", "#dc2626", "#bf6360"},
+}
 TODO_STATES = ("open", "done")
 AGENT_ROLES = {"planner": "规划者", "executor": "执行者"}
 AGENT_TOOLS = {"codex": "Codex", "claude": "Claude", "other": "其他"}
@@ -68,7 +137,11 @@ CREATE TABLE IF NOT EXISTS agents (
 """
 GIT_TIMEOUT = 8
 LAYOUT_SORTS = ("auto", "manual")
-LAYOUT_GROUPS = ("none", "source")
+LAYOUT_GROUPS = ("none", "source", "custom")
+SOURCE_COLOR_PALETTE = (
+    "#4f83f1", "#34a875", "#e08b2e", "#9368d8",
+    "#2d9eb0", "#6c8c6e", "#78859b", "#c59824",
+)
 BAD_NAME_CHARS = set('<>:"/\\|?*')
 NAME_PREFIX = re.compile(r"^(\d{4,8})(?=[_\-\s.])")
 # Auto relink pairs only a candidate with at least this score that leads the runner-up by RELINK_LEAD.
@@ -154,8 +227,14 @@ def sources_from(raw):
         for entry in raw
     ):
         raise ValueError("project_sources 必须是含 path 的对象数组")
-    return [{"path": entry["path"], "label": entry.get("label") or Path(entry["path"]).name or entry["path"]}
-            for entry in raw]
+    result = []
+    for entry in raw:
+        item = {"path": entry["path"], "label": entry.get("label") or Path(entry["path"]).name or entry["path"]}
+        color = _clean_source_color(entry.get("color"))
+        if color:
+            item["color"] = color
+        result.append(item)
+    return result
 
 
 class Registry:
@@ -213,8 +292,12 @@ class Registry:
     def _ordered_tasks(self, project, rank):
         tasks = sorted(list_tasks(project), key=lambda task: (rank.get(task["id"], float("inf")), task["id"]))
         pending = {task["id"]: task for task in tasks}
-        remaining = {task["id"]: {dep["id"] for dep in task["dependencies"] if dep["id"] in pending}
-                     for task in tasks}
+        remaining = {
+            task["id"]: {dep for dep in task.get(
+                "waiting_on", [dep["id"] for dep in task["dependencies"] if not dep.get("satisfied")]
+            ) if dep in pending}
+            for task in tasks
+        }
         result = []
         while pending:
             identifier = next((key for key in pending if not remaining[key]), None)
@@ -244,12 +327,142 @@ class Registry:
             self._save_task_order(db, project["id"], ids, by_id)
         return [by_id[identifier] for identifier in ids]
 
+    def transfer_tasks(self, source, target, identifiers, anchor, after, transform):
+        """Move a whole selection, rolling back files if any write or database commit fails."""
+        if source["id"] == target["id"]:
+            raise ValueError("源项目与目标项目相同，请在项目内排序")
+        created, removed, metadata = [], [], []
+        copies = {}
+        with self.files:
+            try:
+                with self.transaction() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    origin = self._ordered_tasks(source, self._task_order(db, source["id"]))
+                    destination = self._ordered_tasks(target, self._task_order(db, target["id"]))
+                    moving = set(identifiers)
+                    selected = [task for task in origin if task["id"] in moving]
+                    remaining = [task for task in origin if task["id"] not in moving]
+                    dest_ids = {task["id"] for task in destination}
+                    if not moving:
+                        raise ValueError("请选择至少一项任务后重试")
+                    if len(selected) != len(moving):
+                        raise ValueError(f"源任务已变化，找不到 {', '.join(sorted(moving - {task['id'] for task in selected}))}，请刷新后重试")
+                    for task in selected:
+                        reason = (
+                            "已归档" if task["archived"] else
+                            "正在规划或执行，或已派发" if task["status"] in {"planning", "queued", "in-progress"} else
+                            "含 Git 审核交付记录" if task["status"] == "review" and task.get("review_delivery") else ""
+                        )
+                        if reason:
+                            raise ValueError(f"任务 {task['id']} {reason}，请先处理后重试")
+                    folder = task_dir(target["path"])
+                    if not Path(target["path"]).is_dir() or target["missing"]:
+                        raise ValueError(f"目标项目 {target['path']} 不可用，请恢复目录后重试")
+                    used = dest_ids | {path.stem for location in (folder, folder / ".trash")
+                                       for path in location.glob("T*.md")}
+                    reserved = used | {task['id'] for task in origin} | {dep for task in destination for dep in dependency_ids(task['depends'])}
+                    mapping = {}
+                    for task in selected:
+                        key = task["id"]
+                        new_id = key
+                        if key in used:
+                            prefix = key.rsplit("-", 1)[0]
+                            number = 1
+                            while f"{prefix}-{number:02d}" in reserved:
+                                number += 1
+                            if number > 999:
+                                raise ValueError(f"任务 {key} 当日编号已用尽")
+                            new_id = f"{prefix}-{number:02d}"
+                            reserved.add(new_id)
+                        mapping[key] = new_id
+                    def remap_depends(value):
+                        return re.sub(r"[^,，、\s]+", lambda match: mapping.get(match[0], match[0]), value)
+                    for task in origin:
+                        deps = set(dependency_ids(task["depends"]))
+                        if (task["id"] in moving and deps - moving) or (task["id"] not in moving and deps & moving):
+                            raise ValueError(f"任务 {task['id']} 与 {', '.join(sorted(deps))} 存在跨项目依赖，请将相关任务一起移动")
+                    for task in destination:
+                        if set(dependency_ids(task["depends"])) & (moving - dest_ids):
+                            raise ValueError(f"目标任务 {task['id']} 的依赖将发生变化，请先处理依赖")
+                    if anchor is not None and anchor not in dest_ids:
+                        raise ValueError(f"目标任务 {anchor} 已变化，请刷新后重试")
+                    index = len(destination) if anchor is None else next(
+                        i for i, task in enumerate(destination) if task["id"] == anchor) + int(after)
+                    destination[index:index] = [
+                        {**task, "id": mapping[task["id"]], "depends": remap_depends(task["depends"])}
+                        for task in selected
+                    ]
+                    for project, tasks in ((source, remaining), (target, destination)):
+                        by_id = {task["id"]: task for task in tasks}
+                        by_id = {key: with_dependencies(task, by_id) for key, task in by_id.items()}
+                        self._save_task_order(db, project["id"], list(by_id), by_id)
+                    db.executemany("DELETE FROM task_order WHERE project_id=? AND task_id=?",
+                                   [(source["id"], key) for key in moving])
+                    db.executemany("UPDATE OR IGNORE task_display_order SET project_id=?, task_id=? WHERE project_id=? AND task_id=?",
+                                   [(target["id"], mapping[key], source["id"], key) for key in moving])
+                    db.executemany("DELETE FROM task_display_order WHERE project_id=? AND task_id=?",
+                                   [(source["id"], key) for key in moving])
+                    source_packs = read_task_packs(source["path"], {task["id"] for task in origin})
+                    dest_packs = read_task_packs(target["path"], dest_ids)
+                    transferred = [pack for pack in source_packs if moving & set(pack["tasks"])]
+                    if any(set(pack["tasks"]) - moving for pack in transferred):
+                        raise ValueError("任务包成员必须一起移动：" + "、".join(key for pack in transferred for key in pack["tasks"] if key not in moving))
+                    if transferred:
+                        for pack in transferred:
+                            used = {entry["id"] for entry in dest_packs}
+                            if pack["id"] in used:
+                                pack = {**pack, "id": uuid.uuid4().hex}
+                            dest_packs.append({**pack, "tasks": [mapping[key] for key in pack["tasks"]]})
+                        for project, packs, tasks in (
+                            (source, [pack for pack in source_packs if not moving & set(pack["tasks"])], remaining),
+                            (target, dest_packs, destination),
+                        ):
+                            path = Path(project["path"]) / ".workbench" / "project.json"
+                            metadata.append((path, path.read_bytes() if path.exists() else None))
+                            write_task_packs(project["path"], packs, {task["id"] for task in tasks if not task["archived"]})
+                    folder.mkdir(parents=True, exist_ok=True)
+                    for task in selected:
+                        old = Path(task["file"])
+                        data = old.read_bytes()
+                        new_id = mapping[task["id"]]
+                        text = transform(data.decode("utf-8"), source, target, new_id, copies)
+                        if any(key != value for key, value in mapping.items()):
+                            parts = text.split("---", 2)
+                            if len(parts) == 3:
+                                parts[1] = re.sub(r"(?m)^id: [^\r\n]+", f"id: {new_id}", parts[1])
+                                parts[1] = re.sub(r"(?m)^depends: ([^\r\n]*)",
+                                                  lambda match: "depends: " + remap_depends(match[1]), parts[1])
+                                text = "---".join(parts)
+                        new = folder / f"{new_id}.md"
+                        with new.open("xb") as stream:
+                            created.append(new)
+                            stream.write(text.encode("utf-8"))
+                        old.unlink()
+                        removed.append((old, data))
+            except Exception:
+                for path, data in reversed(metadata):
+                    if data is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        path.write_bytes(data)
+                for path, data in removed:
+                    path.write_bytes(data)
+                for path in reversed(created + [entry[1] for entry in copies.values()]):
+                    path.unlink(missing_ok=True)
+                raise
+        return {"tasks": self.ordered_tasks(target), "id_mapping": mapping}
+
     @staticmethod
     def _save_task_order(db, project_id, ids, by_id):
         rank = {identifier: index for index, identifier in enumerate(ids)}
         for identifier in ids:
-            for dep in by_id[identifier]["dependencies"]:
-                if dep["id"] in rank and rank[identifier] <= rank[dep["id"]]:
+            task = by_id[identifier]
+            waiting = task.get("waiting_on")
+            if waiting is None:
+                waiting = [dep["id"] for dep in task["dependencies"] if not dep.get("satisfied")]
+            waiting = set(waiting)
+            for dep in task["dependencies"]:
+                if dep["id"] in waiting and dep["id"] in rank and rank[identifier] <= rank[dep["id"]]:
                     raise ValueError(f"{identifier} 依赖 {dep['id']}，必须排在它之后")
         db.executemany(
             "INSERT INTO task_order(project_id, task_id, position) VALUES (?, ?, ?) "
@@ -492,6 +705,107 @@ class Registry:
         self.states = states_from(clean)
         return self.states
 
+    def status_colors(self):
+        """Current task-status colours, preset id and built-in project state colours."""
+        raw = self.config().get("status_colors")
+        configured = isinstance(raw, dict)
+        preset_id = raw.get("preset_id") if configured else DEFAULT_STATUS_PRESET
+        if preset_id not in STATUS_PRESETS_BY_ID:
+            preset_id = DEFAULT_STATUS_PRESET
+        preset = STATUS_PRESETS_BY_ID[preset_id]
+        clean = {}
+        for key, value in (raw.get("task_colors") or {}).items() if configured else []:
+            if key in TASK_COLOR_KEYS and STATE_COLOR.match(str(value or "")):
+                color = str(value).lower()
+                if color in LEGACY_RED_STATUS_COLORS.get(key, ()):
+                    color = preset["task_statuses"][key]
+                clean[key] = color
+        effective = {**preset["task_statuses"], **clean}
+        project_colors = {state["key"]: state["color"] for state in self.states if state["builtin"]}
+        return {"preset_id": preset_id, "configured": configured, "task_colors": clean,
+                "effective_task_statuses": effective, "project_colors": project_colors}
+
+    def set_status_colors(self, *, preset_id, task_colors=None, project_colors=None):
+        """Save the status colour preset and overrides; apply preset project colours to built-ins only."""
+        if preset_id not in STATUS_PRESETS_BY_ID:
+            raise ValueError("未知的配色方案")
+        preset = STATUS_PRESETS_BY_ID[preset_id]
+        clean_task = {}
+        for key, value in (task_colors or {}).items():
+            if key not in TASK_COLOR_KEYS:
+                raise ValueError(f"未知的任务状态：{key}")
+            if not STATE_COLOR.match(str(value or "")):
+                raise ValueError("颜色格式应为 #RRGGBB")
+            clean_task[key] = str(value).lower()
+        wanted = dict(preset["project_states"] if project_colors is None else project_colors)
+        builtin_keys = {state["key"] for state in DEFAULT_STATES}
+        for key, value in wanted.items():
+            if key not in builtin_keys:
+                raise ValueError("只能修改内置项目状态的颜色")
+            if not STATE_COLOR.match(str(value or "")):
+                raise ValueError("颜色格式应为 #RRGGBB")
+        states = [dict(state) for state in self.states]
+        for state in states:
+            if state["key"] in wanted:
+                state["color"] = str(wanted[state["key"]]).lower()
+        with self.files:
+            saved = self.config().get("project_states")
+            if isinstance(saved, list):
+                custom = {state["key"]: state for state in states}
+                merged = []
+                for entry in saved:
+                    if not isinstance(entry, dict) or entry.get("key") not in custom:
+                        continue
+                    updated = dict(entry)
+                    updated["color"] = custom[entry["key"]]["color"]
+                    merged.append(updated)
+                self.write_config("project_states", merged)
+            else:
+                self.write_config("project_states", [{"key": state["key"], "label": state["label"],
+                                                      "color": state["color"]} for state in states])
+            self.write_config("status_colors", {"preset_id": preset_id, "task_colors": clean_task})
+        self.states = states_from(self.config().get("project_states"))
+        return self.status_colors()
+
+    def create_source_project(self, source_path, name, status="active"):
+        """Create a first-level folder under a configured source directory and register it immediately."""
+        clean_name = validate_subproject_name(name)
+        valid_statuses = {entry["key"] for entry in self.states}
+        if status not in valid_statuses:
+            raise ValueError(f"未知的项目状态：{status}")
+        target_key = os.path.normcase(str(Path(str(source_path or "").strip())))
+        source = next(
+            (entry for entry in self.sources if os.path.normcase(str(Path(entry["path"]))) == target_key),
+            None,
+        )
+        if source is None:
+            raise ValueError("来源目录未登记")
+        root = Path(source["path"])
+        if not root.is_dir():
+            raise ValueError(f"来源目录不存在或无法访问：{root}")
+        target = root / clean_name
+        if target.resolve().parent != root.resolve():
+            raise ValueError("子项目名称超出来源目录范围")
+        if target.exists():
+            raise FileExistsError(f"子目录「{clean_name}」已存在")
+        target.mkdir()
+        identifier = project_id(target)
+        with self.transaction() as db:
+            known = db.execute("SELECT id FROM projects WHERE id = ?", (identifier,)).fetchone()
+            if known:
+                db.execute(
+                    "UPDATE projects SET missing = 0, path = ?, name = ?, source = ?, status = ? WHERE id = ?",
+                    (str(target), clean_name, source["label"], status, identifier),
+                )
+            else:
+                db.execute(
+                    "INSERT INTO projects (id, path, name, source, first_seen, status) VALUES (?, ?, ?, ?, ?, ?)",
+                    (identifier, str(target), clean_name, source["label"], now(), status),
+                )
+        self.sync()
+        with self.transaction() as db:
+            return self.project(db, identifier)
+
     def set_sources(self, sources):
         """Replace the source folders (saved to config.json). Removing one only stops scanning it:
         nothing on disk is touched, and its projects' state comes back if it is added again."""
@@ -516,7 +830,11 @@ class Registry:
                 raise ValueError(f"别名「{label}」重复了，请换一个")
             paths.add(key)
             labels.add(label)
-            clean.append({"path": str(path), "label": label})
+            entry = {"path": str(path), "label": label}
+            color = _clean_source_color(source.get("color"))
+            if color:
+                entry["color"] = color
+            clean.append(entry)
         self.write_config("project_sources", clean)
         self.sources = clean
         self.scan()
@@ -592,6 +910,14 @@ class Registry:
             db.execute("UPDATE projects SET start = :start, end = :end WHERE id = :id",
                        dict(schedule, id=identifier))
         return schedule
+
+    def set_task_packs(self, identifier, raw):
+        with self.files, self.transaction() as db:
+            project = self.project(db, identifier)
+            if project["missing"] or not Path(project["path"]).is_dir():
+                raise ValueError("项目目录不存在，任务包无法写入目录")
+            valid = {task["id"] for task in list_tasks(project) if not task["archived"]}
+            return write_task_packs(project["path"], raw, valid)
 
     def rename_plan(self, identifier, name, *, protected=()):
         """Check a folder rename and describe it; raises ValueError for anything that would fail."""
@@ -1131,13 +1457,38 @@ class Registry:
             raw = {}
         order = raw.get("order")
         groups = raw.get("group_order")
+        raw_custom = raw.get("custom_groups")
+        custom_groups = []
+        custom_ids = set()
+        if isinstance(raw_custom, list):
+            for idx, entry in enumerate(raw_custom):
+                if not isinstance(entry, dict):
+                    continue
+                gid = str(entry.get("id") or "").strip()
+                name = str(entry.get("name") or "").strip()
+                if not gid or not name or gid in custom_ids:
+                    continue
+                color = str(entry.get("color") or "").strip().lower()
+                if not STATE_COLOR.match(color):
+                    color = SOURCE_COLOR_PALETTE[idx % len(SOURCE_COLOR_PALETTE)]
+                custom_ids.add(gid)
+                custom_groups.append({"id": gid, "name": name, "color": color})
+        raw_pg = raw.get("project_groups")
+        project_groups = {}
+        if isinstance(raw_pg, dict):
+            for pid, gid in raw_pg.items():
+                if isinstance(pid, str) and isinstance(gid, str) and gid in custom_ids:
+                    project_groups[pid] = gid
         return {"sort": raw.get("sort") if raw.get("sort") in LAYOUT_SORTS else "auto",
                 "group": raw.get("group") if raw.get("group") in LAYOUT_GROUPS else "none",
                 "order": [entry for entry in order if isinstance(entry, str)] if isinstance(order, list) else [],
                 # Source folder paths in the order the board shows its groups; empty means config order.
-                "group_order": [entry for entry in groups if isinstance(entry, str)] if isinstance(groups, list) else []}
+                "group_order": [entry for entry in groups if isinstance(entry, str)] if isinstance(groups, list) else [],
+                "custom_groups": custom_groups,
+                "project_groups": project_groups}
 
-    def save_layout(self, *, sort=None, group=None, order=None, group_order=None):
+    def save_layout(self, *, sort=None, group=None, order=None, group_order=None,
+                    custom_groups=None, project_groups=None):
         with self.files:
             layout = self.layout()
             if sort is not None:
@@ -1154,6 +1505,35 @@ class Registry:
             if group_order is not None:
                 seen = set()
                 layout["group_order"] = [entry for entry in group_order if not (entry in seen or seen.add(entry))]
+            if custom_groups is not None:
+                clean_groups = []
+                seen_ids = set()
+                for idx, entry in enumerate(custom_groups):
+                    if not isinstance(entry, dict):
+                        raise ValueError("自定义分组格式错误")
+                    gid = str(entry.get("id") or "").strip()
+                    name = " ".join(str(entry.get("name") or "").split())
+                    if not gid or not name:
+                        raise ValueError("自定义分组必须包含 id 和名称")
+                    if gid in seen_ids:
+                        raise ValueError("自定义分组 id 重复")
+                    color = _clean_source_color(entry.get("color")) or SOURCE_COLOR_PALETTE[idx % len(SOURCE_COLOR_PALETTE)]
+                    seen_ids.add(gid)
+                    clean_groups.append({"id": gid, "name": name, "color": color})
+                layout["custom_groups"] = clean_groups
+            valid_ids = {entry["id"] for entry in layout["custom_groups"]}
+            if project_groups is not None:
+                if not isinstance(project_groups, dict):
+                    raise ValueError("project_groups 必须是对象")
+                layout["project_groups"] = {
+                    str(pid): str(gid)
+                    for pid, gid in project_groups.items()
+                    if isinstance(pid, str) and isinstance(gid, str) and gid in valid_ids
+                }
+            else:
+                layout["project_groups"] = {
+                    pid: gid for pid, gid in layout["project_groups"].items() if gid in valid_ids
+                }
             temporary = self.layout_path.with_name(self.layout_path.name + ".tmp")
             temporary.write_text(json.dumps(layout, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             os.replace(temporary, self.layout_path)
@@ -1563,12 +1943,14 @@ def details(project, *, refresh=False, stale_ok=True):
     if project["missing"] or not path.is_dir():
         return {**project, "available": False, "progress": {"files": [], "tasks": []},
                 "featured": None, "git": None, "modified_at": "",
-                "description": "", "description_full": ""}
+                "description": "", "description_full": "", "task_packs": []}
     progress = read_progress(path)
     description = readme_description(path)
+    valid = {task["id"] for task in list_tasks(project) if not task["archived"]}
     return {**project, "available": True, "progress": progress, "featured": headline(progress),
             "git": cached_git_info(path, refresh=refresh, stale_ok=stale_ok), "modified_at": modified_at(path),
-            "description": description[:120], "description_full": description}
+            "description": description[:120], "description_full": description,
+            "task_packs": read_task_packs(path, valid)}
 
 
 def file_manager_arguments(template):

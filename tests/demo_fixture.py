@@ -108,9 +108,13 @@ def setup_git(folder):
     return f"- 交付：仓库 {folder}，分支 agent/T000001-03，提交 {head}，基于 feat@{base}\n"
 
 
-def write_task(folder, identifier, title, status, days, delivery=""):
+def write_task(folder, identifier, title, status, days, delivery="", dispatch=None, depends=""):
     moment = NOW - timedelta(days=days, hours=3)
     completed = stamp(moment) if status == "done" else ""
+    dispatched = stamp(NOW) if dispatch else ""
+    dispatch_fields = (f"dispatch_identity_at: {dispatched}\ndispatch_identity_stage: {dispatch['stage']}\n"
+                       f"dispatch_agent: {dispatch['agent']}\ndispatch_model: {dispatch['model']}\n"
+                       f"dispatch_effort: {dispatch['effort']}\n") if dispatch else ""
     summary = ""
     if status in ("review", "done"):
         summary = ("- 做了什么：完成「" + title + "」并补充测试。\n- 效果：页面可直接使用，见截图。\n"
@@ -121,8 +125,8 @@ def write_task(folder, identifier, title, status, days, delivery=""):
     (folder / ".workbench" / "tasks" / f"{identifier}.md").write_text(
         f"---\nid: {identifier}\ntitle: {title}\nstatus: {status}\nauthor: Claude\n"
         f"executor: {'Codex' if status in ('in-progress', 'review', 'done', 'blocked') else ''}\n"
-        f"depends: \ncreated: {stamp(moment - timedelta(days=2))}\nupdated: {stamp(moment)}\n"
-        f"dispatched: \ncompleted: {completed}\narchived: \n---\n\n"
+        f"depends: {depends}\ncreated: {stamp(moment - timedelta(days=2))}\nupdated: {stamp(moment)}\n"
+        f"dispatched: {dispatched}\n{dispatch_fields}completed: {completed}\narchived: \n---\n\n"
         f"## 目标\n\n{title}，让示例用户可以直接使用。\n\n"
         "## 完成标准\n\n1. 功能可用，界面为中文。\n2. 新增测试并全部通过。\n\n"
         "## 说明\n\n这是演示用的虚构任务。\n\n"
@@ -177,6 +181,35 @@ with demo_directory() as directory:
                    delivery if identifier == "T000001-03" else "")
     (root / "config.json").write_text(json.dumps({"project_sources": [{"path": str(source), "label": "示例"}]}),
                                       encoding="utf-8")
+    if os.environ.get("WORKBENCH_BADGE_CLI"):
+        for identifier, title, status, stage, depends in (
+                ("T000001-06", "历史规划快照", "approved", "planning", ""),
+                ("T000001-07", "历史执行快照", "queued", "execution", ""),
+                ("T000001-08", "历史审核快照", "review", "execution", ""),
+                ("T000001-09", "历史完成快照", "done", "execution", ""),
+                ("T000001-10", "历史待确认快照", "draft", "planning", ""),
+                ("T000001-11", "历史依赖快照", "todo", "planning", "T000001-06"),
+                ("T000001-12", "运行规划验证", "planning", "planning", "")):
+            write_task(folders["示例项目 A"], identifier, title, status, 0,
+                       dispatch={"stage": stage, "agent": "Codex",
+                                 "model": "old-plan-model" if stage == "planning" else "old-exec-model",
+                                 "effort": "high" if stage == "planning" else "medium"},
+                       depends=depends)
+        from workbench import agent_cli, agent_dispatch
+        config = json.loads((root / "config.json").read_text(encoding="utf-8"))
+        config["agent_cli"] = {"planning": {"agent": "codex", "model": "model-A"}}
+        (root / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        agent_dispatch.resolve = lambda agent: sys._base_executable
+        agent_cli.probe = lambda agent, cwd, timeout=None: {
+            "id": agent.id, "found": True, "authentication": "signed_in",
+            "noninteractive": True, "model": True, "efforts": [], "state": "available", "reason": "fixture"}
+        command = agent_dispatch.CLIAdapter.command
+        script = root / "badge_cli.py"
+        script.write_text("import sys,time\nsys.stdin.buffer.read()\ntime.sleep(30)\n", encoding="utf-8")
+        def fake_command(self, prompt):
+            argv, payload = command(self, prompt)
+            return [argv[0], str(script), *argv[1:]], payload
+        agent_dispatch.CLIAdapter.command = fake_command
     mailbox = Mailbox()
     seed_mailbox(mailbox)
     app = create_app(connector_factory=lambda: mailbox, home=root)
@@ -188,4 +221,7 @@ with demo_directory() as directory:
     alpha = next(p["id"] for p in projects if p["name"] == "示例项目 A")
     for title in ("确认报表配色", "写使用说明"):
         client.post(f"/api/projects/{alpha}/todos", json={"title": title}).raise_for_status()
+    if os.environ.get("WORKBENCH_BADGE_CLI"):
+        client.post("/api/settings/agent-cli/codex/enable").raise_for_status()
+        client.post(f"/api/projects/{alpha}/tasks", json={"title": "CLI 规划刷新验证", "status": "todo"}).raise_for_status()
     uvicorn.run(app, host="127.0.0.1", port=int(os.environ.get("WORKBENCH_DEMO_PORT", "18770")))

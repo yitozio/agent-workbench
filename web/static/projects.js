@@ -335,10 +335,14 @@ function statesPanel() {
   label.addEventListener("keydown", event => {
     if (event.key === "Enter" && !event.isComposing) add();
   });
-  return el("section", {class: "sources-panel states-panel", "aria-label": "项目状态"},
-    el("p", {class: "wb-hint"}, "拖动左侧把手调整顺序，点色块改颜色，修改名称后按回车保存。内置状态可编辑；删除自定义状态时可指定项目的新状态。"),
-    rows,
-    el("div", {class: "source-row state-row source-add"}, el("span"), color, label, el("span"), addButton));
+  return el("section", {class: "settings-card states-panel", "aria-label": "项目状态"},
+    el("header", {class: "settings-card-head states-panel-head"},
+      el("div", {},
+        el("h2", {}, "项目状态"),
+        el("p", {class: "wb-hint"}, "拖动左侧把手调整顺序，点色块改颜色，修改名称后按回车保存。内置状态可编辑；删除自定义状态时可指定项目的新状态。")),
+      button("配色方案…", openTaskStatusColors, "outline", {"aria-label": "配色方案"})),
+    el("div", {class: "settings-card-list"}, rows),
+    el("div", {class: "settings-card-add state-add-row"}, color, label, addButton));
 }
 
 // Source folders, edited in place: rename the alias, remove (stops scanning only) or add a folder.
@@ -527,7 +531,32 @@ function sourcesPanel() {
     const handle = wb.sources.length < 2 ? null : el("button", {type: "button",
       class: "drag-handle state-handle source-handle", draggable: "true", title: "拖动调整顺序",
       "aria-label": "调整「" + source.label + "」的顺序"}, "⋮⋮");
-    const row = el("div", {class: "source-row" + (handle ? " source-sortable" : "") + (gone ? " missing" : "")}, handle, label,
+    const defaultColor = (typeof DEFAULT_SOURCE_COLORS !== "undefined" ? DEFAULT_SOURCE_COLORS : ["#4f83f1", "#34a875", "#e08b2e", "#9368d8", "#2d9eb0", "#6c8c6e", "#78859b", "#c59824"])[index % 8];
+    const colorInput = input("color", source.color || defaultColor, {
+      class: "source-color-input",
+      "aria-label": source.label + " 的背景色",
+      title: "自定义来源分组背景色",
+    });
+    colorInput.addEventListener("change", () => {
+      saveSources(wb.sources.map((entry, at) => at === index ? {...entry, color: colorInput.value} : entry),
+        colorInput, "已更新来源「" + source.label + "」的背景色");
+    });
+    const resetColor = source.color ? button("默认色", event => {
+      event.stopPropagation();
+      saveSources(wb.sources.map((entry, at) => {
+        if (at !== index) return entry;
+        const next = {...entry};
+        delete next.color;
+        return next;
+      }), event.currentTarget, "已恢复来源「" + source.label + "」的默认背景色");
+    }, "bar-btn plain") : null;
+    const createSub = gone ? null : button("新建子项目…", event => {
+      event.stopPropagation();
+      openCreateSubprojectDialog(source.path, source.label, event.currentTarget);
+    }, "bar-btn plain", {title: "在此来源目录下新建一级子文件夹并立即注册"});
+    const row = el("div", {class: "source-row" + (handle ? " source-sortable" : "") + (gone ? " missing" : "")},
+      el("div", {class: "source-lead"}, handle, colorInput, resetColor),
+      label,
       el("code", {class: "source-path", title: source.path}, source.path),
       el("div", {class: "source-actions"},
         gone ? el("small", {class: "missing-tag"}, MISSING_LABEL) : null,

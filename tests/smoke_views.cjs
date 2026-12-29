@@ -1491,7 +1491,7 @@ async function verifyBoardSidebarStates(browser, url) {
     const task = rail.locator('[data-filter="boardTaskFilter"]');
     const {states} = await (await page.request.get("/api/project-states")).json();
     assert.deepEqual(Object.fromEntries(states.filter(state => state.builtin).map(state => [state.key, state.color])),
-      {active:"#22c55e", dormant:"#9ca3af", archived:"#6366f1"});
+      {active:"#34c759", dormant:"#8e8e93", archived:"#5856d6"});
     const modal = page.locator("#dialog");
     await project.getByRole("button", {name:"管理项目状态"}).click();
     const custom = "侧栏状态验证";
@@ -1513,21 +1513,32 @@ async function verifyBoardSidebarStates(browser, url) {
     const checkboxes = task.locator("input.task-color");
     const palette = await checkboxes.evaluateAll(boxes => Object.fromEntries(boxes.map(box =>
       [box.value, getComputedStyle(box).getPropertyValue("--task").trim()])));
-    assert.equal(Object.keys(palette).length, 11);
-    assert.equal(new Set(Object.values(palette)).size, 11);
-    assert.equal(palette.draft, "#f59e0b");
-    assert.equal(palette["in-progress"], "#0ea5e9");
-    assert.equal(palette.blocked, "#ef4444");
-    assert.equal(palette["project-todo"], "#b08968");
+    assert.equal(Object.keys(palette).length, 13);
+    assert.equal(new Set(Object.values(palette)).size, 13);
+    assert.equal(palette["scheduled-planning"], "#af52de");
+    assert.equal(palette["scheduled-execution"], "#ff9500");
+    assert.equal(palette.draft, "#e8922f");
+    assert.equal(palette["in-progress"], "#007aff");
+    assert.equal(palette.planning, "#6366f1");
+    assert.equal(palette.approved, "#3b82f6");
+    assert.equal(palette.blocked, "#c97a16");
+    assert.equal(palette.review, "#9b6bcc");
+    assert.equal(palette["project-todo"], "#a2845e");
     if (process.env.WORKBENCH_STATE_FILTER_SCREENSHOT) {
       await page.screenshot({path:process.env.WORKBENCH_STATE_FILTER_SCREENSHOT, animations:"disabled"});
     }
     await task.getByRole("button", {name:"任务状态配色"}).click();
-    assert.equal(await modal.locator('input[type="color"]').count(), 12);
+    await modal.locator(".status-color-dialog").waitFor();
+    assert.equal(await modal.locator('input[type="color"]').count(), 15);
     await modal.getByLabel("待确认的颜色", {exact:true}).fill("#184773");
     const todoColor = modal.getByLabel("项目待办的颜色", {exact:true});
     assert.equal(await todoColor.inputValue(), palette["project-todo"]);
     await todoColor.fill("#814321");
+    assert.match(await modal.locator(".status-color-summary").innerText(), /基于《苹果柔和》自定义（已改 2 项）/);
+    await colorIs("draft", "rgb(24, 71, 115)", false);
+    await modal.getByRole("button", {name:"应用并保存", exact:true}).click();
+    await modal.locator(".status-color-dialog").waitFor({state:"hidden"});
+    await colorIs("draft", "rgb(24, 71, 115)");
     await colorIs("project-todo", "rgb(129, 67, 33)");
     await modal.getByRole("button", {name:"完成", exact:true}).click();
     await page.reload();
@@ -1537,7 +1548,11 @@ async function verifyBoardSidebarStates(browser, url) {
     await badge.waitFor();
     assert.equal(await badge.evaluate(node => getComputedStyle(node).getPropertyValue("--task").trim()), "#184773");
     await task.getByRole("button", {name:"任务状态配色"}).click();
-    await modal.getByRole("button", {name:"恢复默认配色"}).click();
+    await modal.locator(".status-color-dialog").waitFor();
+    assert.match(await modal.locator(".status-color-summary").innerText(), /基于《苹果柔和》自定义（已改 2 项）/);
+    await modal.getByRole("button", {name:"重置为当前预置", exact:true}).click();
+    await modal.getByRole("button", {name:"应用并保存", exact:true}).click();
+    await modal.locator(".status-color-dialog").waitFor({state:"hidden"});
     assert.deepEqual(await checkboxes.evaluateAll(boxes => Object.fromEntries(boxes.map(box =>
       [box.value, getComputedStyle(box).getPropertyValue("--task").trim()]))), palette);
     assert.equal(await todoColor.inputValue(), palette["project-todo"]);

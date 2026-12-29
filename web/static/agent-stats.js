@@ -355,10 +355,12 @@ function drawAgentStats() {
   if (signature === agentStatsSignature) return;
   agentStatsSignature = signature;
 
-  const nowMs = Date.now();
-  const allAgents = agentStatsData?.agents || [];
-  const eligible = allAgents.filter(agent => agent.eligible);
-  const hiddenRuns = allAgents.filter(agent => !agent.eligible && (agent.planning || agent.execution || agent.unknown));
+  if (empty) {
+    closeAgentStatsPopover();
+    if (document.querySelector(".agent-stats-menu, .agent-run-stop-menu")) closeContextMenu();
+    for (const host of hosts) host.replaceChildren();
+    return;
+  }
 
   closeAgentStatsPopover();
   for (const host of hosts) {

@@ -80,6 +80,7 @@ def test_dispatch_lifecycle(tmp_path, monkeypatch, git_project, selected):
         assert loaded["execution_alternatives"][0]["model"] == "haiku"
         assert client.post(f"/api/settings/agent-cli/{agent_id}/enable").json()["agent"]["enabled"] is True
         project = client.get("/api/projects").json()["projects"][0]
+        client.post("/api/projects", json={"ids": [project["id"]], "status": "active"}).raise_for_status()
         endpoint = "/api/projects/" + project["id"]
         task = client.post(endpoint + "/tasks", json={"title": "中文任务 $ &", "status": "todo"}).json()
         request = {"project_id": project["id"], "stage": "planning", "tasks": [task["id"]]}
@@ -124,6 +125,15 @@ def test_dispatch_lifecycle(tmp_path, monkeypatch, git_project, selected):
 
         mode.write_text("wait", encoding="utf-8")
         run_id = client.post("/api/agent-dispatch", json=request).json()["run_id"]
+        board = client.get("/api/board?refresh=true").json()
+        current = next(t for p in board["projects"] for t in p["tasks"] if t["id"] == task["id"])
+        assert current["dispatch_agent"]
+        assert current["dispatch_model"] == model
+        assert current["dispatch_effort"] == effort
+        assert current["dispatch_identity_at"] == current["dispatched"]
+        stats = client.get("/api/agent-stats").json()
+        assert any(run["id"] == run_id and run["model"] == model and run["effort"] == effort
+                   for a in stats["agents"] for run in a["active_runs"])
         duplicate = client.post("/api/agent-dispatch", json=request)
         assert duplicate.status_code == 400
         completed = wait_run(client, run_id, "completed")

@@ -15,6 +15,9 @@ WORKBENCH_DIR = Path(".workbench")
 PROJECT_FILE = WORKBENCH_DIR / "project.json"
 NOTE_FILE = WORKBENCH_DIR / "note.md"
 TODO_FILE = WORKBENCH_DIR / "todos.md"
+TASK_PACK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
+TASK_PACK_COLOR = re.compile(r"^#[0-9a-fA-F]{6}$")
+TASK_PACK_MAX_NAME = 60
 TODO_LINE = re.compile(r"^[-*+] \[([ xX])\][ \t]*(.*?)[ \t]*(?:<!--(.*?)-->)?[ \t]*$")
 TODO_HEADER = """# 项目待办
 
@@ -161,3 +164,97 @@ def write_schedule(path, start, end):
     data.update(schedule)
     write_file(path, PROJECT_FILE, json.dumps(data, ensure_ascii=False, indent=2) + "\n", "项目日期")
     return schedule
+
+
+def validate_task_packs(raw, valid_ids):
+    """Validate manual task packs; task ids must exist, be unarchived and belong to one pack."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError("task_packs 须为数组")
+    if len(raw) > 100:
+        raise ValueError("任务包数量过多")
+    valid = set(valid_ids)
+    packs, seen_ids, assigned = [], set(), {}
+    for entry in raw:
+        if not isinstance(entry, dict):
+            raise ValueError("任务包格式无效")
+        identifier = entry.get("id")
+        if not isinstance(identifier, str) or not TASK_PACK_ID.fullmatch(identifier):
+            raise ValueError("任务包 id 无效：仅支持 1–48 位字母、数字、_ 或 -")
+        if identifier in seen_ids:
+            raise ValueError(f"任务包 id 重复：{identifier}")
+        name = " ".join(str(entry.get("name") or "").split())
+        if not name:
+            raise ValueError("请填写任务包名称")
+        if len(name) > TASK_PACK_MAX_NAME:
+            raise ValueError(f"任务包名称不能超过 {TASK_PACK_MAX_NAME} 个字符")
+        color = str(entry.get("color") or "").strip()
+        if not TASK_PACK_COLOR.fullmatch(color):
+            raise ValueError("任务包颜色须为 #RRGGBB 格式")
+        tasks = entry.get("tasks")
+        if not isinstance(tasks, list) or not tasks:
+            raise ValueError("任务包须包含至少一个任务")
+        clean_tasks = []
+        for task_id in tasks:
+            if not isinstance(task_id, str) or not task_id:
+                raise ValueError("任务包任务编号无效")
+            if task_id in clean_tasks:
+                raise ValueError(f"任务 {task_id} 在任务包中重复")
+            if task_id not in valid:
+                raise ValueError(f"任务 {task_id} 不存在、已归档或不属于该项目")
+            if task_id in assigned:
+                raise ValueError(f"任务 {task_id} 已属于任务包「{assigned[task_id]}」，每条任务最多归属一个任务包")
+            clean_tasks.append(task_id)
+            assigned[task_id] = name
+        seen_ids.add(identifier)
+        packs.append({"id": identifier, "name": name, "color": color.lower(), "tasks": clean_tasks})
+    return packs
+
+
+def read_task_packs(path, valid_ids=None):
+    """Manual task packs from project.json; malformed entries are ignored.
+    When ``valid_ids`` is given, task ids that no longer exist or are archived are filtered out."""
+    try:
+        raw = read_project_file(path).get("task_packs")
+    except (OSError, ValueError):
+        return []
+    if not isinstance(raw, list):
+        return []
+    valid = None if valid_ids is None else set(valid_ids)
+    packs, seen_ids, used = [], set(), set()
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        identifier = entry.get("id")
+        name = " ".join(str(entry.get("name") or "").split())
+        color = str(entry.get("color") or "").strip().lower()
+        tasks = entry.get("tasks")
+        if (not isinstance(identifier, str) or not TASK_PACK_ID.fullmatch(identifier)
+                or identifier in seen_ids or not name or len(name) > TASK_PACK_MAX_NAME
+                or not TASK_PACK_COLOR.fullmatch(color) or not isinstance(tasks, list)):
+            continue
+        clean_tasks = []
+        for task_id in tasks:
+            if (not isinstance(task_id, str) or not task_id or task_id in clean_tasks or task_id in used
+                    or (valid is not None and task_id not in valid)):
+                continue
+            clean_tasks.append(task_id)
+            used.add(task_id)
+        if not clean_tasks:
+            continue
+        seen_ids.add(identifier)
+        packs.append({"id": identifier, "name": name, "color": color, "tasks": clean_tasks})
+    return packs
+
+
+def write_task_packs(path, raw, valid_ids):
+    packs = validate_task_packs(raw, valid_ids)
+    data = read_project_file(path)
+    if packs:
+        data["task_packs"] = packs
+    else:
+        data.pop("task_packs", None)
+    text = json.dumps(data, ensure_ascii=False, indent=2) + "\n" if data else ""
+    write_file(path, PROJECT_FILE, text, "任务包")
+    return packs

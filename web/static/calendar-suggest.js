@@ -6,7 +6,7 @@ function suggestionEntryLabel() {
   return ["整理到日历", ...(suggestionCount ? [el("span", {class: "calendar-suggest-count"}, suggestionCount)] : [])];
 }
 
-// The board's entry lives in its layout bar, which is redrawn with the board, so it is built here with the last count.
+// The board's entry lives in its sticky toolbar, which is redrawn with the board, so it is built here with the last count.
 function calendarSuggestButton(id) {
   const node = button(suggestionEntryLabel(), () => openCalendarSuggestions(node), "outline calendar-suggest-entry", {id});
   return node;

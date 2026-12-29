@@ -83,7 +83,7 @@ function setCalendarSelection(ids) {
   bar.hidden = !count;
   bar.replaceChildren(...(count ? [
     el("strong", {role: "status"}, "已选 " + count + " 条" + (readonly ? "，其中 " + readonly + " 条只读，将跳过" : "")),
-    ...calendarBatchActions(items).map(({label, run, disabled}) => button(label, run, "outline", {disabled})),
+    ...calendarBatchActions(items).filter(item => !item.disabled).map(({label, run, disabled}) => button(label, run, "outline", {disabled})),
   ] : []));
 }
 
