@@ -53,6 +53,10 @@ def test_dispatch_lifecycle(tmp_path, monkeypatch, git_project, selected):
         "mode = pathlib.Path(sys.argv[1]).read_text()\n"
         "prompt = sys.stdin.buffer.read().decode('utf-8')\n"
         "pathlib.Path(sys.argv[2]).write_text(json.dumps([os.getcwd(), sys.argv[3:], prompt]), encoding='utf-8')\n"
+        "if mode in ('transient', 'persistent'):\n"
+        "    if mode == 'transient': pathlib.Path(sys.argv[1]).write_text('wait')\n"
+        "    print(json.dumps({'event':'result','result':{'status':'ERROR','conversation_id':'','num_turns':0,'error':'Eligibility check failed: EOF'}}))\n"
+        "    sys.exit(1)\n"
         "if mode == 'wait': time.sleep(1)\n"
         "if mode == 'failed': sys.exit(3)\n"
         "if mode != 'unknown':\n"
@@ -123,7 +127,14 @@ def test_dispatch_lifecycle(tmp_path, monkeypatch, git_project, selected):
         wait_run(client, response.json()["run_id"], "failed")
         assert b"status: todo" in card.read_bytes()
 
-        mode.write_text("wait", encoding="utf-8")
+        if agent_id == "antigravity":
+            mode.write_text("persistent", encoding="utf-8")
+            exhausted = client.post("/api/agent-dispatch", json=request).json()["run_id"]
+            failed_run = wait_run(client, exhausted, "failed")
+            assert "无法连接 Google 服务" in failed_run["reason"]
+            assert card.read_bytes() == original
+
+        mode.write_text("transient" if agent_id == "antigravity" else "wait", encoding="utf-8")
         run_id = client.post("/api/agent-dispatch", json=request).json()["run_id"]
         board = client.get("/api/board?refresh=true").json()
         current = next(t for p in board["projects"] for t in p["tasks"] if t["id"] == task["id"])

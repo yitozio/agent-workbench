@@ -1416,8 +1416,22 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
             ],
             "commands": {key: command for key, (_, command) in agent_cli.BUILTINS.items()},
             "efforts": agent_cli.EFFORTS,
+            "permissions": {key: list(modes.keys()) for key, modes in agent_cli.PERMISSIONS.items()},
+            "quota_sources": {key: label for key, label in agent_usage.SOURCES.items()},
             "missing": [agent.id for agent in agents if not agent_cli.resolve(agent)],
         }
+
+    @app.put("/api/settings/outlook-targets")
+    def put_outlook_targets(body: dict):
+        if set(body) != set(CONTAINERS):
+            raise HTTPException(status_code=422, detail="请提交所有同步目标类型")
+        if any(not isinstance(ids, list) or any(not isinstance(key, str) or not key.strip() for key in ids)
+               for ids in body.values()):
+            raise HTTPException(status_code=422, detail="同步目标必须为 ID 数组")
+        with lock:
+            config(home)
+            registry.write_config("write_allowlist", {CONTAINERS[kind]: list(dict.fromkeys(ids)) for kind, ids in body.items()})
+        return config(home)[1]
 
     @app.get("/api/settings/agent-cli")
     def get_agent_cli_settings():

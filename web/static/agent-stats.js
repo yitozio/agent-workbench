@@ -176,6 +176,12 @@ function resolveWindowLabels(windows) {
     }
     return w.label;
   });
+  dot.disabled = isBusy;
+  dot.addEventListener("click", event => {
+    event.stopPropagation();
+    disableAgentFromStats(agent);
+  });
+  return dot;
 }
 
 function formatUtcTimestamp(iso) {

@@ -447,7 +447,9 @@ function dialog(title, ...parts) {
   const content = $("dialog-content");
   $("dialog-title").textContent = title;
   content.replaceChildren(...parts.flat(Infinity).filter(part => part != null));
-  trackDialogChanges(modal, content);
+  moveEditorActions(content);
+  if (content.querySelector("[data-no-dirty-check]")) dialogChanges.delete(modal);
+  else trackDialogChanges(modal, content);
   if (!modal.open) modal.showModal();
 }
 function dialogError(error) {
@@ -648,6 +650,7 @@ async function reload() {
   activeDay ??= state.today;
   refreshOptions();
   render();
+  if (view === "agent-config") renderOutlookSettings();
   refreshSuggestionCount();
   refreshExpiries().catch(() => {});
   if (view === "calendar") refreshCalendarCompletions().catch(() => {});
@@ -1889,6 +1892,13 @@ function paintOutlookJob() {
   const split = $("open-sync");
   split.disabled = active;
   split.classList.toggle("outlook-working", active);
+  const configStatus = $("config-outlook-status");
+  if (configStatus) {
+    configStatus.textContent = active ? progress : failed ? latestOutlookJob.error || label : label;
+    for (const control of $("config-outlook-panel").querySelectorAll(".settings-group:first-child .toolbar button")) {
+      control.disabled = active || !state?.configured;
+    }
+  }
 }
 
 async function pollOutlookJob() {
@@ -2008,7 +2018,33 @@ function outlookButton(kind, label) {
     disabled: !state.configured || ["queued", "running"].includes(latestOutlookJob?.status)});
 }
 
-function openSync(needsLogin = false) {
+let outlookTargetDraft;
+async function openSync(needsLogin = false) {
+  if ($("dialog").open) $("dialog").close();
+  await switchView("agent-config");
+  selectConfigTab("outlook");
+  renderOutlookSettings(needsLogin === true);
+}
+
+const outlookTargetKinds = [["event", "日历"], ["todo", "待办列表"], ["contact", "联系人文件夹"]];
+
+function outlookTargetsPayload() {
+  const draft = outlookTargetDraft;
+  return Object.fromEntries(outlookTargetKinds.map(([kind]) => {
+    const raw = draft && typeof draft[kind] === "string" ? draft[kind] : (state?.allow?.[kind] || []).join("\n");
+    return [kind, raw.split(/\r?\n/).map(value => value.trim()).filter(Boolean)];
+  }));
+}
+
+function outlookTargetsDirty() {
+  if (!state?.allow) return false;
+  const saved = Object.fromEntries(outlookTargetKinds.map(([kind]) => [kind, state.allow[kind] || []]));
+  return JSON.stringify(outlookTargetsPayload()) !== JSON.stringify(saved);
+}
+
+function renderOutlookSettings(needsLogin = false) {
+  const host = $("config-outlook-panel");
+  if (!state || host.hidden) return;
   const pending = state.items.filter(pendingForOutlook);
   const labels = {new: "新增", modified: "修改", deleted: "删除", conflict: "冲突"};
   const counts = ["new", "modified", "deleted", "conflict"].map(key =>
@@ -2018,14 +2054,20 @@ function openSync(needsLogin = false) {
       await api("/outlook/login", "POST");
       await reload();
       openSync();
-      $("dialog-content").prepend(notice("已连接 Outlook。"));
-    }, dialogError), "outline", {disabled: !state.configured}),
+      toast("已连接 Outlook。", "success");
+    }, error => toast(error.message, "error")), "outline", {disabled: !state.configured}),
   outlookButton("pull", "拉取"), outlookButton("push", "推送"), outlookButton("sync", "同步"));
-  const targets = el("details", {}, el("summary", {}, "同步目标与写入权限"),
-    el("div", {class: "stack"},
-      el("h3", {}, "日历"), syncTargets("event"),
-      el("h3", {}, "待办列表"), syncTargets("todo"),
-      el("h3", {}, "联系人文件夹"), syncTargets("contact")));
+  const previousOpen = new Set([...host.querySelectorAll("details[open] > summary")].map(summary => summary.textContent));
+  const inputs = outlookTargetKinds.map(([kind, label]) => {
+    const input = el("textarea", {rows:2, "aria-label":label + " 写入白名单", placeholder:"留空允许 Outlook 可写入的位置"});
+    input.value = outlookTargetDraft?.[kind] ?? state.allow[kind].join("\n");
+    input.oninput = () => { outlookTargetDraft ??= Object.fromEntries(outlookTargetKinds.map(([key]) => [key, state.allow[key].join("\n")])); outlookTargetDraft[kind] = input.value; };
+    return [kind, input, el("section", {class:"settings-group"}, el("h3", {}, label), syncTargets(kind), field("写入白名单 ID（每行一个）", input))];
+  });
+  const targets = el("details", {open:previousOpen.has("同步目标与写入权限")}, el("summary", {}, "同步目标与写入权限"),
+    el("div", {class:"outlook-targets-body"},
+      el("div", {class:"outlook-targets-grid"}, inputs.map(row => row[2])),
+      el("small", {class:"settings-note"}, "修改后点击上方「保存」生效；清空即允许 Outlook 可写入的全部位置。")));
   const queue = ["event", "todo", "contact"].map(kind => {
     const rows = pending.filter(item => item.kind === kind);
     if (!rows.length) return null;
@@ -2037,7 +2079,7 @@ function openSync(needsLogin = false) {
         label: labels[item.sync_state], moving: Boolean(item.move_target),
       })));
   });
-  const history = el("details", {}, el("summary", {}, "同步记录与备份"),
+  const history = el("details", {open:previousOpen.has("同步记录与备份")}, el("summary", {}, "同步记录与备份"),
     ...outlookHistory.map(job => button(job.ended.slice(0, 16).replace("T", " ") + " · " +
       (job.kind === "push" ? (job.automatic ? "自动推送 · " : "确认后推送 · ") : "") +
       (job.error || outlookSummary(job.result)), () => outlookDetails(job))),
@@ -2049,10 +2091,19 @@ function openSync(needsLogin = false) {
     "请按 README 注册个人 Microsoft 应用，在 config.json 中填入客户端 ID，再连接 Outlook。" :
     (needsLogin === true || !outlookConnected()) ? "请先连接 Outlook。" :
     "默认可写入 Outlook 允许编辑的位置。同步时，无风险变更会直接推送。仅推送始终需要确认。");
-  dialog("Outlook 同步", notice(config, state.config_error ? "alert" : "muted"),
-    actions, el("div", {class: "sync-stats"}, counts),
-    pending.length ? el("div", {class: "pending-queue"}, queue) : notice("没有待推送的条目。"),
-    targets, history);
+  const auto = select(autoPullOptions.map(([value, label]) => [String(value), label]), String(autoPullMinutes()), {"aria-label":"自动拉取间隔"});
+  auto.onchange = () => setAutoPullMinutes(Number(auto.value));
+  host.replaceChildren(
+    el("div", {class:"outlook-top-grid"},
+      el("section", {class:"settings-group outlook-connect-card"}, el("h2", {}, "连接与同步"),
+        notice(config, state.config_error ? "alert" : "muted"), el("p", {role:"status", id:"config-outlook-status"}), actions,
+        el("label", {class:"settings-inline-field"}, el("span", {}, "自动拉取（本机即时生效）"), auto),
+        el("small", {class:"settings-note"}, pullNote || "还没有拉取过")),
+      el("section", {class:"settings-group outlook-pending-card"}, el("h2", {}, "待同步条目"),
+        el("div", {class: "sync-stats"}, counts),
+        pending.length ? el("div", {class: "pending-queue"}, queue) : notice("没有待推送的条目。"))),
+    el("section", {class:"settings-group outlook-more-card"}, targets, history));
+  paintOutlookJob();
 }
 function previewOperationLabel(row, labels) {
   if (row.operation === "update" && row.after?.kind === "todo" &&

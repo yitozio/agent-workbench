@@ -9,6 +9,10 @@ from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import RLock, Thread
 from time import monotonic
+from typing import Literal
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -21,6 +25,23 @@ EFFORTS = {
     "codex": ("minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"),
     "claude": ("low", "medium", "high", "max"),
     "antigravity": ("low", "medium", "high", "max"),
+}
+PERMISSIONS = {
+    "codex": {
+        "request": "--sandbox",
+        "auto": "--full-auto",
+        "turbo": "--dangerously-bypass-approvals-and-sandbox",
+    },
+    "antigravity": {
+        "request": "--mode",
+        "auto": "--mode",
+        "turbo": "--dangerously-skip-permissions",
+    },
+    "claude": {
+        "request": "--permission-mode",
+        "auto": "--permission-mode",
+        "turbo": "--permission-mode",
+    },
 }
 
 
@@ -50,6 +71,14 @@ class Stage(StrictModel):
     agent: str = Field(default="", max_length=72)
     model: str = Field(default="", pattern=r"^[\w./:@-]{0,128}$")
     effort: str = Field(default="", pattern=r"^[a-z]{0,16}$")
+    permission: str = Field(default="turbo", pattern=r"^(|request|auto|turbo)$")
+
+    @model_validator(mode="before")
+    @classmethod
+    def custom_permission_default(cls, value):
+        if isinstance(value, dict) and value.get("agent", "").startswith("custom-") and "permission" not in value:
+            return {**value, "permission": ""}
+        return value
 
 
 class Settings(StrictModel):
@@ -64,8 +93,9 @@ class Settings(StrictModel):
         return [getattr(self, phase), *getattr(self, phase + "_alternatives")]
 
     def stage_choice(self, phase, agent_id):
-        return next((option for option in self.stage_options(phase) if option.agent == agent_id),
-                    Stage(agent=agent_id))
+        choice = next((option for option in self.stage_options(phase) if option.agent == agent_id),
+                      Stage(agent=agent_id))
+        return choice.model_copy(update={"permission": "turbo"}) if agent_id in BUILTINS else choice
 
     @model_validator(mode="after")
     def validate_choices(self):
@@ -80,6 +110,8 @@ class Settings(StrictModel):
         for stage in self.stage_options("planning") + self.stage_options("execution"):
             if stage.effort and stage.effort not in EFFORTS.get(stage.agent, ()):
                 raise ValueError("所选 Agent 不支持这一级思考深度")
+            if stage.agent and stage.permission and stage.permission not in PERMISSIONS.get(stage.agent, ()):
+                raise ValueError("所选 Agent 不支持这一级权限模式")
             if stage.model and stage.agent not in BUILTINS:
                 raise ValueError("所选 Agent 没有模型参数适配器")
         return self
@@ -111,6 +143,10 @@ def resolve(agent):
     if Path(executable).is_absolute():
         return str(Path(executable).resolve()) if Path(executable).is_file() and os.access(executable, os.X_OK) else None
     found = shutil.which(executable)
+    if not found and os.name == "nt" and os.environ.get("APPDATA"):
+        candidate = Path(os.environ["APPDATA"]) / "npm" / (executable + ".cmd")
+        if candidate.is_file():
+            found = str(candidate)
     return str(Path(found).resolve()) if found else None
 
 
@@ -144,20 +180,33 @@ def read_command(argv, cwd, timeout):
     return process.returncode, stdout.decode("utf-8", "replace"), stderr.decode("utf-8", "replace")
 
 
-def probe(agent, cwd, timeout=3):
+def antigravity_connection_error(message):
+    message = message.casefold()
+    return any(marker in message for marker in (
+        "eof", "timeout", "timed out", "deadline exceeded", "connection reset",
+        "connection refused", "temporary failure", "tls handshake", "service unavailable",
+    ))
+
+
+def probe(agent, cwd, timeout=None):
+    auth_timeout = timeout
+    if timeout is None:
+        timeout = 9 if agent.id == "antigravity" else 3
+        auth_timeout = 25 if agent.id == "antigravity" else timeout
     executable = resolve(agent)
     result = dict(id=agent.id, found=bool(executable), authentication="unknown",
-                  noninteractive=False, model=False, efforts=[], state="missing", reason="找不到 CLI")
+                  noninteractive=False, model=False, efforts=[], permissions=[],
+                  state="missing", reason="找不到 CLI")
     if not executable:
         return result
     result.update(state="unknown", reason="发现程序，尚未验证派发能力")
-    if os.name == "nt" and Path(executable).suffix.lower() != ".exe":
+    if not command_prefix(executable):
         return {**result, "reason": "请指定原生 .exe，批处理入口无法安全传递提示词"}
     if agent.id not in BUILTINS:
         return {**result, "reason": "已发现自定义程序，暂无认证或非交互适配器"}
     try:
         help_args = ["exec", "--help"] if agent.id == "codex" else ["--help"]
-        code, out, err = read_command([executable, *help_args], cwd, timeout)
+        code, out, err = read_command([*command_prefix(executable), *help_args], cwd, timeout)
         help_text = out + err
         print_flag = "Usage:" if agent.id == "codex" else "--print"
         if code or print_flag not in help_text:
@@ -167,12 +216,17 @@ def probe(agent, cwd, timeout=3):
             "claude": "--effort",
             "antigravity": "--effort",
         }[agent.id] in help_text
+        supported_permissions = [
+            mode for mode, flag in PERMISSIONS[agent.id].items()
+            if flag in help_text or (agent.id == "codex" and mode == "request" and "-s," in help_text)
+        ]
         result.update(noninteractive=True, model="--model" in help_text,
                       efforts=EFFORTS[agent.id] if effort_supported else [],
+                      permissions=supported_permissions,
                       reason="支持非交互入口，认证状态未知")
         if agent.id == "antigravity":
             # Older releases may have a login command without a status flag.
-            code, out, err = read_command([executable, "login", "--help"], cwd, timeout)
+            code, out, err = read_command([*command_prefix(executable), "login", "--help"], cwd, timeout)
             if code or "--status" not in out + err:
                 return result
         auth_args = {
@@ -180,7 +234,10 @@ def probe(agent, cwd, timeout=3):
             "claude": ["auth", "status"],
             "antigravity": ["login", "--status"],
         }[agent.id]
-        code, out, err = read_command([executable, *auth_args], cwd, timeout)
+        auth_command = [*command_prefix(executable), *auth_args]
+        code, out, err = read_command(auth_command, cwd, auth_timeout)
+        if agent.id == "antigravity" and code and antigravity_connection_error(out + err):
+            code, out, err = read_command(auth_command, cwd, auth_timeout)
         auth = "unknown"
         if agent.id == "codex":
             message = (out + err).casefold()
@@ -189,7 +246,17 @@ def probe(agent, cwd, timeout=3):
             elif "not logged in" in message:
                 auth = "signed_out"
         elif agent.id == "antigravity":
-            auth = {0: "signed_in", 1: "signed_out"}.get(code, "unknown")
+            message = (out + err).casefold()
+            if code == 0:
+                auth = "signed_in"
+            elif antigravity_connection_error(message):
+                result.update(state="unavailable", reason="Antigravity 登录检查无法连接 Google 服务，请重试")
+            elif code == 1 and any(marker in message for marker in (
+                "not signed in", "not logged in", "signed out", "no credentials", "login required",
+            )):
+                auth = "signed_out"
+            else:
+                result.update(state="unavailable", reason="Antigravity 无法确认登录状态，请在 CLI 检查")
         else:
             try:
                 status = json.loads(out)
@@ -215,7 +282,7 @@ MODEL_ID = re.compile(r"^[\w./:@-]{1,128}$")
 def _codex_models(executable, cwd, timeout):
     options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
     with subprocess.Popen(
-        [executable, "app-server", "--listen", "stdio://"],
+        [*command_prefix(executable), "app-server", "--listen", "stdio://"],
         cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **options,
     ) as process:
         replies = SimpleQueue()
@@ -295,8 +362,21 @@ def _codex_models(executable, cwd, timeout):
             reader.join(timeout=0.25)
 
 
+_AGY_EFFORT_SUFFIX = re.compile(r"^(.+)-(low|medium|high|xhigh|max|none)$", re.IGNORECASE)
+
+
+def normalize_antigravity_model(model, effort=""):
+    m = (model or "").strip()
+    e = (effort or "").strip()
+    if m and not e:
+        match = _AGY_EFFORT_SUFFIX.fullmatch(m)
+        if match:
+            return match.group(1), match.group(2).lower()
+    return m, e
+
+
 def _antigravity_models(executable, cwd, timeout):
-    code, out, err = read_command([executable, "models"], cwd, timeout)
+    code, out, err = read_command([*command_prefix(executable), "models"], cwd, timeout)
     message = (out + err).casefold()
     if code:
         if any(word in message for word in ("not logged in", "unauthorized", "sign in", "login required")):
@@ -313,8 +393,13 @@ def _antigravity_models(executable, cwd, timeout):
         if not MODEL_ID.fullmatch(mid) or mid in seen:
             continue
         seen.add(mid)
+        base_model, inferred_effort = normalize_antigravity_model(mid)
         label = parts[1].strip() if len(parts) > 1 and parts[1].strip() else mid
-        models.append({"id": mid, "label": label, "default": False})
+        entry = {"id": mid, "label": label, "default": False}
+        if inferred_effort:
+            entry["model"] = base_model
+            entry["effort"] = inferred_effort
+        models.append(entry)
     return {
         "status": "ok" if models else "empty",
         "models": models,
@@ -323,16 +408,149 @@ def _antigravity_models(executable, cwd, timeout):
     }
 
 
+class _NoModelRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _claude_models(cwd, timeout):
+    env = {}
+    current = None
+    for path in (
+        Path.home() / ".claude/settings.json",
+        Path(cwd) / ".claude/settings.json",
+        Path(cwd) / ".claude/settings.local.json",
+    ):
+        try:
+            settings = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(settings, dict):
+            continue
+        current = settings.get("model", current)
+        if isinstance(settings.get("env"), dict):
+            env.update(settings["env"])
+    env.update(os.environ)
+    secrets = [env.get(key) for key in ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY")]
+    secrets = [value for value in secrets if isinstance(value, str) and value]
+    models = []
+    seen = set()
+
+    def safe(value):
+        return isinstance(value, str) and not any(secret in value for secret in secrets)
+
+    def add(model, label, default=False):
+        if not safe(model) or not MODEL_ID.fullmatch(model):
+            return False
+        if model not in seen:
+            seen.add(model)
+            models.append({"id": model, "label": f"{model} ({label})", "default": default})
+        return True
+
+    add(current, "settings.json 当前配置", True)
+    for key in (
+        "ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+        "CLAUDE_CODE_SUBAGENT_MODEL",
+    ):
+        add(env.get(key), key, key == "ANTHROPIC_MODEL")
+
+    token = next(iter(secrets), None)
+    configured_base = env.get("ANTHROPIC_BASE_URL")
+    base = configured_base or "https://api.anthropic.com"
+    third_party = bool(configured_base)
+    reason = "??? API Token ? Key"
+    try:
+        parsed = urlsplit(base)
+        third_party = bool(configured_base) and parsed.hostname != "api.anthropic.com"
+        if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
+            raise ValueError("Invalid API URL")
+    except (TypeError, ValueError):
+        parsed = None
+        reason = "API ????"
+
+    if parsed is not None and token and (configured_base or env.get("ANTHROPIC_API_KEY")):
+        deadline = monotonic() + min(timeout, 12)
+        path = parsed.path.rstrip("/")
+        paths = [path]
+        if path.endswith("/anthropic"):
+            paths.append(path[:-len("/anthropic")])
+        opener = build_opener(_NoModelRedirect())
+        authentication_failed = False
+        for prefix in paths:
+            endpoint = parsed._replace(
+                path=prefix + ("/models" if prefix.endswith("/v1") else "/v1/models"),
+                fragment="",
+            ).geturl()
+            for attempt in range(3):
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    reason = "???????"
+                    break
+                try:
+                    request = Request(endpoint, headers={
+                        "Authorization": f"Bearer {token}",
+                        "x-api-key": token,
+                        "anthropic-version": "2023-06-01",
+                        "Accept": "application/json",
+                        "Connection": "close",
+                    }, method="GET")
+                    with opener.open(request, timeout=min(remaining, 5)) as response:
+                        payload = json.load(response)
+                    entries = payload.get("data", payload.get("models", [])) if isinstance(payload, dict) else []
+                    api_ids = []
+                    if isinstance(entries, list):
+                        for entry in entries:
+                            model = entry.get("id") if isinstance(entry, dict) else entry
+                            if safe(model) and MODEL_ID.fullmatch(model) and model not in api_ids:
+                                api_ids.append(model)
+                    if api_ids:
+                        defaults = [model for model in models if model["default"] and model["id"] in api_ids]
+                        default_ids = {model["id"] for model in defaults}
+                        return {"status": "ok", "models": defaults + [
+                            {"id": model, "label": f"{model} (API)", "default": False}
+                            for model in api_ids if model not in default_ids
+                        ], "source": parsed.hostname if safe(parsed.hostname) else "API", "reason": ""}
+                    reason = "API ?????????"
+                    break
+                except HTTPError as exc:
+                    code = exc.code
+                    exc.close()
+                    if code in (401, 403):
+                        reason = f"???? (HTTP {code})"
+                        authentication_failed = True
+                        break
+                    if code == 404:
+                        reason = "????????? (HTTP 404)"
+                        break
+                    reason = f"API ???? (HTTP {code})"
+                    if code not in (500, 502, 503, 504):
+                        break
+                except OSError:
+                    reason = "???????"
+                except ValueError:
+                    reason = "API ????????"
+                    break
+            if authentication_failed:
+                break
+    if not third_party:
+        for alias in ("sonnet", "opus", "haiku"):
+            add(alias, "Claude Code ????")
+    source = "????" if third_party else "?????????"
+    return {"status": "ok" if models else "empty", "models": models, "source": source,
+            "reason": f"{reason}????{source}????????????????"}
+
+
 def list_models(agent, cwd, timeout=15):
     base = {"id": agent.id, "models": [], "source": None}
     if agent.id not in BUILTINS:
         return {**base, "status": "unsupported", "reason": "当前自定义 Agent 不支持模型参数"}
     if agent.id == "claude":
-        return {**base, "status": "unsupported", "reason": "Claude Code CLI 暂未提供只读模型枚举命令，可选择 CLI 默认或手动输入"}
+        return {**base, **_claude_models(cwd, timeout)}
     executable = resolve(agent)
     if not executable:
         return {**base, "status": "missing", "reason": "找不到 CLI"}
-    if os.name == "nt" and Path(executable).suffix.lower() != ".exe":
+    if not command_prefix(executable):
         return {**base, "status": "missing", "reason": "请指定原生 .exe，批处理入口无法安全查询"}
     try:
         if agent.id == "codex":

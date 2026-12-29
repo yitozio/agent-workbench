@@ -40,7 +40,7 @@ def timestamp(value):
 def codex_limits(executable, cwd, timeout=15):
     """Use only the public initialize, account/read and rateLimits/read requests."""
     options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
-    with subprocess.Popen([executable, "app-server", "--listen", "stdio://"], cwd=cwd,
+    with subprocess.Popen([*command_prefix(executable), "app-server", "--listen", "stdio://"], cwd=cwd,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **options) as process:
         replies = SimpleQueue()
         deadline = monotonic() + timeout
@@ -135,7 +135,7 @@ def _antigravity_supports_json_usage(executable, cwd):
     with _HELP_CACHE_LOCK:
         if cache_key in _HELP_CACHE:
             return _HELP_CACHE[cache_key]
-    code, out, err = read_command([executable, "usage", "--help"], cwd, 5)
+    code, out, err = read_command([*command_prefix(executable), "usage", "--help"], cwd, 5)
     supported = code == 0 and "--json" in (out + err)
     with _HELP_CACHE_LOCK:
         _HELP_CACHE[cache_key] = supported
@@ -145,7 +145,7 @@ def _antigravity_supports_json_usage(executable, cwd):
 def antigravity_buckets(executable, cwd, timeout=18):
     if not _antigravity_supports_json_usage(executable, cwd):
         raise UsageUnavailable("unsupported", "当前 Antigravity 版本未提供 JSON 额度查询")
-    code, out, err = read_command([executable, "usage", "--json"], cwd, timeout)
+    code, out, err = read_command([*command_prefix(executable), "usage", "--json"], cwd, timeout)
     message = (out + err).casefold()
     if code and any(word in message for word in ("not logged in", "unauthorized", "sign in", "login required")):
         raise UsageUnavailable("unauthorized", "请先登录 Antigravity")
@@ -179,7 +179,7 @@ def quota_status(agent, cwd, *, refresh=False):
     if not info["source"]:
         return {**info, "status": "unsupported", "reason": "此 CLI 没有可用的额度适配器"}
     executable = resolve(agent)
-    if not executable or (os.name == "nt" and Path(executable).suffix.lower() != ".exe"):
+    if not command_prefix(executable):
         return {**info, "status": "missing", "reason": "未发现可查询额度的 CLI"}
     if not refresh:
         return {**info, "status": "pending", "reason": "尚未查询额度"}

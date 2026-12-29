@@ -309,6 +309,8 @@ function paintPullNote() {
 function setAutoPullMinutes(minutes) {
   try { localStorage.setItem("auto-pull-minutes", String(minutes)); } catch {}
   autoPull(true);
+  const control = document.querySelector("#config-outlook-panel select[aria-label=自动拉取间隔]");
+  if (control) control.value = String(minutes);
 }
 try { pullNote = localStorage.getItem("outlook-last-pull-note") || ""; } catch {}
 setInterval(() => autoPull(), 30000);

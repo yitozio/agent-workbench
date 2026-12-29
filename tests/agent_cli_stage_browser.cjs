@@ -75,7 +75,24 @@ async function poll(check) {
     const shot=await send('Page.captureScreenshot',{format:'png'});
     fs.writeFileSync(path.join(output,name+'.png'),Buffer.from(shot.data,'base64'));
   };
-  await screenshot('stage-buttons');
+  assert.equal(await evaluate("document.querySelector('[popovertarget=agent-cli-planning-codex] .agent-cli-stage-model').title"), "gpt-5.4");
+  assert.match(await evaluate("document.querySelector('[popovertarget=agent-cli-execution-claude]').textContent"), /low/);
+  const verifyRows = async () => {
+    assert.equal(await evaluate(`[...document.querySelectorAll(".agent-cli-stage-buttons")].every(group => {
+      const rows = [...group.querySelectorAll(".agent-cli-stage-trigger")];
+      return rows.every((row, i) => {
+        const bounds = row.getBoundingClientRect();
+        const cells = [...row.children];
+        return !row.textContent.includes("默认") &&
+          cells.every(cell => getComputedStyle(cell).whiteSpace === "nowrap" &&
+            cell.getBoundingClientRect().top === cells[0].getBoundingClientRect().top) &&
+          bounds.width === group.getBoundingClientRect().width &&
+          (!i || bounds.top >= rows[i - 1].getBoundingClientRect().bottom);
+      });
+    })`), true);
+  };
+  await verifyRows();
+  await screenshot('stage-buttons-row');
   const open=async id=>{
     await evaluate(`document.querySelector('[popovertarget="${id}"]').click()`);
     await poll(()=>evaluate(`document.getElementById('${id}').matches(':popover-open')`));
@@ -95,16 +112,31 @@ async function poll(check) {
   await evaluate("(()=>{const s=document.querySelector(':popover-open .agent-cli-model-field select');s.value='__custom__';s.dispatchEvent(new Event('change'));const i=document.querySelector(':popover-open .agent-cli-model-custom');i.value='planned';i.dispatchEvent(new Event('input'));[...document.querySelectorAll(':popover-open button')].find(e=>e.innerText==='\u5e94\u7528').click()})()");
   assert.equal(await evaluate("agentCLISettings.planning_alternatives[0].model"),'planned');
   assert.equal(await evaluate("agentCLISettings.execution.model"),'sonnet');
+  await open(planning);
+  await evaluate("document.querySelector(':popover-open [aria-label=顺序]').value='0';document.querySelector(':popover-open .agent-cli-stage-actions button:last-child').click()");
+  assert.equal(await evaluate("agentCLISettings.planning.agent"), "claude");
+  assert.match(await evaluate("document.querySelector('[popovertarget=agent-cli-planning-claude]').textContent"), /Claude.*planned.*medium/);
+  await open(planning);
+  await evaluate("document.querySelector(':popover-open .agent-cli-stage-actions button:first-child').click()");
+  assert.equal(await evaluate("agentCLISettings.planning.agent"), "codex");
   await open(execution);
   await evaluate("updateAgentCLI(true)");
   await poll(()=>evaluate("!agentCLIBusy"));
   const saved=await (await fetch('http://127.0.0.1:18785/api/settings/agent-cli')).json();
-  assert.equal(saved.planning_alternatives[0].model,'planned');
+  assert.equal(saved.planning.agent,'codex');
+  assert.equal(saved.planning_alternatives[0].agent,'antigravity');
   assert.equal(saved.execution.model,'sonnet');
   assert.equal(saved.agents.some(a=>a.enabled),false);
   await send('Emulation.setDeviceMetricsOverride',{width:390,height:760,deviceScaleFactor:1,mobile:false});
-  await evaluate(`document.querySelector('[popovertarget="${planning}"]').scrollIntoView()`);
-  await open(planning);
+  await send('Page.reload');
+  await poll(async () => {
+    await evaluate("if(typeof switchView === 'function' && view !== 'agent-config') switchView('agent-config')");
+    return evaluate("document.querySelector('[popovertarget=agent-cli-planning-codex] .agent-cli-stage-model')?.title === 'gpt-5.4'");
+  });
+  await verifyRows();
+  await evaluate("document.querySelector('[popovertarget=agent-cli-planning-codex]').scrollIntoView()");
+  await screenshot("stage-buttons-row-narrow");
+  await open('agent-cli-planning-codex');
   await poll(()=>evaluate("(()=>{const r=document.querySelector(':popover-open').getBoundingClientRect();return r.left>=0&&r.right<=innerWidth&&r.top>=0&&r.bottom<=innerHeight})()"));
   await screenshot('stage-menu-narrow');
   await send("Input.dispatchMouseEvent", {type:"mousePressed", x:3, y:3, button:"left", clickCount:1});

@@ -1170,3 +1170,15 @@ def test_execution_summary_prompt_formats():
     assert "保留现有「执行总结」" in planning_returned
     assert "## 执行总结\n\n## 执行记录" in planning_returned
     assert "## 执行总结\n\n## 执行记录" in tasks.TEMPLATE
+
+
+def test_outlook_targets_settings_preserve_other_config(setup, tmp_path):
+    request, _ = setup
+    desired = {"event": ["test-cal"], "todo": ["test-list"], "contact": ["test-contacts"]}
+    assert call(request, "PUT", "/settings/outlook-targets", json=desired) == desired
+    assert call(request, "GET", "/state")["allow"] == desired
+    config = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    assert config["outlook_client_id"] == ""
+    rejected = request("PUT", "/api/settings/outlook-targets", json={"event": []})
+    assert rejected.status_code == 422
+    assert call(request, "GET", "/state")["allow"] == desired

@@ -62,7 +62,7 @@
         <button class="nav" data-view="todo">待办</button>
         <button class="nav" data-view="contacts">联系人</button>
         <button class="nav" data-view="workload">工作量</button>
-        <button class="nav" data-view="agent-config">Agent 配置</button>
+        <button class="nav" data-view="agent-config">配置</button>
       </nav>
       <div class="top-actions">
         <span id="outlook-job-status" role="status"></span>
@@ -224,7 +224,25 @@
         <section id="home-view" class="home-view" aria-label="今天" hidden></section>
         <section id="board-view" class="board-view" aria-label="项目看板" hidden></section>
         <section id="workload-view" aria-label="工作量" hidden></section>
-        <section id="agent-config-view" aria-label="Agent CLI 配置" hidden></section>
+        <section id="agent-config-view" aria-label="配置" hidden>
+          <div id="config-toolbar" class="config-toolbar">
+            <nav id="config-subtabs" class="config-subtabs" aria-label="配置子标签">
+              <button type="button" class="active" aria-current="page" data-config-tab="cli">CLI</button>
+              <button type="button" data-config-tab="colors">配色</button>
+              <button type="button" data-config-tab="outlook">Outlook 同步</button>
+              <button type="button" data-config-tab="interaction">交互</button>
+            </nav>
+            <div id="config-save-area" class="config-save-area">
+              <span id="config-save-status" class="config-save-status" role="status" aria-live="polite"></span>
+              <button type="button" id="config-discard" class="outline" disabled>放弃更改</button>
+              <button type="button" id="config-save" class="primary" disabled>保存</button>
+            </div>
+          </div>
+          <div id="config-cli-panel" class="config-panel"></div>
+          <div id="config-colors-panel" class="config-panel" hidden></div>
+          <div id="config-outlook-panel" class="config-panel" hidden></div>
+          <div id="config-interaction-panel" class="config-panel" hidden></div>
+        </section>
         <section id="projects-view" class="projects-view" aria-label="项目管理" hidden></section>
         <section id="calendar-view" aria-label="日历" hidden>
           <p class="outlook-missing" hidden>未配置 Outlook，见 README『连接 Outlook』。本地日程和待办照常可用。</p>

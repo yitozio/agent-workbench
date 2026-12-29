@@ -102,10 +102,10 @@ def test_settings_persist_and_reject_invalid_input(tmp_path):
         response = client.get(endpoint)
         assert "sensitive-value" not in response.text
         saved = response.json()
-        assert saved["planning"] == payload["planning"]
-        assert saved["execution"] == payload["execution"]
-        assert saved["planning_alternatives"] == payload["planning_alternatives"]
-        assert saved["execution_alternatives"] == payload["execution_alternatives"]
+        assert saved["planning"] == {**payload["planning"], "permission": "turbo"}
+        assert saved["execution"] == {**payload["execution"], "permission": "turbo"}
+        assert saved["planning_alternatives"] == [{**item, "permission": "turbo"} for item in payload["planning_alternatives"]]
+        assert saved["execution_alternatives"] == [{**item, "permission": "turbo"} for item in payload["execution_alternatives"]]
         assert "custom-test" in saved["missing"]
         assert {item["id"] for item in saved["agents"]} == {*agent_cli.BUILTINS, "custom-test"}
         assert all(item["enabled"] is False and item["probe"]["state"] == "off" for item in saved["agents"])
@@ -318,8 +318,14 @@ def test_list_models_adapters_gates_and_late_cancellation(tmp_path, monkeypatch)
     assert agy_res["status"] == "ok" and agy_res["source"] == "Antigravity CLI (agy models)"
     assert [m["id"] for m in agy_res["models"]] == ["gemini-4-neon-high", "claude-sonnet-5-5-medium"]
 
-    # 2. Claude & custom unsupported
-    assert agent_cli.list_models(agent_cli.Agent(id="claude", name="Claude Code"), home)["status"] == "unsupported"
+    # 2. Claude uses configuration and aliases, custom remains unsupported
+    monkeypatch.setattr(agent_cli.Path, "home", lambda: home)
+    for key in list(agent_cli.os.environ):
+        if key.startswith("ANTHROPIC_") or key == "CLAUDE_CODE_SUBAGENT_MODEL":
+            monkeypatch.delenv(key)
+    (home / ".claude").mkdir()
+    (home / ".claude/settings.json").write_text(json.dumps({"model": "test-model"}))
+    assert agent_cli.list_models(agent_cli.Agent(id="claude", name="Claude Code"), home)["status"] == "ok"
     assert agent_cli.list_models(agent_cli.Agent(id="custom-x", name="Custom"), home)["status"] == "unsupported"
 
     # 3. Codex app-server mocked + timeout + signed_out + gate + late disable
@@ -347,6 +353,11 @@ def test_list_models_adapters_gates_and_late_cancellation(tmp_path, monkeypatch)
     with TestClient(create_app(home=home)) as client:
         # Closed CLI rejects /models
         assert client.post("/api/settings/agent-cli/codex/models").status_code == 400
+
+        assert client.post("/api/settings/agent-cli/claude/enable").status_code == 200
+        claude = client.post("/api/settings/agent-cli/claude/models").json()
+        assert claude["status"] == "ok"
+        assert [m["id"] for m in claude["models"]] == ["test-model", "sonnet", "opus", "haiku"]
 
         # Enable codex and query models
         assert client.post("/api/settings/agent-cli/codex/enable").status_code == 200
@@ -380,3 +391,259 @@ def test_list_models_adapters_gates_and_late_cancellation(tmp_path, monkeypatch)
         agent_cli.Agent(id="codex", name="Codex"), agent_cli.Stage(agent="codex", model="gpt-6.3-astra", effort=""), "planning"
     ).command("hi")
     assert "--model" in argv_set and "gpt-6.3-astra" in argv_set
+
+def test_explicit_probe_uses_longer_timeout_for_antigravity(tmp_path, monkeypatch):
+    monkeypatch.setattr(agent_cli, "resolve", lambda agent: "fixture.exe")
+    calls = []
+
+    def read_command(argv, cwd, timeout):
+        calls.append((argv[1:], timeout))
+        return 0, "Usage: --print --model --effort --status logged in", ""
+
+    monkeypatch.setattr(agent_cli, "read_command", read_command)
+    agents = {agent.id: agent for agent in agent_cli.Settings().catalog()}
+    runtime = agent_cli.CLIRuntimeState()
+    assert runtime.enable(agents["antigravity"], tmp_path)["state"] == "available"
+    assert calls == [(["--help"], 9), (["login", "--help"], 9), (["login", "--status"], 25)]
+    calls.clear()
+    assert runtime.enable(agents["codex"], tmp_path)["state"] == "available"
+    assert calls == [(["exec", "--help"], 3), (["login", "status"], 3)]
+
+def test_antigravity_retries_transient_login_failure(tmp_path, monkeypatch):
+    monkeypatch.setattr(agent_cli, "resolve", lambda agent: "agy.exe")
+    statuses = iter([(1, "", "Eligibility check failed: EOF"), (0, "Signed in", "")])
+    checks = []
+
+    def read_command(argv, cwd, timeout):
+        if argv[-1] == "--help":
+            return 0, "--print --status", ""
+        checks.append(timeout)
+        return next(statuses)
+
+    monkeypatch.setattr(agent_cli, "read_command", read_command)
+    agent = agent_cli.Agent(id="antigravity", name="Antigravity")
+    result = agent_cli.probe(agent, tmp_path)
+    assert result["state"] == "available"
+    assert checks == [25, 25]
+
+
+def test_stage_permission_validation_and_probe_detection(tmp_path, monkeypatch):
+    # Legacy config without permission field defaults to "turbo"
+    legacy = agent_cli.Settings.model_validate({
+        "planning": {"agent": "codex", "model": "", "effort": "high"},
+        "execution": {"agent": "antigravity"},
+    })
+    assert legacy.planning.permission == "turbo"
+    assert legacy.execution.permission == "turbo"
+
+    # Valid permission modes accepted for builtins
+    valid = agent_cli.Settings.model_validate({
+        "planning": {"agent": "antigravity", "permission": "request"},
+        "execution": {"agent": "codex", "permission": "auto"},
+    })
+    assert valid.planning.permission == "request"
+    assert valid.execution.permission == "auto"
+
+    # Custom agent rejects permission mode
+    with pytest.raises(ValueError, match="权限模式"):
+        agent_cli.Settings.model_validate({
+            "agents": [{"id": "custom-one", "name": "One"}],
+            "planning": {"agent": "custom-one", "permission": "turbo"},
+        })
+
+    # probe() detects permission flags from --help output
+    monkeypatch.setattr(agent_cli, "resolve", lambda agent: "agy.exe")
+    monkeypatch.setattr(agent_cli, "read_command", lambda argv, cwd, timeout: (
+        0, "--print --status --mode --dangerously-skip-permissions", ""
+    ))
+    res = agent_cli.probe(agent_cli.Agent(id="antigravity", name="Antigravity"), tmp_path)
+    assert set(res["permissions"]) == {"request", "auto", "turbo"}
+
+
+def test_quota_refresh_settings_defaults_validation_and_persistence(tmp_path):
+    endpoint = "/api/settings/agent-cli"
+    (tmp_path / "config.json").write_text(json.dumps({"agent_cli": {}}), encoding="utf-8")
+
+    with TestClient(create_app(home=tmp_path)) as client:
+        initial = client.get(endpoint).json()
+        assert initial["quota_refresh_mode"] == "after_run"
+        assert initial["quota_refresh_interval_minutes"] == 10
+
+        for bad in (
+            {"quota_refresh_mode": "hourly"},
+            {"quota_refresh_mode": "interval", "quota_refresh_interval_minutes": 0},
+            {"quota_refresh_mode": "interval", "quota_refresh_interval_minutes": 1441},
+            {"quota_refresh_mode": "interval", "quota_refresh_interval_minutes": "abc"},
+        ):
+            assert client.put(endpoint, json=bad).status_code == 422
+
+        saved = client.put(
+            endpoint,
+            json={"quota_refresh_mode": "interval", "quota_refresh_interval_minutes": 5},
+        )
+        assert saved.status_code == 200
+        assert saved.json()["quota_refresh_mode"] == "interval"
+        assert saved.json()["quota_refresh_interval_minutes"] == 5
+
+    with TestClient(create_app(home=tmp_path)) as client:
+        reloaded = client.get(endpoint).json()
+        assert reloaded["quota_refresh_mode"] == "interval"
+        assert reloaded["quota_refresh_interval_minutes"] == 5
+        manual = client.put(
+            endpoint,
+            json={"quota_refresh_mode": "manual", "quota_refresh_interval_minutes": 1440},
+        )
+        assert manual.status_code == 200
+        assert manual.json()["quota_refresh_mode"] == "manual"
+        assert manual.json()["quota_refresh_interval_minutes"] == 1440
+
+
+def test_safe_npm_shim(tmp_path):
+    import os
+    import pytest
+    from workbench.agent_cli import command_prefix
+    if os.name != "nt":
+        pytest.skip("Windows npm shim")
+    package = tmp_path / "node_modules" / "pkg"
+    package.mkdir(parents=True)
+    exe = package / "cli.exe"
+    exe.touch()
+    script = package / "cli.js"
+    script.touch()
+    node = tmp_path / "node.exe"
+    node.touch()
+    shim = tmp_path / "cli.cmd"
+    shim.write_text(r'"%dp0%\node_modules\pkg\cli.exe" %*')
+    assert command_prefix(str(shim)) == [str(exe)]
+    shim.write_text(r'"%dp0%\node_modules\pkg\cli.js" %*')
+    assert command_prefix(str(shim)) == [str(node), str(script)]
+    shim.write_text('echo malicious\n' + r'"%dp0%\node_modules\pkg\cli.exe" %*')
+    assert command_prefix(str(shim)) == []
+    shim.write_text(r'"%dp0%\node_modules\pkg\missing.exe" %*')
+    assert command_prefix(str(shim)) == []
+
+@pytest.mark.parametrize("mode", ["api", "retry", "503", "timeout", "404", "401", "no-key", "official", "empty"])
+def test_claude_models_layers(tmp_path, monkeypatch, mode):
+    import io
+    from pathlib import Path
+    from urllib.error import HTTPError, URLError
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    for key in list(agent_cli.os.environ):
+        if key.startswith("ANTHROPIC_") or key == "CLAUDE_CODE_SUBAGENT_MODEL":
+            monkeypatch.delenv(key)
+    settings = tmp_path / ".claude"
+    settings.mkdir()
+    env = {"ANTHROPIC_BASE_URL": "https://example.invalid/anthropic",
+           "ANTHROPIC_MODEL": "configured-env"}
+    if mode not in ("no-key", "official", "empty"):
+        env["ANTHROPIC_AUTH_TOKEN"] = "test-secret"
+    if mode == "official":
+        env["ANTHROPIC_BASE_URL"] = "https://API.ANTHROPIC.COM"
+    (settings / "settings.json").write_text(json.dumps({"model": "configured", "env": env}))
+    project = tmp_path / "project"
+    (project / ".claude").mkdir(parents=True)
+    (project / ".claude/settings.local.json").write_text(json.dumps({
+        "model": "project-model", "env": {"ANTHROPIC_MODEL": "project-env"}
+    }))
+    monkeypatch.setenv("ANTHROPIC_MODEL", "process-env")
+    if mode == "empty":
+        (settings / "settings.json").write_text(json.dumps({"env": env | {"ANTHROPIC_MODEL": ""}}))
+        (project / ".claude/settings.local.json").unlink()
+        monkeypatch.delenv("ANTHROPIC_MODEL")
+    requests = []
+
+    class Opener:
+        def open(self, request, timeout):
+            requests.append(request)
+            assert request.get_method() == "GET"
+            assert request.get_header("Authorization") == "Bearer test-secret"
+            assert request.get_header("X-api-key") == "test-secret"
+            assert 0 < timeout <= 5
+            assert request.get_header("Connection") == "close"
+            assert request.get_header("Accept") == "application/json"
+            if mode == "retry" and len(requests) == 1:
+                raise URLError("test-secret")
+            if mode == "503" and len(requests) == 1:
+                raise HTTPError(request.full_url, 503, "test-secret", {}, None)
+            if mode == "401":
+                raise HTTPError(request.full_url, 401, "test-secret", {}, None)
+            if mode == "timeout":
+                raise TimeoutError("test-secret")
+            if mode == "404" or (mode == "api" and request.full_url.endswith("/anthropic/v1/models")):
+                raise HTTPError(request.full_url, 404, "test-secret", {}, None)
+            return io.BytesIO(json.dumps({"models" if mode == "retry" else "data": [
+                {"id": "deepseek-chat"}, {"id": "project-model"}, {"id": "test-secret"},
+                {"id": "invalid model"}, {"id": []},
+            ]}).encode())
+
+    monkeypatch.setattr(agent_cli, "build_opener", lambda *args: Opener())
+    result = agent_cli.list_models(agent_cli.Agent(id="claude", name="Claude Code"), project)
+    ids = [model["id"] for model in result["models"]]
+    assert "test-secret" not in json.dumps(result)
+    if mode in ("api", "retry", "503"):
+        assert result["status"] == "ok"
+        assert ids == ["project-model", "deepseek-chat"]
+        assert result["models"][0]["default"] is True
+        assert result["source"] == "example.invalid"
+        assert len(requests) == 2
+        assert requests[0].full_url == "https://example.invalid/anthropic/v1/models"
+        assert requests[1].full_url == (
+            "https://example.invalid/v1/models" if mode == "api" else requests[0].full_url
+        )
+    elif mode == "empty":
+        assert result["status"] == "empty" and not ids and not requests
+    else:
+        assert result["status"] == "ok"
+        assert ids == ["project-model", "process-env"] + (
+            ["sonnet", "opus", "haiku"] if mode == "official" else []
+        )
+        expected = {"timeout": "???????", "404": "HTTP 404", "401": "HTTP 401",
+                    "no-key": "???", "official": "???"}
+        assert expected[mode] in result["reason"]
+        assert len(requests) == {"timeout": 6, "404": 2, "401": 1, "no-key": 0, "official": 0}[mode]
+
+
+def test_agent_quota_auto_refresh_toggle_persists_and_defaults_on(tmp_path, monkeypatch):
+    old_home = tmp_path / "legacy"
+    old_home.mkdir()
+    (old_home / "config.json").write_text(json.dumps({
+        "agent_cli": {
+            "agents": [{"id": "codex", "name": "Codex", "executable": "codex", "active": True}],
+            "quota_refresh_mode": "manual",
+        }
+    }), encoding="utf-8")
+    with TestClient(create_app(home=old_home)) as legacy:
+        settings = legacy.get("/api/settings/agent-cli").json()
+        codex = next(item for item in settings["agents"] if item["id"] == "codex")
+        assert codex["quota_auto_refresh"] is True
+        assert codex["supports_quota"] is True
+        claude = next(item for item in settings["agents"] if item["id"] == "claude")
+        assert claude["supports_quota"] is False
+
+    with TestClient(create_app(home=tmp_path)) as client:
+        settings = client.get("/api/settings/agent-cli").json()
+        assert next(item for item in settings["agents"] if item["id"] == "codex")["quota_auto_refresh"] is True
+        stats = {row["id"]: row for row in client.get("/api/agent-stats").json()["agents"]}
+        assert stats["codex"]["quota_auto_refresh"] is True and stats["codex"]["supports_quota"] is True
+        assert stats["claude"]["quota_auto_refresh"] is True and stats["claude"]["supports_quota"] is False
+
+        endpoint = "/api/settings/agent-cli/codex/quota-auto-refresh"
+        assert client.put("/api/settings/agent-cli/nope/quota-auto-refresh", json={"enabled": False}).status_code == 404
+        assert client.put(endpoint, json={"enabled": "not-a-bool"}).status_code == 422
+        response = client.put(endpoint, json={"enabled": False})
+        assert response.status_code == 200
+        body = response.json()
+        assert body["enabled"] is False and body["quota_auto_refresh"] is False
+        saved = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+        entry = next(item for item in saved["agent_cli"]["agents"] if item["id"] == "codex")
+        assert entry["quota_auto_refresh"] is False
+        settings = client.get("/api/settings/agent-cli").json()
+        assert next(item for item in settings["agents"] if item["id"] == "codex")["quota_auto_refresh"] is False
+        assert next(item for item in settings["agents"] if item["id"] == "antigravity")["quota_auto_refresh"] is True
+        stats = {row["id"]: row for row in client.get("/api/agent-stats").json()["agents"]}
+        assert stats["codex"]["quota_auto_refresh"] is False
+
+        assert client.put(endpoint, json={"enabled": True}).json()["quota_auto_refresh"] is True
+        saved = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+        assert next(item for item in saved["agent_cli"]["agents"] if item["id"] == "codex")["quota_auto_refresh"] is True

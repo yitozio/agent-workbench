@@ -3785,6 +3785,7 @@ async function switchView(name) {
     setCalendarSelection(new Set());
     calendarRangeKey = undefined;
   }
+  if (name === "agent-config" && view !== name) selectConfigTab("cli");
   view = name;
   const subtabsBar = $("projects-subtabs");
   if (subtabsBar) subtabsBar.hidden = name !== "projects";

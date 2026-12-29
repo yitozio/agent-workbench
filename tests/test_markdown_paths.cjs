@@ -5,7 +5,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
-const context = vm.createContext({});
+const preferences = new Map();
+const context = vm.createContext({localStorage: {getItem: key => preferences.get(key)}});
 vm.runInContext(fs.readFileSync(path.join(__dirname, "../web/static/markdown.js"), "utf8"), context);
 const render = (text, options = {paths: true}) => context.markdownHtml(text, () => "/img/a.png", options);
 const hint = full => full + "\n点击打开 · Ctrl+点击复制路径 · Shift+拖拽选择";

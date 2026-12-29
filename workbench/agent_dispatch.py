@@ -10,7 +10,8 @@ from pathlib import Path
 from threading import Event, RLock, Thread
 from uuid import uuid4
 
-from workbench.agent_cli import probe, resolve, stop_process
+from workbench.agent_cli import antigravity_connection_error, normalize_antigravity_model, resolve, command_prefix, stop_process, Agent, Stage, AttachedProcess, process_identity
+from workbench.tasks import task_dir, read_task, reconcile_cli_cards, _needs_cli_review, STATUSES
 
 SESSION_ID = re.compile(r"^[a-zA-Z0-9_-]{1,100}$")
 
@@ -59,6 +60,7 @@ class CLIAdapter:
         self.agent = agent
         self.settings = settings
         self.stage = stage
+        self.permission = getattr(settings, "permission", "") or "turbo"
 
     def workspace(self, cwd):
         # All three documented headless entry points accept a working directory.
@@ -76,17 +78,32 @@ class CLIAdapter:
 
     def command(self, prompt):
         executable = resolve(self.agent)
-        if not executable or (os.name == "nt" and Path(executable).suffix.lower() != ".exe"):
+        if not command_prefix(executable):
             raise ValueError("找不到可安全启动的 CLI")
         model, effort = self.settings.model, self.settings.effort
         if self.agent.id == "codex":
             options = ["exec", "--json", "--skip-git-repo-check"]
+            if permission == "request":
+                options += ["-s", "read-only"]
+            elif permission == "auto":
+                options += ["--full-auto"]
+            elif permission == "turbo":
+                options += ["--dangerously-bypass-approvals-and-sandbox"]
             if effort:
                 options += ["-c", "model_reasoning_effort=" + json.dumps(effort)]
         elif self.agent.id == "claude":
-            options = ["--print", "--output-format", "stream-json", "--verbose", "--permission-mode", "default"]
+            mode = {"request": "default", "auto": "acceptEdits", "turbo": "bypassPermissions"}.get(permission, "default")
+            options = ["--print", "--output-format", "stream-json", "--verbose"]
+            if permission:
+                options += ["--permission-mode", mode]
         elif self.agent.id == "antigravity":
             options = ["--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands"]
+            if permission == "request":
+                options += ["--mode", "plan"]
+            elif permission == "auto":
+                options += ["--mode", "auto"]
+            elif permission == "turbo":
+                options += ["--dangerously-skip-permissions"]
             prompt = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
         else:
             raise ValueError("自定义 CLI 暂无非交互适配器，可以复制提示词")
@@ -96,7 +113,7 @@ class CLIAdapter:
             options += ["--effort", effort]
         if self.agent.id == "codex":
             options += ["-"]
-        return [executable, *options], prompt.encode("utf-8")
+        return [*command_prefix(executable), *options], prompt.encode("utf-8")
 
     def launch(self, cwd, decision, full, update):
         if decision["mode"] == "register":
@@ -166,7 +183,7 @@ class RunStore:
                 prepare()
                 process, payload = adapter.launch(cwd, decision, full, update)
             except (OSError, ValueError) as error:
-                self.finish(run_id, "failed")
+                self.finish(run_id, "failed", reason="未能启动 CLI，请检查配置后重试")
                 rollback()
                 raise ValueError("未能启动 CLI。请检查配置后重试") from error
             except Exception:
@@ -183,7 +200,7 @@ class RunStore:
     def stop(self, run_id):
         with self.lock:
             entry = self.processes.get(run_id)
-            if not entry or entry[0].poll() is not None:
+            if not entry:
                 raise ValueError("该运行已结束或不受当前工作台进程管理")
             process, stopping = entry
             stopping.set()
@@ -235,10 +252,10 @@ class RunStore:
             with self.lock:
                 self.processes.pop(run_id, None)
 
-    def finish(self, run_id, result, code=None, session=None):
+    def finish(self, run_id, result, code=None, session=None, *, reason=None):
         with closing(self.connect()) as db, db:
-            db.execute("UPDATE cli_runs SET ended = ?, result = ?, exit_code = ?, session = COALESCE(?, session) WHERE id = ?",
-                       (timestamp(), result, code, session, run_id))
+            db.execute("UPDATE cli_runs SET ended = ?, result = ?, exit_code = ?, session = COALESCE(?, session), reason = COALESCE(?, reason) WHERE id = ?",
+                       (timestamp(), result, code, session, reason, run_id))
 
     def counts(self):
         unique = {}
