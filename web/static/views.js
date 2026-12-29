@@ -689,21 +689,43 @@ function taskMatchesStatus(item, status) {
 function taskRow(item, listColors, categoryColors, selectable = false) {
   const complete = item.status === "completed";
   const recordKey = calendarSourceKey(item, "todo");
-  const box = el("input", {
-    type: "checkbox", "aria-label": (complete ? "取消完成 " : "完成 ") + item.title,
-    disabled: !writable(item),
-  });
-  box.checked = complete;
-  box.addEventListener("change", () => action(box, async () => {
-    try {
-      await api("/items/" + item.local_id, "PATCH", {status: box.checked ? "completed" : "notStarted"});
-    } catch (error) {
-      box.checked = complete;
-      throw error;
-    }
+  const selectCheckbox = selectable && view === "home";
+  const toggleComplete = (control = null) => action(control, async () => {
+    await api("/items/" + item.local_id, "PATCH", {status: complete ? "notStarted" : "completed"});
     localSaveToast();
     await reload().catch(error => toast("已保存到本地，但刷新失败：" + error.message, "warning"));
-  }));
+  });
+  const box = el("input", {
+    type: "checkbox",
+    "aria-label": selectCheckbox
+      ? ("选择 " + item.title)
+      : ((complete ? "取消完成 " : "完成 ") + item.title),
+    disabled: selectCheckbox ? false : !writable(item),
+  });
+  if (selectCheckbox) {
+    box.checked = todoPicked.has(item.local_id);
+    box.addEventListener("click", event => {
+      event.stopPropagation();
+      const ids = event.shiftKey
+        ? selectionRange([...todoVisibleRows.keys()], todoAnchor, item.local_id)
+        : [item.local_id];
+      const mode = event.shiftKey ? "add" : "toggle";
+      setTodoSelection(calendarSelection(todoPicked, ids, mode));
+      todoAnchor = item.local_id;
+    });
+  } else {
+    box.checked = complete;
+    box.addEventListener("change", () => action(box, async () => {
+      try {
+        await api("/items/" + item.local_id, "PATCH", {status: box.checked ? "completed" : "notStarted"});
+      } catch (error) {
+        box.checked = complete;
+        throw error;
+      }
+      localSaveToast();
+      await reload().catch(error => toast("已保存到本地，但刷新失败：" + error.message, "warning"));
+    }));
+  }
   const overdue = taskMatchesStatus(item, "overdue");
   const due = item.due_date ? dateLabel(item.due_date, item.due_date.slice(0, 4) !== state.today.slice(0, 4)) : "无截止日期";
   const categories = categoryColors && (item.categories || []).map(name =>
@@ -742,7 +764,7 @@ function taskRow(item, listColors, categoryColors, selectable = false) {
       ...(useModal ? [] : [{label: "展开", run: inline.show}]),
       {label: "编辑", run: editItem, disabled: !useModal && inline.readOnly},
       {label: "复制标题", run: () => navigator.clipboard.writeText(item.title)},
-      {label: complete ? "重新打开" : "标记完成", run: () => box.click(), disabled: inline.readOnly},
+      {label: complete ? "重新打开" : "标记完成", run: () => toggleComplete(), disabled: inline.readOnly},
       ...(!calendarRecord(recordKey) ? [{label: "安排到日历…", run: () => openScheduleTodos([item])}] : []),
       ...(complete || calendarRecord(recordKey)?.method === "scheduled" ? calendarRecordMenu(recordKey) : []),
       {label: "移到项目待办", disabled: !writable(item) || (complete && Boolean(state.moved?.[item.local_id])),
@@ -807,11 +829,18 @@ function clearTodoSelection() {
 
 function setTodoSelection(selection) {
   todoPicked = selection;
-  for (const [id, row] of todoVisibleRows) row.classList.toggle("picked", selection.has(id));
+  for (const [id, row] of todoVisibleRows) {
+    const picked = selection.has(id);
+    row.classList.toggle("picked", picked);
+    if (view === "home") {
+      const box = row.querySelector('input[type="checkbox"]');
+      if (box) box.checked = picked;
+    }
+  }
   if (view === "home" && selection.size) clearPicked();
   const toolbar = $("todo-selection");
   if (!toolbar) return;
-  const show = selection.size > 0 && (view === "todo" || (view === "home" && selection.size > 1));
+  const show = selection.size > 0 && (view === "todo" || view === "home");
   toolbar.hidden = !show;
   toolbar.replaceChildren(...(show ? [
     el("span", {role: "status"}, "已选 " + selection.size + " 条"),
@@ -899,7 +928,8 @@ function bindTodoSelection(list, {home = false} = {}) {
         clearTodoSelection();
       });
       document.addEventListener("keydown", event => {
-        if (event.key === "Escape" && view === "home" && todoPicked.size && !$("dialog").open && !$("item-dialog").open && !event.defaultPrevented) {
+        if (event.key === "Escape" && view === "home" && todoPicked.size && !$("dialog").open && !$("item-dialog").open &&
+            !event.defaultPrevented && !(event.target instanceof Element && event.target.closest("input:not([type=checkbox]), textarea, select, [contenteditable=true]"))) {
           clearTodoSelection();
         }
       });

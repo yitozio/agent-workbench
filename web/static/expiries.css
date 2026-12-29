@@ -9,11 +9,19 @@
 .expiry-row {
   display: flex;
   align-items: center;
-  gap: .6rem;
-  padding: .3rem 0;
+  padding: 3px 12px;
+  min-width: 0;
+  min-height: 30px;
+  flex-wrap: nowrap;
+  gap: 8px;
+  cursor: pointer;
 }
-.expiry-row .expiry-title { flex: 1; text-align: left; }
-.expiry-row.expiry-overdue .todo-meta { color: var(--sys-red, #ff3b30); }
+.expiry-row .expiry-title {
+  display: block; flex: 1 1 0; min-width: 0; padding: 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: left;
+}
+.expiry-row.expiry-overdue { color: #b45309; }
+.expiry-row.expiry-overdue .expiry-title { color: inherit; }
 .expiry-form { display: grid; gap: .6rem; }
 .expiry-calc-error { color: #b45309; font-size: 12px; }
 

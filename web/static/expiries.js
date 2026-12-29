@@ -3,6 +3,9 @@
 // Expiry reminders ("到期提醒"): things with a validity period, shown on the calendar and on 今天.
 let expiryList = [];
 let expiryFilter = "active";
+let expiryLocatedId = null;
+let expiryLocateTimer;
+let expirySyncTarget = "";
 const repeatLabels = {none: "不重复", monthly: "每月", yearly: "每年"};
 const calcModeLabels = [
   ["standard", "标准公历"],
@@ -155,30 +158,78 @@ function expiryDone(entry) {
   "outline expiry-done", {title: "不再续期，标记为已处理"});
 }
 
-function expiryRow(entry) {
+function expiryTitlePreference() {
+  const stored = readStored("wb-expiry-title", {});
+  return {
+    prefix: typeof stored.prefix === "string" ? stored.prefix : "到期：",
+    suffix: typeof stored.suffix === "string" ? stored.suffix : "",
+  };
+}
+
+function expiryRow(entry, time = "") {
+  const {prefix, suffix} = expiryTitlePreference();
+  const displayTitle = prefix + entry.title + suffix;
   const days = expiryDaysLeft(entry.due_date, state.today);
-  const periodTag = entry.period_count > 1 ? "第 " + entry.period_count + " 期 · " : "";
-  const rangeText = entry.start_date
-    ? entry.start_date + " ~ " + dateLabel(entry.due_date, entry.due_date.slice(0, 4) !== state.today.slice(0, 4))
-    : dateLabel(entry.due_date, entry.due_date.slice(0, 4) !== state.today.slice(0, 4));
-  return el("li", {class: "expiry-row" + (days < 0 ? " expiry-overdue" : "")},
-    el("button", {type: "button", class: "link expiry-title", onclick: () => openExpiryDialog(entry)}, entry.title),
-    el("span", {class: "todo-meta"}, periodTag + rangeText + " · " + expiryCountdown(days)),
-    expiryRenewButton(entry), expiryDone(entry));
+  const tooltip = [displayTitle, entry.due_date, expiryCountdown(days)].join(" · ");
+  const row = el("li", {
+    class: "expiry-row" + (days < 0 ? " expiry-overdue" : ""),
+    "data-expiry-id": entry.id,
+    title: tooltip,
+    onclick: () => openExpiryPage(entry.id),
+    oncontextmenu: event => showContextMenu(event, [
+      {label: "编辑详情", run: () => openExpiryDialog(entry)},
+    ]),
+  }, time ? el("span", {class: "agenda-time"}, time) : null,
+    el("button", {type: "button", class: "link expiry-title", title: displayTitle}, displayTitle));
+  return row;
 }
 
-function expiryPanel() {
-  const due = expiriesDue(state.today);
-  if (!due.length) return null;
-  return panel("即将到期", button("全部", openExpiryPage, "link"),
-    el("ul", {class: "todo-items expiry-list"}, due.map(expiryRow)));
+function locateExpiryRow(id) {
+  const root = $("calendar-expiry-view");
+  const row = root.querySelector('.expiry-page-row[data-expiry-id="' + id + '"]');
+  if (!row) return false;
+  row.scrollIntoView({block: "center"});
+  row.querySelector(".expiry-page-title").focus({preventScroll: true});
+  clearTimeout(expiryLocateTimer);
+  expiryLocatedId = String(id);
+  root.querySelector(".flash-highlight")?.classList.remove("flash-highlight");
+  row.classList.add("flash-highlight");
+  expiryLocateTimer = setTimeout(() => {
+    expiryLocatedId = null;
+    root.querySelector(".flash-highlight")?.classList.remove("flash-highlight");
+  }, 1600);
+  return true;
 }
 
-async function openExpiryPage() {
+async function openExpiryPage(id = null) {
   if (!await switchView("calendar")) return;
   calendarPage = "expiries";
   render();
-  await refreshExpiries().catch(showError);
+  try {
+    await refreshExpiries();
+  } catch (error) {
+    showError(error);
+    return;
+  }
+  if (typeof id !== "number" && typeof id !== "string") return;
+  if (view !== "calendar" || calendarPage !== "expiries" || locateExpiryRow(id)) return;
+  if (!expiryList.some(entry => String(entry.id) === String(id))) {
+    toast("该到期事项已不存在", "info");
+    return;
+  }
+  toast("当前状态筛选或搜索隐藏了该到期事项", "info",
+    button("显示目标", () => {
+      if (view !== "calendar" || calendarPage !== "expiries") return;
+      expiryFilter = "all";
+      $("filter-text").value = "";
+      render();
+      locateExpiryRow(id);
+    }, "toast-action"), 12000);
+}
+
+function writableCalendarChoices() {
+  const all = typeof options === "function" ? options("event") : [];
+  return all.filter(entry => entry.writable !== false).map(entry => [entry.id, entry.name]);
 }
 
 function renderExpiryPage() {

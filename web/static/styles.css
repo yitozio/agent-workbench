@@ -840,6 +840,13 @@ textarea.auto-grow, .board-editor textarea.auto-grow {
 .home-task-groups .board-editor-row { min-width: 0; overflow-wrap: anywhere; }
 
 #home-view .agenda-row { border-left: 3px solid var(--event-color); }
+.home-agenda > .wb-panel-head { flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.home-agenda-actions { display: inline-flex; align-items: center; gap: 4px 8px; flex-wrap: wrap; min-width: 0; }
+.home-agenda-upcoming { border-top: 1px solid var(--line); }
+.home-agenda-subheading { font-size: 13px; font-weight: 650; padding: 4px 12px 2px; }
+.home-agenda-later { border-top: 1px solid var(--line); }
+#home-view .agenda-past { grid-template-columns: minmax(0, 1fr); }
+#home-view .agenda-past .agenda-time { display: none; }
 #home-view .agenda-past:not(:hover):not(:focus-within) {
   border-left-color: color-mix(in srgb, var(--event-color) 40%, transparent);
 }
@@ -1003,17 +1010,63 @@ main:has(#home-view:not([hidden])) { margin-block: 0; }
 }
 #home-view .home-task-todo .todo-detail { min-width: 0; }
 #home-view .home-left { display: flex; flex-direction: column; min-height: 0; gap: 8px; }
-#home-view .home-column { display: flex; flex-direction: column; gap: 14px; flex: 1; }
-#home-view .home-column > .wb-panel:not(.home-outlook-todos) { flex: none; }
-#home-view .home-outlook-todos { flex: 1 1 0; min-height: 180px; display: flex; flex-direction: column; }
-#home-view .home-outlook-todos > .wb-panel-head { flex: none; }
-#home-view .home-outlook-todos > :not(.wb-panel-head) { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+#home-view .home-column {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: minmax(0, 1fr); gap: 10px; flex: 1; overflow: hidden;
+}
+#home-view :is(.home-agenda, .home-outlook-todos) {
+  min-width: 0; min-height: 0; display: flex; flex-direction: column;
+}
+#home-view :is(.home-agenda, .home-outlook-todos) > .wb-panel-head {
+  flex: none; flex-wrap: wrap; align-items: center; gap: 4px 10px;
+}
+#home-view :is(.home-agenda, .home-outlook-todos) > :not(.wb-panel-head) {
+  flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain;
+}
+#home-view .home-outlook-todos .outlook-list-row {
+  grid-template-columns: auto minmax(0, 1fr) fit-content(65%);
+  gap: 0 5px; padding-inline: 8px;
+}
+#home-view .home-outlook-todos .todo-title { max-width: 100%; }
+#home-view .home-outlook-todos .outlook-todo-title-text { white-space: nowrap; }
+#home-view .home-outlook-todos .outlook-row-meta {
+  align-items: center; justify-content: end; gap: 4px;
+}
+#home-view .home-outlook-todos .outlook-row-meta > span { min-width: 0; max-width: 7rem; }
+#home-view .home-outlook-todos .outlook-row-meta > .todo-category-tag {
+  padding-inline: 2px;
+}
+#home-view .home-outlook-todos .outlook-row-meta > :last-child { max-width: none; }
+#home-view .home-agenda-actions > .project-filter { min-width: 0; }
+#home-view .home-agenda-actions > .project-filter > button {
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 #home-view #agent-stats-home { flex: none; max-height: 38%; overflow: auto; margin: 0; }
 #home-view #agent-stats-home .agent-stats-list {
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 140px), 1fr));
 }
-@media (max-width: 760px) {
-  #home-view .home-grid { grid-template-rows: minmax(0, 2fr) minmax(0, 3fr); }
+@media (max-width: 1100px) {
+  body:has(#home-view:not([hidden])) { grid-template-columns: minmax(0, 1fr); }
+  body:has(#home-view:not([hidden])) .topbar {
+    height: auto; grid-template-columns: minmax(0, 1fr) auto; gap: 4px;
+    padding-block: 6px;
+  }
+  body:has(#home-view:not([hidden])) .topbar nav {
+    grid-row: 2; grid-column: 1 / -1; min-width: 0; flex-wrap: wrap;
+  }
+  body:has(#home-view:not([hidden])) .page-heading { flex-wrap: wrap; }
+  #home-view .home-grid {
+    grid-template-columns: minmax(0, 1fr); grid-template-rows: max-content minmax(320px, 1fr);
+    overflow-y: auto; overflow-x: hidden;
+  }
+  #home-view .home-column {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: repeat(2, minmax(240px, 40dvh)); flex: none;
+  }
+  #home-view .agenda-detail, #home-view .agenda-title {
+    white-space: normal; overflow-wrap: anywhere;
+  }
+  #home-view #agent-stats-home { max-height: 300px; }
 }
 
 .project-destination-list { max-height: min(45dvh, 380px); overflow: auto; padding: 2px; }

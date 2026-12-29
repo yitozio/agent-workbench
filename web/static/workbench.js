@@ -1,4 +1,4 @@
-"use strict";
+﻿"use strict";
 
 // Agent workbench views: today (merged agenda), project board and project registry.
 const workbenchViews = new Set(["home", "board", "projects", "workload", "agent-config"]);
@@ -273,8 +273,14 @@ function refreshTodayAgenda() {
 setInterval(refreshTodayAgenda, 60000);
 document.addEventListener("visibilitychange", refreshTodayAgenda);
 
-function agendaRow(item, showProgress = false) {
+function agendaRow(item, showProgress = false, expiry = null) {
   const time = item.all_day ? "全天" : item.start_at.slice(11, 16) + "–" + item.end_at.slice(11, 16);
+  if (expiry) {
+    const row = expiryRow(expiry, time);
+    row.classList.add("agenda-row", "agenda-expiry");
+    row.style.setProperty("--event-color", eventCalendarColor(item));
+    return row;
+  }
   const calendar = calendarEntries.get(eventCalendarId(item));
   const name = item.container_name || calendar?.name || "默认日历";
   const row = el("li", {class: "agenda-row"},
@@ -289,8 +295,8 @@ function agendaRow(item, showProgress = false) {
   if (showProgress) {
     updateTodayAgendaRow(row, item, Date.now());
     todayAgenda.set(row, item);
-    row.addEventListener("dblclick", () => {
-      if (!$("item-dialog").open) openItem(item);
+    row.addEventListener("dblclick", event => {
+      if (!event.target.closest("button") && !$("item-dialog").open) openItem(item);
     });
   }
   row.addEventListener("contextmenu", event => showContextMenu(event, eventMenuActions(item)));
@@ -883,7 +889,7 @@ function boardTodoRow(todo, {home = false} = {}) {
     placeholder: "补充说明（可选，支持 Markdown）"}, true);
   attachImageInput(text, {kind: "todo", projectId: todo.project_id, id: todo.id, uploads,
     currentControl: () => wb.editing === editingState && editingState.mode === "edit" ?
-      $("board-view").querySelector("[data-todo-notes]") : null});
+      $(home ? "home-view" : "board-view").querySelector("[data-todo-notes]") : null});
   return [row, el("li", {class: "board-editor-row"}, editorForm(text, async () => {
     if (uploads.size) return toast("请等图片上传完成后再保存", "warning");
     const {title, notes} = wb.editing.values;
@@ -1293,13 +1299,7 @@ function renderHome() {
   const today = state.today;
   $("view-summary").textContent = dateLabel(today, true) + " · " + weekdays[(new Date(today + "T00:00:00Z").getUTCDay() + 6) % 7] +
     " · " + lunarDate(today).full;
-  const todayEvents = eventsOn(today);
-  const upcoming = [];
-  for (let day = step(today, 1), count = 0; count < 7; day = step(day, 1), count++) {
-    const events = eventsOn(day);
-    if (events.length) upcoming.push(el("li", {class: "agenda-day"}, el("h3", {}, dateLabel(day) + " " +
-      weekdays[(new Date(day + "T00:00:00Z").getUTCDay() + 6) % 7], lunarNote(day)), el("ul", {class: "todo-items"}, events.map(item => agendaRow(item)))));
-  }
+  const agendaPanel = renderHomeAgendaPanels(today);
   const horizon = step(today, 7);
   const includeUndated = readStored(homeTodoUndatedStorage, true);
   const outlookTodos = state.items.filter(item => item.kind === "todo" && item.sync_state !== "deleted" &&
@@ -1312,10 +1312,7 @@ function renderHome() {
   $("home-view").replaceChildren(
     el("div", {class: "home-grid"},
       el("div", {class: "home-left"}, el("div", {class: "home-column"},
-        expiryPanel(),
-        panel(["今天的日程", lunarNote(today)], button("打开日历", () => switchView("calendar"), "link"),
-          todayEvents.length ? el("ul", {class: "todo-items"}, todayEvents.map(item => agendaRow(item, true))) : emptyLine("今天没有日程")),
-        panel("未来 7 天", null, upcoming.length ? el("ul", {class: "agenda-days"}, upcoming) : emptyLine("未来 7 天没有日程")),
+        agendaPanel,
         homeOutlookTodoPanel(outlookTodos, listColors, categoryColors, includeUndated)), quota),
       homeSelectionPanel("task", "Agent 任务", button("状态筛选", openHomeTaskFilter, "outline"), homeAgentTasks())));
   prunePicked(new Set([...$("home-view").querySelectorAll(".board-selectable")].map(row => row.dataset.key)));
