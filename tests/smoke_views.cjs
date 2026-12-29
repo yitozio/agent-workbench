@@ -130,7 +130,11 @@ async function verifyDragScroll(browser, url) {
     await context.addInitScript(() =>
       localStorage.setItem("wb-board-project-filter", JSON.stringify(["active", "dormant"])));
     await page.goto(url + "/#board");
-    await page.getByRole("radio", {name: "按来源目录", exact: true}).click();
+    const choosePopup = async (name, value) => {
+      await page.getByRole("button", {name:new RegExp("^" + name + "：")}).click();
+      await page.getByRole("option", {name:value, exact:true}).click();
+    };
+    await choosePopup("项目分组", "按来源目录");
     const groups = page.locator(".board-group");
     await groups.nth(24).waitFor({state: "attached"});
     assert.ok(await page.evaluate(() => document.scrollingElement.scrollHeight > innerHeight * 2));
@@ -153,11 +157,18 @@ async function verifyDragScroll(browser, url) {
     const screenshots = process.env.WORKBENCH_DRAG_SCREENSHOTS;
     if (screenshots) await page.screenshot({path: join(screenshots, "drag-scroll.png")});
     // Move into a visible group so the browser receives a native dragover at the new drop point.
-    await page.mouse.move(startX + 45, 480);
-    await page.mouse.move(startX + 46, 480);
-    await page.waitForFunction(([x, y]) =>
-      document.elementFromPoint(x, y)?.closest(".board-group:is(.drop-before, .drop-after)"),
-      [startX + 46, 480]);
+    const drop = await page.waitForFunction(() => {
+      const candidates = [...document.querySelectorAll(".board-group .board-group-title")].slice(3);
+      const target = candidates.map(node => node.getBoundingClientRect())
+        .find(rect => rect.top > 180 && rect.bottom < innerHeight - 80);
+      return target ? {x:target.left + 60, y:target.top + target.height / 2} : null;
+    });
+    const dropPoint = await drop.jsonValue();
+    await page.mouse.move(dropPoint.x, dropPoint.y);
+    await page.mouse.move(dropPoint.x + 1, dropPoint.y);
+    await page.waitForFunction(({x, y}) =>
+      document.elementFromPoint(x + 1, y)?.closest(".board-group:is(.drop-before, .drop-after)"),
+      dropPoint);
     const saved = page.waitForResponse(response =>
       response.url().endsWith("/api/board/layout") && response.request().method() === "PUT" && response.ok());
     await page.mouse.up();
@@ -184,7 +195,7 @@ async function verifyDragScroll(browser, url) {
     await title.click({button: "right"});
     await page.getByText("展开全部分组", {exact: true}).click();
     assert.equal(await groups.locator(".project-card").count(), projectCount);
-    await page.getByRole("button", {name: "折叠全部分组", exact: true}).click();
+    await choosePopup("折叠选项", "折叠全部分组");
     assert.equal(await groups.locator(".project-card").count(), 0);
     const collapsedOrder = await order();
     const target = groups.nth(2);
@@ -198,16 +209,16 @@ async function verifyDragScroll(browser, url) {
     await groups.nth(24).waitFor({state: "attached"});
     assert.deepEqual(await order(), reorderedLayout.group_order);
     assert.equal(await groups.locator(".project-card").count(), 0);
-    await page.getByRole("button", {name: "展开全部分组", exact: true}).click();
+    await choosePopup("折叠选项", "全部展开");
     assert.equal(await groups.locator(".project-card").count(), projectCount);
 
-    await page.getByRole("radio", {name: "按任务状态", exact: true}).click();
+    await choosePopup("项目分组", "按任务状态");
     const statusGroups = page.locator(".board-cross-group");
     await statusGroups.nth(1).waitFor();
     await statusGroups.first().locator(".board-group-title").click({position: {x: 400, y: 12}});
     assert.equal(await statusGroups.first().locator(".board-item-group-toggle").getAttribute("aria-expanded"), "false");
     assert.equal(await statusGroups.first().locator(":scope > li").count(), 1);
-    await page.getByRole("button", {name: "折叠全部分组", exact: true}).click();
+    await choosePopup("折叠选项", "折叠全部分组");
     const firstStatus = await statusGroups.first().getAttribute("aria-label");
     const secondStatus = statusGroups.nth(1);
     const statusBox = await secondStatus.boundingBox();
@@ -218,7 +229,7 @@ async function verifyDragScroll(browser, url) {
     await statusGroups.nth(1).waitFor();
     assert.equal(await statusGroups.nth(1).getAttribute("aria-label"), firstStatus);
     assert.equal(await statusGroups.first().locator(".board-item-group-toggle").getAttribute("aria-expanded"), "false");
-    await page.getByRole("button", {name: "展开全部分组", exact: true}).click();
+    await choosePopup("折叠选项", "展开全部分组");
     assert.ok(await statusGroups.first().locator(":scope > li").count() > 1);
     console.log("source and status groups: collapse, refresh, expand all and reorder while collapsed");
   } finally {
@@ -268,7 +279,9 @@ async function checkTodoSelection(page, url, folder) {
   await toolbar.getByRole("button", {name: "移到项目待办"}).click();
   const dialog = page.locator("#dialog");
   await dialog.getByText(titles.join("、"), {exact: true}).waitFor();
-  await dialog.locator("select").selectOption(project.id);
+  const destination = dialog.getByRole("radiogroup", {name:"目标项目"}).locator(`input[value="${project.id}"]`);
+  await destination.check();
+  assert.equal(await destination.locator("xpath=..").locator("small").textContent(), project.path);
   await assertStyledButtons(page);
   await dialog.getByRole("button", {name: "移动 3 条"}).click();
   await dialog.waitFor({state: "hidden"});
@@ -281,9 +294,9 @@ async function checkTodoSelection(page, url, folder) {
   for (const title of titles) assert.ok(markdown.includes(title), title);
   await search.fill(titles[1]);
   await toolbar.getByText("已选 1 条", {exact: true}).waitFor();
-  await toolbar.getByRole("button", {name: "移到项目待办"}).click();
-  await dialog.getByText("已跳过 1 条不可移动的待办。", {exact: true}).waitFor();
-  await dialog.getByRole("button", {name: "取消", exact: true}).click();
+  assert.equal(await toolbar.getByRole("button", {name: "移到项目待办"}).count(), 0);
+  const moved = await (await page.request.get(url + "/api/project-todos?status=open")).json();
+  assert.equal(moved.todos.filter(todo => todo.project_id === project.id && todo.title === titles[1]).length, 1);
   await page.keyboard.press("Escape");
   await toolbar.waitFor({state: "hidden"});
 
@@ -645,11 +658,18 @@ async function checkNavOrder(browser, url, folder) {
     await page.locator("#board-view").waitFor();
     assert.equal(await page.locator(".nav.active").textContent(), "项目看板");
     await tab("项目管理").click({button: "right"});
-    await page.locator(".context-menu").getByText("设为默认（移到第一个）").click();
+    await page.locator(".context-menu").getByText("自定义标签页…").click();
+    const customize = page.getByRole("dialog", {name:"自定义标签页"});
+    const projectRow = customize.locator(".nav-customize-row").filter({hasText:"项目管理"});
+    const up = projectRow.getByRole("button", {name:"↑"});
+    const projectIndex = (await tabs()).indexOf("项目管理");
+    for (let i=0; i<projectIndex; i++) await up.click();
+    assert.equal(await up.isDisabled(), true);
+    await customize.getByRole("button", {name:"保存", exact:true}).click();
     assert.equal((await tabs())[0], "项目管理");
     await tab("今天").click({button: "right"});
-    await page.locator(".context-menu").getByText("恢复默认顺序").click();
-    assert.deepEqual(await tabs(), ["今天", "项目看板", "项目管理", "日历", "待办", "联系人", "工作量"]);
+    await page.locator(".context-menu").getByText("恢复默认显示和顺序").click();
+    assert.deepEqual(await tabs(), ["今天", "项目看板", "项目管理", "日历", "待办", "联系人", "工作量", "配置"]);
     assert.equal(await page.evaluate(() => localStorage.getItem("wb-nav-order")), null);
     await page.goto(url + "/");
     await page.waitForFunction(() => location.hash === "#home");
@@ -730,7 +750,7 @@ async function verifyHomeTodoLists(browser, url) {
       await page.goto("/#home");
       const outlook = page.locator("#home-view .outlook-list-row").filter({hasText: "首页待办回归"});
       const other = page.locator("#home-view .outlook-list-row").filter({hasText: "第二清单待办"});
-      const local = page.locator("#home-view .home-project-todo").filter({hasText: "首页项目待办行高"});
+      const local = page.locator("#home-view .home-task-todo").filter({hasText: "首页项目待办行高"});
       await outlook.waitFor();
       await other.waitFor();
       await local.waitFor();
@@ -765,7 +785,7 @@ async function verifyHomeBatchToDos(browser, url) {
     }
     await page.goto("/#home");
     const outlook = page.locator("#home-view .outlook-list-row");
-    const local = page.locator("#home-view .home-project-todo").filter({hasText: "首页框选"});
+    const local = page.locator("#home-view .home-task-todo").filter({hasText: "首页框选"});
     const tasks = page.locator("#home-view .task-row");
     const picked = page.locator("#home-view .todo-row.picked");
     const menu = page.getByRole("menu");
@@ -992,7 +1012,7 @@ async function verifyCalendarCompletionShelf(browser, url) {
 }
 
 async function verifyTaskOrder(browser, url) {
-  const page = await browser.newPage({baseURL: url, permissions: ["clipboard-read", "clipboard-write"]});
+  const page = await browser.newPage({baseURL: url, viewport:{width:1440,height:1000}, permissions: ["clipboard-read", "clipboard-write"]});
   try {
     const {projects} = await (await page.request.get("/api/projects")).json();
     const project = projects.find(entry => entry.name === "smoke");
@@ -1040,41 +1060,46 @@ async function verifyTaskOrder(browser, url) {
     };
     const before = async (a, b) =>
       assert.ok((await row(a.title).boundingBox()).y < (await row(b.title).boundingBox()).y);
-    const sort = page.getByRole("radiogroup", {name: "任务排序"});
-    const byStatus = sort.getByRole("radio", {name: "按状态"});
-    const manual = sort.getByRole("radio", {name: "手动"});
+    const popup = name => page.getByRole("button", {name:new RegExp("^" + name + "：")});
+    const sort = popup("任务排序");
+    const grouping = popup("项目分组");
+    const select = async (control, value) => {
+      await control.click();
+      await page.getByRole("option", {name:value, exact:true}).click();
+    };
     await page.goto("/#board");
     await row(first.title).waitFor();
-    assert.equal(await byStatus.getAttribute("aria-checked"), "true");
+    assert.match(await sort.getAttribute("aria-label"), /按状态$/);
     await before(fourth, third);
     await drag(third, first);
     await page.locator("#toast").getByText("已保存任务顺序").waitFor();
     await page.reload();
     await row(first.title).waitFor();
-    assert.equal(await byStatus.getAttribute("aria-checked"), "true");
+    assert.match(await sort.getAttribute("aria-label"), /按状态$/);
     await before(third, first);
     await drag(fourth, first, true);
     await page.locator("#toast").getByText("已保存任务顺序").waitFor();
-    assert.equal(await manual.getAttribute("aria-checked"), "true");
+    assert.match(await sort.getAttribute("aria-label"), /手动$/);
     await before(first, fourth);
-    await byStatus.click();
+    await select(sort, "按状态");
     await before(fourth, first);
-    await manual.click();
+    await select(sort, "手动");
     await before(first, fourth);
     await page.reload();
     await row(first.title).waitFor();
-    assert.equal(await manual.getAttribute("aria-checked"), "true");
+    assert.match(await sort.getAttribute("aria-label"), /手动$/);
     await before(first, fourth);
-    const grouping = page.getByRole("radiogroup", {name: "项目分组"});
-    await grouping.getByRole("radio", {name: "按任务状态"}).click();
-    assert.equal(await manual.isDisabled(), true);
-    await grouping.getByRole("radio", {name: "不分组"}).click();
-    assert.equal(await manual.isEnabled(), true);
+    await select(grouping, "按任务状态");
+    assert.equal(await sort.isDisabled(), true);
+    await select(grouping, "不分组");
+    assert.equal(await sort.isEnabled(), true);
     if (process.env.WORKBENCH_TASK_ORDER_SCREENSHOT) {
       await page.screenshot({path:join(dirname(process.env.WORKBENCH_TASK_ORDER_SCREENSHOT), "task-sort-mode.png")});
     }
+    // A dependency pair moves as a pack; dropping on its own member leaves the order intact.
+    assert.deepEqual(await row(second.title).evaluate(node => node.packUnit.tasks.map(task => task.id)), [first.id, second.id]);
     await drag(second, first, false, ".task-row-status");
-    await page.locator("#toast").getByText(second.id + " 依赖 " + first.id + "，必须排在它之后").waitFor();
+    await before(first, second);
     // Marquee selection from the blank space to the right of the task title inside a task row.
     const firstTitleBox = await row(first.title).locator(".task-row-title").boundingBox();
     const firstDetailBox = await row(first.title).locator(".todo-detail").boundingBox();
@@ -1092,7 +1117,7 @@ async function verifyTaskOrder(browser, url) {
     assert.equal(await row(first.title).evaluate(node => node.classList.contains("picked")), true);
     assert.equal(await row(third.title).evaluate(node => node.classList.contains("picked")), true);
     await page.keyboard.press("Escape");
-    await page.locator("#toast").getByText(second.id + " 依赖 " + first.id + "，必须排在它之后").waitFor();
+    await before(first, second);
     const number = row(first.title).locator(".task-number");
     assert.equal(await number.evaluate(node => getComputedStyle(node).userSelect), "text");
     await number.dblclick();
@@ -1106,6 +1131,7 @@ async function verifyTaskOrder(browser, url) {
     await page.goto("/#home");
     await page.reload();
     await page.locator("#home-view .task-row").filter({hasText: third.title}).waitFor();
+    await page.waitForLoadState("networkidle");
     await drag(third, second, true, ".task-row-title", true);
     await page.locator("#toast").getByText("已保存任务顺序").waitFor();
     await before(second, third);
@@ -1186,9 +1212,10 @@ async function verifyProjectGitBadges(browser, url) {
     assert.equal(await page.locator("#projects-review-flow").count(), 0);
     if (!project.git) {
       assert.equal(await badge.textContent(), "非 git");
-      await row.getByRole("button", {name: "初始化 Git 仓库…"}).first().click();
-      await page.getByRole("dialog").getByText("从 main 创建 dev 并切换").waitFor();
-      await page.getByRole("dialog").getByRole("button", {name: "取消"}).click();
+      await badge.click();
+      const confirm = page.locator("#confirm-dialog");
+      await confirm.getByText(/main \/ dev/).waitFor();
+      await confirm.getByRole("button", {name: "取消"}).click();
     }
     const screenshot = process.env.WORKBENCH_PROJECT_GIT_SCREENSHOT;
     if (screenshot) await page.screenshot({path: screenshot, animations: "disabled"});
@@ -1297,13 +1324,13 @@ async function verifyBoardTodoPlanner(browser, url, folder) {
     await completed.check();
     await todo(doneTitle).locator(".todo-title").click({button:"right"});
     await menu.waitFor();
-    assert.equal(await option(menu, "转为 Agent 任务（1）").count(), 0);
-    assert.equal(await option(menu, label(1)).count(), 0);
+    assert.equal(await option(menu, "仅转为 Agent 任务").count(), 0);
+    assert.equal(await option(menu, "转为任务并规划").count(), 0);
     await todo(titles[0]).locator(".todo-title").click({button:"right"});
-    await option(menu,"转为 Agent 任务（1）").waitFor();
-    await option(menu,label(1)).waitFor();
+    await option(menu,"仅转为 Agent 任务").waitFor();
+    await option(menu,"转为任务并规划").waitFor();
     if (folder) await page.screenshot({path:join(folder, "todo-planning-menu.png")});
-    await clickAndCheck(option(menu,label(1)),1);
+    await clickAndCheck(option(menu,"转为任务并规划"),1);
     await todo(titles[0]).waitFor({state:"hidden"});
     const clear = bar.getByRole("button",{name:"取消选择",exact:true});
     if (await clear.isVisible()) await clear.click();
@@ -1312,14 +1339,14 @@ async function verifyBoardTodoPlanner(browser, url, folder) {
     await option(bar, "复制规划提示词（1）").waitFor();
     await option(bar, "转回待办（1）").waitFor();
     await todo(titles[1]).locator(".board-choice").check();
-    await option(bar, "转为 Agent 任务（1）").waitFor();
+    await option(bar, "仅转为 Agent 任务（1）").waitFor();
     await option(bar, label(2)).waitFor();
     await existing.locator(".board-choice").uncheck();
     await todo(titles[2]).locator(".board-choice").check();
-    await option(bar,"转为 Agent 任务（2）").waitFor();
+    await option(bar,"仅转为 Agent 任务（2）").waitFor();
     await option(bar,label(2)).waitFor();
     await todo(titles[1]).locator(".todo-title").click({button:"right"});
-    await option(menu,label(2)).waitFor();
+    await option(menu,"转为任务并规划（2）").waitFor();
     if (folder) await page.screenshot({path:join(folder, "todo-planning-batch.png")});
     await page.evaluate(() => closeContextMenu());
     await clickAndCheck(option(bar,label(2)),2);
@@ -1353,8 +1380,8 @@ async function verifyExpiryPage(browser, url) {
     const created = await page.request.post("/api/expiries", {data: {title:"到期子页已处理验证", due_date:initialDue}});
     assert.ok(created.ok(), await created.text());
     await page.locator('[data-view="home"]').click();
-    const panel = page.locator(".wb-panel").filter({has:page.getByRole("heading", {name:"即将到期", exact:true})});
-    await panel.getByRole("button", {name:"全部", exact:true}).click();
+    const panel = page.locator(".home-agenda");
+    await panel.getByRole("button", {name:"全部到期事项", exact:true}).click();
     await expiry.waitFor();
     if (process.env.WORKBENCH_EXPIRY_SCREENSHOT) {
       await page.screenshot({path:process.env.WORKBENCH_EXPIRY_SCREENSHOT});
@@ -1540,7 +1567,6 @@ async function verifyBoardSidebarStates(browser, url) {
     await modal.locator(".status-color-dialog").waitFor({state:"hidden"});
     await colorIs("draft", "rgb(24, 71, 115)");
     await colorIs("project-todo", "rgb(129, 67, 33)");
-    await modal.getByRole("button", {name:"完成", exact:true}).click();
     await page.reload();
     await colorIs("draft", "rgb(24, 71, 115)");
     await colorIs("project-todo", "rgb(129, 67, 33)");
@@ -1555,8 +1581,6 @@ async function verifyBoardSidebarStates(browser, url) {
     await modal.locator(".status-color-dialog").waitFor({state:"hidden"});
     assert.deepEqual(await checkboxes.evaluateAll(boxes => Object.fromEntries(boxes.map(box =>
       [box.value, getComputedStyle(box).getPropertyValue("--task").trim()]))), palette);
-    assert.equal(await todoColor.inputValue(), palette["project-todo"]);
-    await modal.getByRole("button", {name:"完成",exact:true}).click();
     await project.getByRole("button", {name:"管理项目状态"}).click();
     row = modal.locator(".state-row").filter({has:page.getByLabel(custom+" 的名称",{exact:true})});
     await row.getByRole("button", {name:"删除",exact:true}).click();
@@ -1620,7 +1644,9 @@ async function verifyHomeUndatedTodos(browser, url) {
     assert.equal(await toggle.isChecked(), false);
     assert.equal(await row("高优先").count(), 0);
     await toggle.check();
-    await row("高优先").getByRole("checkbox", {name:"完成 期限验证高优先"}).check();
+    await row("高优先").getByRole("checkbox", {name:"选择 期限验证高优先"}).check();
+    await row("高优先").click({button:"right"});
+    await page.getByRole("menuitem", {name:"标记完成", exact:true}).click();
     await row("高优先").waitFor({state:"hidden"});
     console.log("Home Outlook undated tasks, priority, list counts and completion OK");
   } finally {
@@ -1765,16 +1791,21 @@ async function smoke(url) {
             await page.locator(".workload-month-label").first().waitFor({timeout:5000});
             await checkWorkloadDayGrid(page);
             const day = page.locator(".workload-day[data-day]").last();
-            await day.hover();
-            await page.getByRole("tooltip").waitFor({timeout:5000});
+            const hoverPeriod = async period => {
+              await period.scrollIntoViewIfNeeded();
+              await page.mouse.move(0, 0);
+              await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+              await period.hover();
+              await page.getByRole("tooltip").waitFor({timeout:5000});
+            };
+            await hoverPeriod(day);
             assert.equal(await page.getByRole("tooltip").textContent(), await day.getAttribute("aria-label"));
             await day.click();
             await page.getByRole("button", {name:"清除日期选择"}).click();
             for (const mode of ["周", "月"]) {
               await page.getByRole("button", {name:mode, exact:true}).click();
               const column = page.locator(".workload-column:enabled").last();
-              await column.hover();
-              await page.getByRole("tooltip").waitFor({timeout:5000});
+              await hoverPeriod(column);
               if (mode === "周") await checkWorkloadBarCounts(page);
               await column.click();
               await page.locator(".workload-selection").waitFor({timeout:5000});
@@ -1832,7 +1863,7 @@ async function smoke(url) {
             }
             if (screenshots && !previous) await page.screenshot({path:join(screenshots, "running-task-actions.png"), animations:"disabled"});
             await panel.getByRole("button", {name:"中止并重新派发", exact:true}).click();
-            await rowIn(runningTitle, "已派发").waitFor({timeout:5000});
+            await rowIn(runningTitle, "已派发").waitFor({state:"attached", timeout:5000});
             const redispatched = page.locator("#toast");
             await redispatched.getByRole("button", {name:"复制执行提示词", exact:true}).waitFor({timeout:5000});
             assert.match(await redispatched.textContent(), /^已重新派发，可复制执行提示词/);
@@ -1864,7 +1895,7 @@ async function smoke(url) {
             await panel.locator(".task-execution-record").waitFor({state:"visible", timeout:5000});
             const card = page.locator(".task-row").filter({hasText: "审核样式回归"});
             await card.click({timeout:5000});
-            const feedback = page.locator(".task-feedback-entry").filter({hasText:"只使用隔离的审核数据。"});
+            const feedback = page.locator(".task-feedback-merged-item").filter({hasText:"只使用隔离的审核数据。"});
             await feedback.getByRole("button", {name:"删除", exact:true}).waitFor({timeout:5000});
             await assertStyledButtons(page);
             const tops = await feedback.locator(".todo-meta, button").evaluateAll(nodes =>
@@ -1882,30 +1913,23 @@ async function smoke(url) {
             const editor = page.getByRole("textbox", {name:"审核意见"});
             await editor.waitFor({timeout:5000});
             await assertStyledButtons(page);
-            await page.locator("#dialog").getByRole("button", {name:"取消", exact:true}).click();
+            await page.locator(".task-inline-feedback-editor").getByRole("button", {name:"取消", exact:true}).click();
             await feedback.click({button:"right"});
             const menu = page.locator(".context-menu");
             await menu.getByText("编辑审核意见", {exact:true}).waitFor({timeout:5000});
             await assertStyledButtons(page);
             await menu.getByText("编辑审核意见", {exact:true}).click();
             await editor.waitFor({timeout:5000});
-            await page.locator("#dialog").getByRole("button", {name:"取消", exact:true}).click();
+            await page.locator(".task-inline-feedback-editor").getByRole("button", {name:"取消", exact:true}).click();
             const column = label => rowIn("审核样式回归", label);
-            // The board may re-render right after the feedback dialog closes; reopen the menu if it detaches.
-            await until(async () => {
-              // Center the row first: if Playwright has to scroll it out from under a fixed bar, the scroll closes the menu.
-              await card.evaluate(node => new Promise(resolve => { node.scrollIntoView({block: "center"}); requestAnimationFrame(() => requestAnimationFrame(resolve)); }));
-              await card.click({button: "right"});
-              try { await menu.getByText("退回重新规划", {exact:true}).click({timeout:2000}); return true; }
-              catch { await page.keyboard.press("Escape"); return false; }
-            }, 15000);
+            await panel.getByRole("button", {name:"退回重新规划", exact:true}).click();
             await page.getByRole("button", {name:"确认退回重新规划", exact:true}).click();
-            await column("待规划").waitFor({timeout:5000});
-            await page.locator("#toast").getByRole("button", {name:"撤销", exact:true}).waitFor({timeout:5000});
+            await column("待规划").waitFor({state:"attached", timeout:5000});
+            const undoReturn = page.locator("#toast").getByRole("button", {name:"撤销", exact:true});
+            await undoReturn.waitFor({timeout:5000});
             await assertStyledButtons(page);
-            await column("待规划").click({button:"right"});
-            await menu.getByText("撤销退回", {exact:true}).click();
-            await column("待确认").waitFor({timeout:5000});
+            await undoReturn.click();
+            await column("待确认").waitFor({state:"attached", timeout:5000});
           }
           const failure = page.locator("#toast.toast-error:popover-open");
           assert.equal(await failure.count(), 0, await failure.allTextContents());

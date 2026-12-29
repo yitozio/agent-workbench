@@ -17,7 +17,8 @@ async function run() {
     const first = all.find(project => project.name === "smoke");
     const second = all.find(project => project.source === "拖动测试 01");
     let demo = null;
-    await page.route("**/api/projects", async route => {
+    await page.route(/\/api\/projects(?:\?.*)?$/, async route => {
+      if (route.request().method() !== "GET") return route.continue();
       const response = await page.request.get(url + "/api/projects?activity=false");
       const data = await response.json();
       data.projects = demo ?? data.projects.filter(project => [first.id, second.id].includes(project.id));
@@ -152,11 +153,18 @@ async function run() {
     const emptyTrack = track(second.id);
     const x = await center();
     const {y, height} = await emptyTrack.boundingBox();
+    const beforePan = await scroll.evaluate(node => node.scrollLeft);
     await page.mouse.move(x + 2 * width, y + height / 2);
     await page.mouse.down();
     await page.mouse.move(x + 6 * width, y + height / 2, {steps: 5});
-    await tip.waitFor();
-    await Promise.all([afterSave(second.id), page.mouse.up()]);
+    await page.mouse.up();
+    assert.ok(await scroll.evaluate(node => node.scrollLeft) < beforePan);
+    assert.equal(await tip.isVisible(), false);
+    await page.mouse.dblclick(x, y + height / 2);
+    const createDialog = page.locator("#dialog");
+    await createDialog.getByLabel("开始日期", {exact:true}).fill(day(2));
+    await createDialog.getByLabel("结束日期", {exact:true}).fill(day(6));
+    await Promise.all([afterSave(second.id), createDialog.getByRole("button", {name:"保存", exact:true}).click()]);
     const created = emptyTrack.locator(".gantt-bar");
     await assertBar(day(2), day(6), created);
 
@@ -243,11 +251,10 @@ async function run() {
     }));
     await page.reload();
     await enterGantt();
-    const popover = page.locator(".project-filter-panel:popover-open");
-    const filter = label => page.locator("#projects-view").getByRole("button", {name: new RegExp("^" + label + "：")});
+    const filter = label => page.locator("#projects-sidebar").getByRole("group", {name: label, exact:true});
     async function assertFilterRows(label) {
-      await filter(label).click();
-      const options = popover.locator("label");
+      const group = filter(label);
+      const options = group.locator("label");
       await options.first().waitFor();
       for (const option of await options.all()) {
         await option.scrollIntoViewIfNeeded();
@@ -256,12 +263,12 @@ async function run() {
           return node.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
         }), await option.innerText());
       }
-      return popover.getByRole("checkbox");
+      return group.getByRole("checkbox");
     }
     async function checkStatus() {
       const boxes = await assertFilterRows("状态");
       const last = boxes.last();
-      const state = Object.keys(await page.evaluate(() => projectStates)).at(-1);
+      const state = await last.inputValue();
       await boxes.first().uncheck();
       assert.equal(await page.locator(".gantt-row[data-id]").count(), 0);
       await last.check();

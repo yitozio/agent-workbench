@@ -39,12 +39,18 @@ async function checkTopbar(page, shots) {
   await page.mouse.click(5, 300);
   assert.equal(await menu.count(), 0);
   await page.evaluate(() => localStorage.removeItem("auto-pull-minutes"));
+  const previewResponse = page.waitForResponse(response => response.url().endsWith("/api/outlook/preview") &&
+    response.request().method() === "POST");
   const sync = page.waitForResponse(response => response.url().endsWith("/api/outlook/job/pull?sync=true"));
   await page.locator("#open-sync").click();
   assert.equal((await sync).status(), 202);
+  const preview = await (await previewResponse).json();
+  assert.equal(preview.rows.filter(row => !row.blocked).length, 0);
+  await page.locator("#outlook-menu").click();
+  await menu.getByRole("menuitem", {name: "仅推送…"}).click();
   await page.getByRole("dialog", {name: "推送差异预览"}).waitFor();
   await page.keyboard.press("Escape");
-  await page.waitForFunction(() => document.querySelector("#open-sync").title.includes("上次拉取"));
+  await page.waitForFunction(() => latestOutlookJob?.kind === "sync" && latestOutlookJob.status === "success" && !document.querySelector("#open-sync").disabled);
   await page.locator('[data-view="calendar"]').first().click();
   assert.equal(await page.getByRole("button", {name: "立即拉取"}).count(), 0);
   await page.locator('[data-view="todo"]').first().click();
@@ -176,10 +182,13 @@ async function main() {
     await verifyBoardFilter("项目状态", "wb-board-project-filter");
     await verifyBoardFilter("任务状态", "wb-board-task-filter");
     await page.locator('[data-view="projects"]').first().click();
-    await pill("状态", page.locator("#projects-view")).click();
-    await option("状态", "全部$").waitFor();
-    await page.keyboard.press("Escape");
-    await panel("状态").waitFor({state: "hidden"});
+    const projectStatus = page.locator("#projects-sidebar").getByRole("group", {name:"状态", exact:true});
+    const projectAll = projectStatus.getByRole("checkbox", {name:"全选", exact:true});
+    await projectAll.waitFor();
+    await projectAll.uncheck();
+    assert.equal(await projectAll.isChecked(), false);
+    await projectAll.check();
+    assert.equal(await projectAll.isChecked(), true);
     await page.locator('[data-view="calendar"]').first().click();
     const calendar = page.locator("#calendar-sidebar");
     const readOnly = calendar.getByRole("checkbox", {name: "第二日历"});

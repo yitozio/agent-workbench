@@ -44,7 +44,11 @@ async function main() {
         const menu = await panel.boundingBox();
         assert.ok(Math.abs(button.x + button.width - menu.x - menu.width) < 2, JSON.stringify({button, menu}));
         const header = await outlook.locator(".home-todo-filter .todo-meta").boundingBox();
-        assert.ok(Math.abs(header.y + header.height / 2 - button.y - button.height / 2) < 2);
+        const undated = await outlook.locator(".home-todo-filter .check-label").boundingBox();
+        const aligned = Math.abs(header.y + header.height / 2 - button.y - button.height / 2) < 2;
+        assert.ok(aligned || header.y + header.height <= button.y, JSON.stringify({header, button}));
+        assert.ok(Math.abs(undated.y + undated.height / 2 - button.y - button.height / 2) < 2 ||
+          undated.y + undated.height <= button.y, JSON.stringify({undated, button}));
         assert.equal((await panel.getByRole("checkbox").first().boundingBox()).width, 17);
         if (shots) await page.screenshot({path: join(shots, "today-list-" + viewport.width + ".png")});
         const last = panel.getByRole("checkbox").last();
@@ -68,11 +72,30 @@ async function main() {
             await page.keyboard.press("Escape");
           }
         };
-        await verify("projects", ["来源", "状态"]);
+        await page.goto(url + "/?filter-check=projects#projects");
+        await page.getByRole("radio", {name:"列表", exact:true}).waitFor();
+        await page.waitForLoadState("networkidle");
+        const toggle = page.locator("#projects-sidebar-toggle");
+        await toggle.waitFor();
+        if (await toggle.getAttribute("aria-expanded") === "false") await toggle.click();
+        for (const name of ["来源", "状态"]) {
+          const group = page.locator("#projects-sidebar").getByRole("group", {name, exact: true});
+          const last = group.getByRole("checkbox").last();
+          await last.scrollIntoViewIfNeeded();
+          assert.ok(await last.evaluate(node => {
+            const r = node.getBoundingClientRect();
+            return document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === node;
+          }));
+        }
         await page.goto(url + "/?filter-check=board#board");
         const sidebar = page.locator("#board-sidebar");
-        for (const name of ["项目状态", "任务状态"]) {
-          const group = sidebar.getByRole("group", {name, exact: true});
+        const boardToggle = page.locator("#board-sidebar-toggle");
+        await boardToggle.waitFor();
+        if (await boardToggle.getAttribute("aria-expanded") === "false") await boardToggle.click();
+        await page.waitForLoadState("networkidle");
+        for (const [key, name] of [["boardProjectFilter", "项目状态"], ["boardTaskFilter", "任务状态"]]) {
+          const group = sidebar.locator(`fieldset[data-filter="${key}"]`);
+          assert.ok((await group.locator("legend").textContent()).startsWith(name));
           const last = group.getByRole("checkbox").last();
           await last.scrollIntoViewIfNeeded();
           const rect = await last.boundingBox();

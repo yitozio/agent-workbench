@@ -74,15 +74,15 @@ async function selectProject(page, name) {
   await open(page, "项目管理");
   // A click outside the panel closes it, so select first.
   await selectProject(page, "示例项目 A");
-  await page.locator("#projects-sources").click();
+  await page.getByRole("radio", {name: "来源目录", exact: true}).click();
   await page.waitForTimeout(800);
   await shot(page, "projects");
   await page.keyboard.press("Escape");
   await page.waitForTimeout(400);
-  await page.locator("#projects-view").getByRole("radio", {name: "甘特图", exact: true}).click();
+  await page.getByRole("radio", {name: "甘特图", exact: true}).click();
   await page.waitForTimeout(800);
   await shot(page, "gantt");
-  await page.locator("#projects-view").getByRole("radio", {name: "列表", exact: true}).click();
+  await page.getByRole("radio", {name: "列表", exact: true}).click();
   await page.waitForTimeout(500);
   await selectProject(page, "示例项目 A");
 
@@ -103,13 +103,20 @@ async function selectProject(page, name) {
   // 规划后待确认：核对后批准
   await task(page, "生成相册目录页");
   await shot(page, "approve");
-  await page.keyboard.press("Escape");
+  await page.goto(url + "#board");
+  await page.reload();
 
-  // 待执行任务：复制执行提示词
+  // 待执行任务：打开派发下拉菜单，展示复制提示词与 CLI 执行入口
   await task(page, "分类图标和颜色");
-  await taskAction(page, "复制执行提示词");
+  await page.waitForTimeout(600);
+  const splitArrow = page.locator("#board-view .task-sticky-actions button").filter({hasText: /^▾$/}).first();
+  if (await splitArrow.count()) {
+    await splitArrow.click();
+    await page.waitForTimeout(500);
+  }
   await shot(page, "execute");
-  await closeDialog(page);
+  await page.goto(url + "#board");
+  await page.reload();
 
   // 待审核：交付已在集成分支，可直接审核通过或退回
   await task(page, "支持导出 CSV");
@@ -124,6 +131,26 @@ async function selectProject(page, name) {
   await shot(page, "workload");
   await open(page, "日历");
   await shot(page, "calendar");
+
+  await page.getByRole("button", {name: "到期事项", exact: true}).click();
+  await shot(page, "expiries");
+  await open(page, "配置");
+  await shot(page, "agent-config");
+  await page.getByRole("button", {name: "运行记录", exact: true}).click();
+  await page.waitForTimeout(800);
+  await page.locator(".cli-filter-pill", {hasText: /^全部/}).click();
+  await page.waitForTimeout(600);
+  const demoRunRow = page.locator(".cli-runs-list li", {hasText: "T000001-01"});
+  if (await demoRunRow.count()) {
+    await demoRunRow.first().click();
+    await page.waitForTimeout(600);
+  }
+  await shot(page, "agent-runs");
+  await closeDialog(page);
+  await open(page, "项目管理");
+  await page.getByRole("radio", {name: "定时任务", exact: true}).click();
+  await shot(page, "schedule");
+  await open(page, "日历");
 
   // Outlook 同步
   await page.locator("#outlook-menu").click();

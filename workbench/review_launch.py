@@ -402,6 +402,43 @@ class ReviewLaunch:
                     raise ValueError(f"等待就绪超时：{settings.ready_url}")
                 cancelled.wait(0.5)
 
+    def schedule_self_restart(self, command, cwd):
+        """Launch start-workbench.ps1 -Restart in a detached process so it survives server exit."""
+        script = self.app_root / "start-workbench.ps1"
+        log_file = self.data_dir / "review-restart.log"
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+
+        def literal(value):
+            return "'" + str(value).replace("'", "''") + "'"
+
+        # A WMI-created helper survives the outgoing launcher's process tree.
+        # Pass the data home explicitly because WMI does not inherit this environment.
+        restart = (
+            f"$env:AGENT_WORKBENCH_HOME={literal(self.data_dir.parent)}; "
+            f"Start-Sleep -Milliseconds 1500; & {literal(script)} -Restart -DetachedLauncher "
+            f"*> {literal(log_file)}"
+        )
+        encoded = b64encode(restart.encode("utf-16-le")).decode("ascii")
+        command_line = (
+            f'"{Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"}" '
+            f"-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {encoded}"
+        )
+        launch = (
+            "$startup=New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly "
+            "-Property @{ShowWindow=[uint16]0}; "
+            "$result=Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
+            f"-Arguments @{{CommandLine={literal(command_line)}; "
+            f"CurrentDirectory={literal(self.app_root)}; ProcessStartupInformation=$startup}}; "
+            "if ($result.ReturnValue -ne 0) { throw ('Restart launch failed: '+$result.ReturnValue) }"
+        )
+        log.info("Auto-restarting workbench due to server code change: %s", cwd)
+        try:
+            subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", launch],
+                           cwd=self.app_root, check=True, capture_output=True, text=True,
+                           timeout=15, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except subprocess.SubprocessError as error:
+            raise OSError("无法启动重启进程") from error
+
     def restart_workbench(self, command, cwd, settings, targets):
         # The launcher itself uses Win32_Process.Create for the replacement
         # server. This detached helper also survives the outgoing server.

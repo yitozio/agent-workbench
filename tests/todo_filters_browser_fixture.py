@@ -37,4 +37,4 @@ if __name__ == "__main__":
             mailbox.seed("todo", container, title, dueDateTime={
                 "dateTime": date + "T00:00:00", "timeZone": TZ,
             }, categories=category, status=status)
-        uvicorn.run(create_app(connector_factory=lambda: mailbox, home=root), host="127.0.0.1", port=18769)
+        uvicorn.run(create_app(connector_factory=lambda: mailbox, home=root, on_exit=lambda: None), host="127.0.0.1", port=18769)

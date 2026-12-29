@@ -11,7 +11,8 @@ import os
 import string
 import subprocess
 import sys
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -41,6 +42,7 @@ TASKS = [
     ("示例项目 A", "T000001-03", "支持导出 CSV", "review", 1),
     ("示例项目 A", "T000001-04", "月度报表图表", "in-progress", 0),
     ("示例项目 A", "T000001-05", "分类图标和颜色", "approved", 0),
+    ("示例项目 C", "T000003-03", "整理读书笔记索引", "approved", 0),
     ("示例项目 B", "T000002-01", "扫描照片目录并找出重复", "done", 30),
     ("示例项目 B", "T000002-02", "按拍摄日期重命名", "blocked", 2),
     ("示例项目 B", "T000002-03", "生成相册目录页", "draft", 0),
@@ -123,7 +125,7 @@ def write_task(folder, identifier, title, status, days, delivery="", dispatch=No
     block = "\n## 阻塞\n\n- 原因：需要你在网盘里授权示例账号。\n- 需要你做：\n  1. 登录网盘并点击授权。\n" \
         if status == "blocked" else ""
     (folder / ".workbench" / "tasks" / f"{identifier}.md").write_text(
-        f"---\nid: {identifier}\ntitle: {title}\nstatus: {status}\nauthor: Claude\n"
+        f"---\nid: {identifier}\ntitle: {title}\nstatus: {status}\nplanner: Claude\n"
         f"executor: {'Codex' if status in ('in-progress', 'review', 'done', 'blocked') else ''}\n"
         f"depends: {depends}\ncreated: {stamp(moment - timedelta(days=2))}\nupdated: {stamp(moment)}\n"
         f"dispatched: {dispatched}\n{dispatch_fields}completed: {completed}\narchived: \n---\n\n"
@@ -210,6 +212,29 @@ with demo_directory() as directory:
             argv, payload = command(self, prompt)
             return [argv[0], str(script), *argv[1:]], payload
         agent_dispatch.CLIAdapter.command = fake_command
+    from workbench import agent_cli, agent_usage, agent_dispatch, token_usage
+    from workbench.usage_history import QuotaHistory
+
+    # Demo never probes local accounts or launches a real CLI.
+    agent_cli.probe = lambda agent, cwd, timeout=None: {
+        "id": agent.id, "found": True, "authentication": "signed_in",
+        "noninteractive": True, "model": True, "efforts": ["low", "medium", "high"],
+        "state": "available", "reason": "demo"}
+    def demo_quota(agent, cwd, **kwargs):
+        return {"status": "ready", "reason": "", "source": "demo",
+                "updated": NOW.isoformat(), "windows": [
+                    {"label": "5h", "remaining": 72, "reset": (NOW + timedelta(hours=3)).isoformat()},
+                    {"label": "week", "remaining": 48, "reset": (NOW + timedelta(days=4)).isoformat()}]}
+    agent_usage.resolve = lambda agent: str(root / "DemoCLI.exe")
+    agent_usage.quota_status = demo_quota
+    agent_usage.QuotaCache.refresh = lambda *args, **kwargs: None
+    config = json.loads((root / "config.json").read_text(encoding="utf-8"))
+    config.setdefault("agent_cli", {}).update({
+        "execution": {"agent": "codex", "model": "gpt-5.4", "effort": "medium"},
+        "planning_alternatives": [{"agent": "claude", "model": "sonnet"}],
+        "quota_refresh_mode": "manual"})
+    config["agent_cli"].setdefault("planning", {"agent": "codex", "model": "gpt-5.4", "effort": "high"})
+    (root / "config.json").write_text(json.dumps(config), encoding="utf-8")
     mailbox = Mailbox()
     seed_mailbox(mailbox)
     app = create_app(connector_factory=lambda: mailbox, home=root)
@@ -221,6 +246,37 @@ with demo_directory() as directory:
     alpha = next(p["id"] for p in projects if p["name"] == "示例项目 A")
     for title in ("确认报表配色", "写使用说明"):
         client.post(f"/api/projects/{alpha}/todos", json={"title": title}).raise_for_status()
+    for title, days in (("域名续费", 2), ("软件订阅", 6), ("证书更新", 18)):
+        client.post("/api/expiries", json={"title": title, "due_date":
+            (NOW + timedelta(days=days)).date().isoformat(), "remind_days": 30}).raise_for_status()
+    if not os.environ.get("WORKBENCH_BADGE_CLI"):
+        agent_dispatch.resolve = lambda agent: None
+        client.post("/api/settings/agent-cli/codex/enable").raise_for_status()
+        data = root / "data"
+        (data / "cli-schedules.json").write_text(json.dumps([{
+            "id": "demo-schedule", "dispatch": {"project_id": next(p["id"] for p in projects if p["name"] == "示例项目 C"), "stage": "execution",
+                "agent": "codex", "tasks": ["T000003-03"]},
+            "due": (NOW + timedelta(hours=4)).isoformat(), "status": "pending",
+            "source": "manual", "previous_run": None, "snapshots": {}, "results": [], "cycle": None
+        }]), encoding="utf-8")
+        history = QuotaHistory(data / "quota-history.sqlite3")
+        with closing(history.connect()) as db, db:
+            for hours, remaining in ((20, 92), (10, 55), (1, 72)):
+                windows = [
+                    {"label": "5h", "remaining": remaining, "reset": (NOW + timedelta(hours=3)).isoformat()}]
+                db.execute("INSERT INTO quota_observations(agent,sampled,status,reason,windows) VALUES (?,?,?,?,?)",
+                           ("codex", (NOW - timedelta(hours=hours)).astimezone(timezone.utc).isoformat(),
+                            "ready", "", json.dumps(windows)))
+        runs = agent_dispatch.RunStore(data / "agent-cli.sqlite3", reattach=False)
+        with closing(runs.connect()) as db, db:
+            db.execute("""INSERT INTO cli_runs(id,agent,stage,project,cwd,tasks,started,ended,result,mode,reason,model,effort)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ("demo-run", "codex", "execution", alpha, str(folders["示例项目 A"]),
+                 json.dumps(["T000001-01", "T000001-02"]), stamp(NOW - timedelta(hours=2)),
+                 stamp(NOW - timedelta(hours=1)), "completed", "cli", "", "gpt-5.4", "medium"))
+            token_usage.record(db, "demo-run", 0, 0, "codex", {"type": "turn.completed",
+                "usage": {"input_tokens": 18000, "output_tokens": 2400}})
+        (data / "cli-runs" / "demo-run.log").write_text("Demo: export CSV completed.\nDemo: tests passed.\n", encoding="utf-8")
     if os.environ.get("WORKBENCH_BADGE_CLI"):
         client.post("/api/settings/agent-cli/codex/enable").raise_for_status()
         client.post(f"/api/projects/{alpha}/tasks", json={"title": "CLI 规划刷新验证", "status": "todo"}).raise_for_status()

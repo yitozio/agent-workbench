@@ -78,7 +78,7 @@
         ? '"' + venvPython + '" -m web.launcher'
         : "uv run --locked --default-index https://pypi.org/simple python -m web.launcher";
     var command = '"' + shell.ExpandEnvironmentStrings("%ComSpec%") +
-        '" /d /c "set PYTHONIOENCODING=utf-8&&uv run --locked --default-index https://pypi.org/simple python -m web.launcher >>"' + log + '" 2>&1"';
+        '" /d /c "set PYTHONIOENCODING=utf-8&&' + launchArgs + ' >>"' + log + '" 2>&1"';
     var result = shell.Run(command, 0, true);
     if (result !== 0 && openRunning(15000)) result = 0;
     if (result !== 0) {

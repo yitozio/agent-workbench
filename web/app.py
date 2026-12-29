@@ -1043,6 +1043,13 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
     def check_app_version():
         return version.check()
 
+    @app.post("/api/version/update")
+    def update_app_version():
+        try:
+            return version.apply_update()
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from error
+
     @app.middleware("http")
     async def local_requests(request: Request, call_next):
         if request.method not in ("GET", "HEAD", "OPTIONS"):
@@ -1934,9 +1941,6 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
         from workbench.review_flow import git_setup_plan, setup_git
 
         with TASK_CHANGES:
-            project_id, plan = previews.get(body.token, "git-setup")
-            if project_id != identifier:
-                raise ValueError("预览属于其他项目")
             project = project_of(identifier)
             if body.token:
                 project_id, plan = previews.get(body.token, "git-setup")
@@ -2594,9 +2598,7 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
         todos = list(dict.fromkeys(body.todos))
         if not (ids or todos) or (todos and body.stage != "planning"):
             raise ValueError("请选择待规划或待执行任务")
-        cli_runs.check_busy(cwd, ids)
         current = {task["id"]: task for task in registry.ordered_tasks(project)}
-        allowed = {"todo", "planning", "draft", "blocked"} if body.stage == "planning" else {"approved", "queued"}
         tasks = []
         for task_id in ids:
             reason = dispatch_task_reason(current, cwd, task_id, body.stage)
@@ -2613,8 +2615,6 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
         prompt_body = PlannerPrompt(tasks=refs) if body.stage == "planning" else ExecutorPrompt(tasks=refs)
         full = builder(prompt_body, mutate=False, mode="cli", agent_name=agent.name)["prompt"] if refs else ""
         update = cli_resume_instruction(project, ids, body.stage)
-        adapter = agent_dispatch.CLIAdapter(agent, stage, body.stage)
-        adapter.check(home)
         decision = agent_dispatch.choose_session(adapter, cwd, ids, body.stage, full, update)
         info = {"cwd": cwd, "project": project["name"], "agent": agent.name, "agent_id": agent.id,
                 "model": stage.model, "effort": stage.effort, "decision": decision,

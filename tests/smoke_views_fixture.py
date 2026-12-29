@@ -40,9 +40,9 @@ with TemporaryDirectory(prefix="workbench-views-") as directory:
     tasks = project / ".workbench" / "tasks"
     tasks.mkdir(parents=True)
     (tasks / "T261204-99.md").write_text(
-        "---\nid: T261204-99\ntitle: 审核样式回归\nstatus: draft\n---\n\n"
+        "---\nid: T261204-99\ntitle: 审核样式回归\nstatus: draft\nplanner: 我\ncreated: 2026-12-04T14:00+08:00\n---\n\n"
         "## 目标\n\n验证审核按钮。\n\n## 审核意见\n\n"
-        "- 2026-12-04T15:00+08:00（补充）：只使用隔离的审核数据。\n",
+        "- 2026-12-04T15:00:00.000001+08:00（补充）：只使用隔离的审核数据。\n",
         encoding="utf-8",
     )
     (tasks / "T261204-98.md").write_text(

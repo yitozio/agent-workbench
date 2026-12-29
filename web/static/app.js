@@ -794,8 +794,6 @@ function render() {
   const pending = state.items.filter(pendingForOutlook).length;
   $("pending-dot").hidden = !pending;
   $("pending-dot").textContent = pending;
-  $("footer-sync").textContent = state.config_error ? "Outlook 配置有误" :
-    state.configured ? (pending ? pending + " 条待处理" : "Outlook 同步") : "配置 Outlook 同步";
   if (expiryPage) renderExpiryPage();
   else if (calendar) renderCalendar(rows, range);
   else if (todo) renderTasks(todoResult);
@@ -2267,7 +2265,6 @@ $("exit-app").addEventListener("click", openExit);
 bindOutlookMenu();
 paintPullNote();
 setInterval(() => pollOutlookJob().catch(() => {}), 1000);
-$("footer-sync").addEventListener("click", () => state && openSync());
 $("open-import").addEventListener("click", () => openImport());
 $("open-trash").addEventListener("click", () => openTrash());
 $("contact-trash").addEventListener("click", () => openTrash("contact"));
@@ -2390,6 +2387,9 @@ async function pageBeat() {
     if (!banner.hidden || restarted) {
       await reload();
       await loadWorkbench();
+      if (versionBusy === "restart") versionBusy = "";
+      await refreshVersion();
+      if (versionDialogOpen()) openVersionUpdates();
       banner.hidden = true;
     }
     if (staticChanged) {
@@ -2430,43 +2430,92 @@ function showVersion(info) {
   badge.toggleAttribute("data-error", Boolean(update?.error));
 }
 
+let versionBusy = "";
 function openVersionUpdates() {
   const info = versionInfo;
-  const update = info?.update;
   if (!info) return;
-  const messages = [
-    update?.behind ? "当前分支落后 " + update.behind + " 个提交。" : "",
-    update?.latest_tag ? "远程最新版本 " + update.latest_tag + "。" : "",
-  ].filter(Boolean);
-  const summary = update?.error ? "无法检查更新。" :
-    update?.checked_at ? messages.join(" ") || "当前已是最新版本。" : "尚未完成更新检查。";
-  const commands = info.directory
-    ? "Set-Location -LiteralPath '" + info.directory.replaceAll("'", "''") + "'\ngit pull\n.\\start-workbench.ps1 -Restart"
-    : null;
-  const check = button("检查更新", async event => {
-    const control = event.currentTarget;
-    control.disabled = true;
-    control.textContent = "正在检查…";
+  const update = info.update;
+  const checking = versionBusy === "check" || info.checking;
+  const busy = Boolean(versionBusy) || checking;
+  const ready = !busy && info.can_update && update?.checked_at && !update.error && update.available;
+  const summary = checking ? "正在检查远程更新…" :
+    !update ? "无法检查当前安装目录。" :
+    update.error ? update.error :
+    !update.checked_at ? "尚未完成更新检查，请先检查更新。" :
+    update.available ? "发现上游提交，可以检查本机更新条件。" :
+    update.behind === null ? "未找到可用的上游跟踪分支。" :
+    "未发现可安装的上游更新。";
+  const localReason = info.blocked_reason === "当前分支已是最新版本" && (checking || !update?.checked_at || update.error)
+    ? "等待远程检查结果。" : info.blocked_reason;
+  const status = el("p", {role: "status"}, versionBusy === "update" ? "正在拉取更新并同步必要依赖…" :
+    versionBusy === "restart" ? "更新完成，正在重启工作台…" :
+    ready ? "确认后将更新并重启工作台。" : localReason || "请先完成远程检查。");
+  const check = button(checking ? "正在检查…" : update?.error ? "重新检查" : "检查更新", async () => {
+    if (versionBusy) return;
+    versionBusy = "check";
+    openVersionUpdates();
     try {
       showVersion(await api("/version/check", "POST"));
-      if (control.isConnected && $("dialog").open) openVersionUpdates();
     } catch (error) {
-      showVersion({...info, update: {error: error.message}});
-      if (control.isConnected && $("dialog").open) openVersionUpdates();
+      showVersion({...info, update: {error: "检查失败，请重新检查。"}});
+    } finally {
+      versionBusy = "";
+      if (versionDialogOpen()) openVersionUpdates();
     }
-  }, "outline", {disabled: !update});
-  dialog("工作台 " + $("brand-version").textContent, el("p", {title: update?.error ?? ""}, summary),
-    ...(commands && update?.available ? [
-      el("p", {}, "在应用目录更新后重启工作台。"),
-      el("pre", {class: "version-commands"}, commands),
-      button("复制命令", () => navigator.clipboard.writeText(commands).then(() => toast("已复制命令")), "outline"),
-    ] : []), check);
+  }, "outline", {disabled: busy || !update});
+  const install = button("更新工作台", async () => {
+    if (versionBusy || !ready) return;
+    if (!await askConfirm({title: "更新工作台", message: "将快进拉取上游代码，必要时同步依赖并重启工作台。", confirmLabel: "确认更新"})) return;
+    if (versionBusy) return;
+    versionBusy = "update";
+    openVersionUpdates();
+    try {
+      const result = await api("/version/update", "POST");
+      showVersion(result);
+      versionBusy = result.restart_scheduled ? "restart" : "";
+      if (versionDialogOpen()) {
+        openVersionUpdates();
+        if (result.restart_needed) $("dialog-content").querySelector('[role="status"]').textContent = "更新完成，请手动重启工作台。";
+      }
+      if (result.restart_scheduled) setTimeout(pageBeat, 1000);
+    } catch (error) {
+      versionBusy = "";
+      try { showVersion(await api("/version")); } catch {}
+      if (versionDialogOpen()) {
+        openVersionUpdates();
+        $("dialog-content").querySelector('[role="status"]').textContent = error.message;
+      }
+    }
+  }, "primary", {disabled: !ready});
+  const details = el("details", {}, el("summary", {}, "高级选项"));
+  if (update?.error_detail) details.append(el("pre", {class: "version-commands"}, update.error_detail));
+  if (info.directory) {
+    const commands = "Set-Location -LiteralPath '" + info.directory.replaceAll("'", "''") + "'\ngit fetch --tags origin\nif ($LASTEXITCODE -ne 0) { return }\ngit merge --ff-only \"@{u}\"\nif ($LASTEXITCODE -ne 0) { return }\nuv sync --locked\nif ($LASTEXITCODE -ne 0) { return }\n.\\start-workbench.ps1 -Restart";
+    details.append(el("pre", {class: "version-commands"}, commands),
+      button("复制命令", () => navigator.clipboard.writeText(commands).then(() => toast("已复制命令")), "outline"));
+  }
+  dialog("工作台 " + $("brand-version").textContent,
+    el("div", {id: "version-dialog-state", "data-no-dirty-check": ""},
+      el("p", {}, [info.branch, info.commit].filter(Boolean).join(" · ")),
+      el("p", {}, summary),
+      el("p", {}, [update?.latest_tag && "远程最新版本 " + update.latest_tag,
+        update?.checked_at && !update.error && update.behind !== null && "落后 " + update.behind + " 个提交"].filter(Boolean).join(" · ")),
+      status, el("div", {class: "actions"}, install, check), details));
+}
+
+function versionDialogOpen() {
+  return $("dialog").open && Boolean($("version-dialog-state"));
 }
 
 $("brand-version").addEventListener("click", openVersionUpdates);
 $("brand-update").addEventListener("click", openVersionUpdates);
 function refreshVersion() {
-  api("/version").then(showVersion).catch(() => {});
+  return api("/version").then(info => {
+    if (versionBusy) return;
+    const wasChecking = versionInfo?.checking;
+    showVersion(info);
+    if (versionDialogOpen() && wasChecking !== info.checking) openVersionUpdates();
+  }).catch(() => {});
 }
 refreshVersion();
 setInterval(refreshVersion, 60000);

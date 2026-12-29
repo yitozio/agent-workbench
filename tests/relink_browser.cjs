@@ -15,6 +15,7 @@ async function main(url) {
   const row = name => page.locator(".mac-row[data-id]", {has: page.getByText(name, {exact: true})});
   try {
     // Board: an active project whose folder is gone shows the state in place of the picker.
+    assert.ok((await page.request.post(url + "/api/projects/rescan")).ok());
     await page.goto(url + "/#board");
     const card = page.locator(".project-card", {has: page.getByText("260618_示例课题_旧名", {exact: true})});
     await card.locator(".missing-state", {hasText: "目录不存在"}).waitFor({timeout: 10000});
@@ -30,9 +31,14 @@ async function main(url) {
     await shot(page, "projects-missing.png");
 
     // Status filter has the 「目录不存在」 entry with its count.
-    await page.getByRole("button", {name: /^状态：/}).click();
-    await page.getByText(/目录不存在\s*3/).first().waitFor({timeout: 5000});
-    await page.keyboard.press("Escape");
+    const status = page.locator("#projects-sidebar").getByRole("group", {name:"状态", exact:true});
+    const missing = status.locator(".project-filter-row").filter({hasText:"目录不存在"});
+    assert.equal(await missing.locator(".view-sidebar-count").textContent(), "3");
+    const all = status.getByRole("checkbox", {name:"全选", exact:true});
+    await all.uncheck();
+    await missing.getByRole("checkbox").check();
+    assert.equal(await page.locator(".mac-row .missing-state").count(), 3);
+    await all.check();
 
     // Relink the renamed project from its fix button.
     await old.getByRole("button", {name: "修复…"}).click();
@@ -48,7 +54,7 @@ async function main(url) {
     await fixed.locator(".state-picker").waitFor();
     assert.equal(await fixed.locator(".missing-state").count(), 0);
     assert.equal(await row("260618_示例课题_旧名").count(), 0);
-    assert.equal(await fixed.getByRole("textbox").inputValue(), "保留的备注 260618_示例课题_旧名");
+    assert.equal(await fixed.getByRole("textbox", {name:"260618_示例课题_新名 的备注", exact:true}).inputValue(), "保留的备注 260618_示例课题_旧名");
     await shot(page, "relinked.png");
 
     // The source folder that was renamed: relocate it and its projects come back.
