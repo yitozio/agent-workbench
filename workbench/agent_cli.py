@@ -1,5 +1,6 @@
 """Local CLI configuration and read-only capability probes."""
 import json
+from datetime import datetime
 import os
 import re
 import shutil
@@ -54,6 +55,25 @@ class Agent(StrictModel):
     name: str = Field(min_length=1, max_length=80)
     executable: str = Field(default="", max_length=500)
     active: bool = True
+    quota_auto_refresh: bool = True
+    quota_cycle_mode: Literal["unknown", "first_use", "fixed"] = "unknown"
+    quota_auto_resume: bool = False
+    quota_resume_delay: int = Field(default=5, ge=1, le=10080)
+    quota_retry_interval: int = Field(default=10, strict=True, ge=1, le=10080)
+    quota_retry_mode: Literal["count", "deadline", "unlimited"] = "count"
+    quota_retry_count: int = Field(default=1, strict=True, ge=1)
+    quota_retry_deadline: str = ""
+
+    @model_validator(mode="after")
+    def validate_retry_deadline(self):
+        if self.quota_retry_mode == "deadline":
+            try:
+                deadline = datetime.fromisoformat(self.quota_retry_deadline)
+                if deadline.tzinfo is None:
+                    raise ValueError()
+            except ValueError:
+                raise ValueError("请输入带时区的截止时间") from None
+        return self
 
     @field_validator("executable")
     @classmethod
@@ -134,6 +154,11 @@ class Settings(StrictModel):
                 name=name,
                 executable=configured[key].executable if key in configured else "",
                 active=configured[key].active if key in configured else True,
+                quota_auto_refresh=configured[key].quota_auto_refresh if key in configured else True,
+                quota_cycle_mode=configured[key].quota_cycle_mode if key in configured else "unknown",
+                quota_auto_resume=configured[key].quota_auto_resume if key in configured else False,
+                quota_resume_delay=configured[key].quota_resume_delay if key in configured else 5,
+                **(configured[key].model_dump(include={"quota_retry_interval", "quota_retry_mode", "quota_retry_count", "quota_retry_deadline"}) if key in configured else {}),
             )
             for key, (name, _) in BUILTINS.items()
         ] + [agent for agent in self.agents if agent.id not in BUILTINS]

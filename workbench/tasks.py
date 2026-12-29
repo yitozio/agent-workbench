@@ -47,7 +47,6 @@ TRANSITIONS = {
     "reopen": ({"done", "closed"}, "draft"),
 }
 EDITABLE = {"todo", "draft", "blocked"}
-FEEDBACK_EDITABLE = EDITABLE | {"planning"}
 EDIT_SECTIONS = {"goal": "目标", "criteria": "完成标准", "notes": "说明"}
 FIELDS = ("id", "title", "status", "planner", "author", "executor", "depends", "created", "updated", "archived", "dispatched", "completed", "returned_from", "source_todo", "review_base", "review_conflict", "review_group", "dispatch_identity_at", "dispatch_identity_stage", "dispatch_agent", "dispatch_model", "dispatch_effort")
 FINISHED = {"done", "closed"}
@@ -465,6 +464,30 @@ def with_dependencies(task, by_id):
     return {**task, "dependencies": dependencies, "waiting_on": [dep["id"] for dep in dependencies if not dep["satisfied"]]}
 
 
+def order_execution_batch(tasks, *, strict=False):
+    """Resolve unmet dependencies within one project, in stable topological layers."""
+    pending = list(tasks)
+    ordered = []
+    resolved = set()
+    if strict:
+        selected = {task["id"] for task in tasks}
+        for task in tasks:
+            missing = [dep for dep in task["waiting_on"] if dep not in selected]
+            if missing:
+                raise ValueError(f"{task['id']} 等待依赖 " + "、".join(missing) + "，请先完成这些依赖任务")
+    while pending:
+        layer = [task for task in pending if set(task["waiting_on"]) <= resolved]
+        if not layer:
+            if strict:
+                raise ValueError("循环依赖涉及任务：" + "、".join(task["id"] for task in pending))
+            # GUI's explicit prompt may still include waiting tasks with a warning.
+            return ordered + pending
+        ordered.extend(layer)
+        resolved.update(task["id"] for task in layer)
+        pending = [task for task in pending if task["id"] not in resolved]
+    return ordered
+
+
 def next_id(project_path):
     day = datetime.now(CHINA).strftime("%y%m%d")
     folder = task_dir(project_path)
@@ -502,6 +525,8 @@ def create_task(project, title, *, goal="", criteria="", notes="", planner="我"
         fields = transform_fields(identifier, fields)
     text = TEMPLATE.format(id=identifier, title=title, status=status, planner=one_line(planner), depends=one_line(depends),
                            created=stamp(), **fields)
+    if source_todo is not None:
+        text = text.replace("\n---", f"\nsource_todo: {source_todo}\n---", 1)
     path = folder / f"{identifier}.md"
     with open(path, "x", encoding="utf-8", newline="\n") as handle:
         handle.write(text)
@@ -1161,18 +1186,6 @@ def planner_prompt(projects, tasks, mode="gui", agent_name=""):
 
 GIT_DELIVERY_HEADING = "Git 交付与分支规范"
 FILE_DELIVERY_HEADING = "目录锁与备份规范"
-
-EXECUTOR_WORKTREE_RULES = """- 仓库尚无提交时按「阻塞」交接。{bootstrap}
-- 保留主目录当前检出；从 {branch} 创建 agent/<任务编号> 分支及 .worktrees/<任务编号> 工作树前，确认依赖已进入 {branch}。不要提交 .workbench/。
-- 在 .worktrees/<任务编号> 工作树开发时，读写任务卡（.workbench/tasks/<编号>.md）与保存截图（.workbench/tasks/assets/<编号>/）一律使用项目主目录路径，不得在工作树内新建 .workbench/。
-- 交付前 rebase 到最新的 {branch}，解决冲突、压缩成 1 个提交并重验。标题：<emoji> <type>(<scope>): <编号> <标题>；正文写改动。
-- {branch} 检出在主目录时，用 git -C "<主目录>" merge --ff-only agent/<任务编号>；若检出在其他工作树，在该工作树执行同样的快进合并；若未在任何工作树检出，在任务工作树用 git fetch . agent/<任务编号>:{branch}。不切换主目录，不用 --force、reset 或 branch -f 移动集成分支；交付只快进本地集成分支，除非任务卡明确要求，否则不要执行 git push。若 {branch} 前进则重做 rebase、压缩和验证；未提交改动挡住快进时保留并在「阻塞」列出文件。
-- 审核前确认已快进，单独写一行交付记录：
-  交付：仓库 <项目主目录（Git 仓库根目录）>，分支 agent/<任务编号>，提交 <短 hash>，基于 {branch}@<父提交短 hash>
-- 交付或任务被放弃、取代时，另行记录分支名和完整 hash（可用 git branch <名> <hash> 恢复），用 git worktree remove（不加 --force）及 git branch -d 清理，不另建备份。已交付但主目录当前检出的分支不包含任务提交时，用单次命令 git -c branch.agent/<任务编号>.remote=. -c branch.agent/<任务编号>.merge=refs/heads/{branch} branch -d agent/<任务编号>，以交付分支核对合并状态。
-- 完成交付与清理后写执行总结和交付记录，设 review 等待审核。
-- 审核只改任务状态，直接在主目录验收。退回后从最新 {branch} 重建同名分支和工作树，只追加一个新提交和交付记录，沿用快进及清理流程，不 revert 或改写集成历史。"""
-
 
 EXECUTOR_FILE_RULES = """- 认领前在项目目录以独占新建方式（例如 Python open(path, "x")）创建 .workbench/agent.lock，内容为 JSON，包含 task_id、executor、started_at（带时区的 ISO 时间）。锁已存在时跳过，保留 queued，在执行记录写明占用者。
 - 每个原文件第一次修改或删除前，按相同相对路径备份到 .workbench/backups/<任务编号>/。新文件只记录路径。写入前复读，检测到变化时先理解并合并对方内容。

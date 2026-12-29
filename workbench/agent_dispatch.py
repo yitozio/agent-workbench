@@ -822,7 +822,7 @@ class RunStore:
                 if active is None or any(task in run_tasks and statuses.get(task) in active for task in tasks):
                     raise ValueError("任务仍在运行")
 
-    def start(self, adapter, agent, stage, project, cwd, tasks, decision, full, update, prepare, rollback):
+    def start(self, adapter, agent, stage, project, cwd, tasks, decision, full, update, prepare, rollback, verify=None, fallback=None, *, retry_launch=True):
         with self.lock:
             self.check_busy(cwd, tasks)
             run_id = uuid4().hex

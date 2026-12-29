@@ -211,7 +211,7 @@ uv run --locked --default-index https://pypi.org/simple python -m connectors.che
 | 字段 | 说明 |
 |------|------|
 | `outlook_client_id` | Outlook 应用的客户端 ID，留空表示不连接 Outlook。 |
-| `auto_exit` | 默认 `true`：所有工作台网页关闭 8 秒后服务自动退出。`false` 则一直运行到点「退出」。 |
+| `auto_exit` | 默认 `true`：收到所有工作台网页关闭通知后，10 分钟（600 秒）后服务自动退出，定时任务仅在服务运行期间触发。`false` 则保持后台常驻，直到主动退出或服务停止。详见[定时规划与定时执行机制](docs/使用说明.md#定时规划与定时执行机制)。 |
 | `port` | 服务端口，默认 `28766`。端口被占用时改成其他值，例如 `28800`。 |
 | `project_sources` | 项目来源目录，由「来源目录」面板维护：`[{"path": "D:\\Projects", "label": "代码"}]`。 |
 | `file_manager` | 在「项目管理 → 文件管理器」设置。对象含 `path`（本机文件管理器的绝对 `.exe` 路径，留空使用 Windows 资源管理器）和可选 `args`（用 `{path}` 指定目录位置，否则将目录追加到参数末尾）。保存后立即生效。 |

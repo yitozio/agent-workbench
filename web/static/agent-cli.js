@@ -7,7 +7,6 @@ let agentCLISwitchGen = new Map();
 let agentCLIModels = new Map();
 let agentCLIModelsLoading = new Set();
 let agentCLIModelsGen = new Map();
-let agentCLIFilter = "active";
 let agentCLIBusy = false;
 let agentCLIMessage = "";
 let savedResumeAgents = new Set();
@@ -211,8 +210,6 @@ function agentCLIPhase(stage, label) {
     setAgentCLIStageChoices(stage, [...choices, {agent: add.value, model: "", effort: ""}]);
     renderAgentCLI();
   });
-  const visible = choices.filter(choice => config.agents.find(agent => agent.id === choice.agent)?.active !== false ||
-    agentCLIFilter !== "active");
   return el("fieldset", {class: "agent-cli-stage"}, el("legend", {}, label),
     el("div", {class: "agent-cli-stage-buttons"}, ...choices.map(choice => agentCLIStageButton(stage, label, choices, choice))),
     add);
@@ -254,10 +251,6 @@ function agentCLIStageButton(stage, label, choices, choice) {
     if (!opening) return;
     const draft = {...choice};
     const editor = {customModel: false};
-    const makeDefault = el("input", {type: "checkbox"});
-    const position = el("select", {"aria-label": "备选顺序"},
-      ...options.map((_, order) => el("option", {value: order}, String(order + 1))));
-    position.value = String(index);
     const renderFields = () => {
       fields.replaceChildren(agentCLIStageFields(label, draft, editor, renderFields));
       if (popup.matches(":popover-open")) place();
@@ -342,7 +335,6 @@ function agentCLIStageFields(label, choice, editor, redraw) {
   const modelInfo = selected?.enabled ? agentCLIModels.get(selected.id) : null;
   const modelLoading = Boolean(selected?.enabled && agentCLIModelsLoading.has(selected.id));
   const detectedModels = modelInfo?.models || [];
-  const inDetected = detectedModels.some(item => item.id === choice.model);
   const customMode = editor.customModel;
 
   // Merge model + supported reasoning efforts into a single dropdown
@@ -407,14 +399,6 @@ function agentCLIStageFields(label, choice, editor, redraw) {
     : null;
   if (refreshModelsBtn) refreshModelsBtn.disabled = modelLoading;
 
-  const selectedModelMeta = detectedModels.find(item => item.id === choice.model);
-  const effortOptions = (selectedModelMeta?.efforts?.length ? selectedModelMeta.efforts : builtIn) || [];
-  const effort = el("select", {}, el("option", {value: ""}, "CLI 默认"),
-    ...effortOptions.map(value => el("option", {value}, value)));
-  effort.value = choice.effort;
-  effort.disabled = !builtIn;
-  effort.addEventListener("change", () => { choice.effort = effort.value; });
-
   const notices = [];
   if (choice.agent && !selected) notices.push("此 Agent 已删除，请移除此配置。");
   else if (selected && !builtIn) notices.push("当前 Agent 不支持模型参数。");
@@ -425,13 +409,10 @@ function agentCLIStageFields(label, choice, editor, redraw) {
   if (capability?.found && !capability.noninteractive) notices.push("当前入口未确认支持派发。");
   if (modelInfo?.source && detectedModels.length) {
     notices.push(`模型来源：${modelInfo.source}（${detectedModels.length} 个）。`);
-  } else if (modelInfo?.reason) {
-    notices.push(modelInfo.reason + "。");
   }
   if (modelInfo?.reason) {
     notices.push(modelInfo.reason + "。");
   }
-  if (choice.model) notices.push("模型名称及其可用深度由 CLI 和账号决定。");
   return el("div", {},
     el("div", {class: "agent-cli-stage-grid"},
       el("div", {class: "agent-cli-model-field"},
@@ -1002,7 +983,6 @@ function renderAgentCLI() {
   const message = showMessage ? el("p", {role: "status", class: "agent-cli-status-msg"}, agentCLIMessage) : null;
 
   const actions = el("div", {class: "agent-cli-actions"},
-    filterTabs,
     button("添加 Agent", () => {
       const id = "custom-" + crypto.randomUUID();
       config.agents.push({id, name: "自定义 Agent", executable: "", active: true, enabled: false});

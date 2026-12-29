@@ -2,10 +2,13 @@ import hashlib
 import json
 import logging
 import re
+import subprocess
 import traceback
 from datetime import datetime, timedelta
 from os import getpid
 from workbench import agent_cli, agent_dispatch, agent_usage, calendar_records, calendar_suggest, expiries
+from workbench.dispatch_schedule import (ScheduleStore, reset_due, quota_recovery_due, retry_due,
+                                         cycle_start, check_cycle_window, cycle_result, predict_windows)
 from workbench.workload import workload_entries, workload_range
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
@@ -532,6 +535,7 @@ class CLIDispatch(BaseModel, extra="forbid"):
     todos: list[int] = Field(default_factory=list, max_length=50)
     accept_directory: bool = False
     preview_token: str = Field(default="", max_length=64)
+    replace_schedules: list[str] = Field(default_factory=list)
 
 
 class ProjectOpen(BaseModel, extra="forbid"):
@@ -954,9 +958,69 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
             quota_stop.set()
             quota_wake.set()
             version.stop()
+            cli_runs.close()
 
-    cli_runs = agent_dispatch.RunStore(home / "data" / "agent-cli.sqlite3")
-    agent_quotas = agent_usage.QuotaCache()
+    schedules = ScheduleStore(home / "data" / "cli-schedules.json")
+    schedule_stop = Event()
+
+    def schedule_timezone():
+        offset = datetime.now().astimezone().utcoffset() or timedelta(0)
+        total = int(offset.total_seconds() // 60)
+        sign = "+" if total >= 0 else "-"
+        hours, minutes = divmod(abs(total), 60)
+        return f"UTC{sign}{hours:02d}:{minutes:02d}"
+
+    def schedule_quota_summary(quota):
+        return {
+            "status": quota.get("status", "failed"),
+            "reason": quota.get("reason", ""),
+            "updated": quota.get("updated"),
+            "windows": [
+                {"label": window.get("label", ""), "remaining": window.get("remaining"),
+                 "unit": window.get("unit", "%"), "window_minutes": window.get("window_minutes"),
+                 "reset": window.get("reset")}
+                for window in quota.get("windows", [])
+            ],
+        }
+
+    def active_schedule_metadata():
+        with lock, TASK_CHANGES:
+            rows = schedules.read()
+        names = {agent.id: agent.name for agent in cli_settings().catalog()}
+        rank = {"pending": 0, "starting": 1, "missed": 2}
+        chosen = {}
+        for row in rows:
+            status = row.get("status")
+            if status not in rank:
+                continue
+            dispatch = row["dispatch"]
+            stage = cli_settings().stage_choice(dispatch["stage"], dispatch["agent"])
+            model, effort = stage.model, stage.effort
+            if dispatch["agent"] == "antigravity":
+                model, effort = agent_cli.normalize_antigravity_model(model, effort)
+            meta = {
+                "id": row["id"], "stage": dispatch["stage"], "agent": dispatch["agent"],
+                "agent_name": names.get(dispatch["agent"], dispatch["agent"]),
+                "due": row["due"], "status": status, "source": row.get("source", "manual"),
+                "model": model or "CLI 默认", "effort": effort or "",
+                **({"cycle": row["cycle"]} if row.get("cycle") else {}),
+            }
+            for task_id in dispatch["tasks"]:
+                key = (dispatch["project_id"], task_id)
+                previous = chosen.get(key)
+                if (previous is None or rank[status] < rank[previous["status"]]
+                        or (rank[status] == rank[previous["status"]] and meta["due"] >= previous["due"])):
+                    chosen[key] = {**meta}
+        return chosen
+
+    def attach_task_schedules(task, meta_by_task):
+        meta = meta_by_task.get((task.get("project_id"), task.get("id")))
+        task["schedule"] = meta
+        task["scheduled_at"] = meta["due"] if meta and meta["status"] in {"pending", "starting"} else None
+
+    from workbench.usage_history import QuotaHistory
+    quota_history = QuotaHistory(home / "data" / "quota-history.sqlite3")
+    agent_quotas = agent_usage.QuotaCache(quota_history)
     cli_runtime = agent_cli.CLIRuntimeState()
     def on_cli_quota(agent_id):
         agent = next((item for item in cli_settings().catalog() if item.id == agent_id), None)
@@ -965,6 +1029,9 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
 
     cli_runs = agent_dispatch.RunStore(home / "data" / "agent-cli.sqlite3", on_finish=on_cli_run_finish, on_quota=on_cli_quota, task_lock=TASK_CHANGES, reattach=False)
     app = FastAPI(title="AI Agent 工作台", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    app.state.schedules = schedules
+    app.state.agent_quotas = agent_quotas
+    app.state.cli_runtime = cli_runtime
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(HOSTS))
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
@@ -1630,6 +1697,9 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
         try:
             checked = agent_cli.Settings.model_validate(body)
             checked.validate_references()
+            for agent in checked.catalog():
+                if agent.quota_retry_mode == "deadline" and datetime.fromisoformat(agent.quota_retry_deadline) <= datetime.now().astimezone():
+                    raise ValueError("续跑截止时间必须晚于当前时间")
         except ValidationError as error:
             messages = [issue["msg"] for issue in error.errors(include_input=False)]
             raise HTTPException(status_code=422, detail="；".join(messages)) from None
@@ -1638,6 +1708,9 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
         old_agents = cli_settings().catalog()
         registry.write_config("agent_cli", checked.model_dump())
         cli_runtime.sync_settings(old_agents, checked.catalog())
+        quota_wake.set()
+        with lock, TASK_CHANGES:
+            schedules.cancel_auto({a.id for a in checked.catalog() if a.quota_auto_resume})
         return cli_settings_response(checked)
 
     @app.put("/api/settings/agent-cli/{agent_id}/quota-auto-refresh")
@@ -1787,7 +1860,12 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
     def get_board(status: str = "active", refresh: bool = False):
         if status not in registry.state_keys():
             raise ValueError("未知的项目状态")
-        return {"projects": board(registry, status, task_reader=registry.ordered_tasks, refresh=refresh)}
+        projects = board(registry, status, task_reader=registry.ordered_tasks, refresh=refresh)
+        meta_by_task = active_schedule_metadata()
+        for project in projects:
+            for task in project["tasks"]:
+                attach_task_schedules(task, meta_by_task)
+        return {"projects": projects}
 
     @app.get("/api/projects/{identifier}")
     def get_project(identifier: str):
@@ -2097,6 +2175,11 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
         else:
             projects = open_projects()
         tasks = [task for entry in projects for task in registry.ordered_tasks(entry)]
+        meta_by_task = active_schedule_metadata()
+        for task in tasks:
+            attach_task_schedules(task, meta_by_task)
+        if not project:
+            observe_task_transitions(tasks)
         return {"tasks": tasks, "statuses": TASK_STATUSES}
 
     @app.put("/api/projects/{identifier}/task-order")
@@ -2140,7 +2223,7 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
 
         def save(status, transform_fields=None):
             return create_task(project, body.title, depends=body.depends, status=status,
-                               transform_fields=transform_fields, **fields)
+                               transform_fields=transform_fields, source_todo=body.from_todo, **fields)
 
         with lock, TASK_CHANGES, registry.files:
             if body.from_todo is None:
@@ -2162,7 +2245,8 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
                             raise KeyError("找不到项目待办")
                         if todo["status"] != "open":
                             raise ValueError("只有未完成的项目待办可以转为 Agent 任务")
-                        fields.update(task_fields_from_todo(body.notes, restore_sections=not (body.goal or body.criteria)))
+                        fields.update(task_fields_from_todo(todo.get("notes", ""), restore_sections=not (body.goal or body.criteria)))
+                        body.title = todo["title"]
                         task = save("todo", copy_todo_images)
                         items.remove(todo)
                 except Exception:
@@ -2357,6 +2441,13 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
                                   "project_path": project["path"]})
             if not tasks and not extra:
                 raise ValueError("没有待规划的任务。先在看板把待办「转为任务」，或勾选要讨论的项目")
+            grouped = {}
+            for entry in tasks:
+                grouped.setdefault(entry["project_id"], []).append(entry)
+            tasks = []
+            for key, entries in grouped.items():
+                current = {task["id"]: task for task in registry.ordered_tasks(project_of(key))}
+                tasks.extend(order_execution_batch([{**entry, **current[entry["id"]]} for entry in entries]))
             changed = []
             planning_count = 0
             try:
@@ -2427,12 +2518,37 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
                     entry.update(by_project[key][entry["id"]])
                 tasks.sort(key=lambda task: (list(by_project).index(task["project_id"]),
                                              positions[task["project_id"]][task["id"]]))
-                prompt = executor_prompt(tasks, app_root=root)
+                tasks = [task for key in by_project for task in order_execution_batch(
+                    [entry for entry in tasks if entry["project_id"] == key])]
+                prompt = executor_prompt(tasks, app_root=root, mode=mode, agent_name=agent_name)
             except Exception:
                 for path, original in reversed(changed):
                     write_atomic(path, original)
                 raise
-            return {"prompt": prompt, "tasks": tasks, "dispatched_count": len(changed)}
+            return {"prompt": prompt, "tasks": tasks, "dispatched_count": dispatched_count}
+
+    def dispatch_task_reason(current, cwd, task_id, stage):
+        task = current.get(task_id)
+        if not task:
+            return "任务不存在，请刷新任务列表"
+        if task["archived"]:
+            return "任务已归档，请先取消归档"
+        try:
+            cli_runs.check_busy(cwd, [task_id], {task_id: task["status"]})
+        except ValueError as error:
+            return str(error) + ("，请等待运行结束" if "仍在运行" in str(error) else "")
+        allowed = {"todo", "planning", "draft", "blocked"} if stage == "planning" else {"approved", "queued"}
+        status = task["status"]
+        if status in allowed:
+            return None
+        if stage == "execution" and status == "draft":
+            return "待确认，暂不能执行。核对后拖到待执行，再派发"
+        if status == "in-progress":
+            return "执行中，请等待运行结束后再操作"
+        label = TASK_STATUSES.get(status, status)
+        if stage == "execution":
+            return f"{label}，暂不能执行。请核对任务并调整到待执行后再派发"
+        return f"{label}，暂不能规划。请先退回待规划后再派发"
 
     def cli_dispatch_preview(body):
         project = project_of(body.project_id)
@@ -2461,12 +2577,12 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
         allowed = {"todo", "planning", "draft", "blocked"} if body.stage == "planning" else {"approved", "queued"}
         tasks = []
         for task_id in ids:
-            task = current.get(task_id)
-            if not task or task["status"] not in allowed or task["archived"]:
-                raise ValueError(f"{task_id} 当前状态不适用于该阶段")
-            if body.stage == "execution" and task["waiting_on"]:
-                raise ValueError(f"{task_id} 等待依赖 " + "、".join(task["waiting_on"]))
-            tasks.append(task)
+            reason = dispatch_task_reason(current, cwd, task_id, body.stage)
+            if reason:
+                raise ValueError(f"{task_id}：{reason}")
+            tasks.append(current[task_id])
+        tasks = order_execution_batch([task for task in current.values() if task["id"] in ids], strict=True)
+        ids = [task["id"] for task in tasks]
         pending = {item["id"]: item for item in read_todos(project["path"]) or []}
         if any(item not in pending or pending[item]["status"] != "open" for item in todos):
             raise ValueError("待办已转换、已完成或不属于此项目，请刷新")
@@ -2498,7 +2614,30 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
     @app.post("/api/agent-dispatch/preview")
     def preview_agent_dispatch(body: CLIDispatch):
         with TASK_CHANGES:
-            info, *_ = cli_dispatch_preview(body)
+            project = project_of(body.project_id)
+            current = {task["id"]: task for task in registry.ordered_tasks(project)}
+            cwd = agent_dispatch.canonical(project["path"])
+            accepted, skipped = [], []
+            for task_id in dict.fromkeys(body.tasks):
+                reason = dispatch_task_reason(current, cwd, task_id, body.stage)
+                if reason:
+                    skipped.append({"id": task_id, "reason": reason})
+                else:
+                    accepted.append(task_id)
+            while True:
+                rejected = [(key, [dep for dep in current[key]["waiting_on"] if dep not in accepted])
+                            for key in accepted]
+                rejected = [(key, deps) for key, deps in rejected if deps]
+                if not rejected:
+                    break
+                for key, deps in rejected:
+                    accepted.remove(key)
+                    skipped.append({"id": key, "reason": "等待依赖 " + "、".join(deps) + "，请先完成这些依赖任务"})
+            if not accepted and not body.todos and skipped:
+                raise ValueError("；".join(f"{item['id']}：{item['reason']}" for item in skipped))
+            filtered = body.model_copy(update={"tasks": accepted})
+            info, *_ = cli_dispatch_preview(filtered)
+            info.update({"accepted_tasks": accepted, "skipped": skipped})
             return info
 
     @app.post("/api/agent-dispatch")
@@ -2508,17 +2647,27 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
     def dispatch_cli(body, tried_agents, auto_resume=True, *, retry_launch=True, quota_chain=None):
         with lock, TASK_CHANGES:
             info, project, adapter, ids, todos, pending, builder, prompt_body = cli_dispatch_preview(body)
+            if body.replace_schedules:
+                schedules.replacement_rows(schedules.read(), body.project_id, ids, body.replace_schedules)
             if body.preview_token and body.preview_token != info["preview_token"]:
                 raise ValueError("项目目录、CLI 配置或任务已变化，请重新打开派发菜单")
             decision = info["decision"]
             if decision["mode"] in {"directory", "unverified"} and not body.accept_directory:
                 raise ValueError("请确认在正确目录新开 CLI")
+            converted, conversion_errors = [], []
             for todo_id in todos:
                 todo = pending[todo_id]
-                task = add_task(body.project_id, TaskCreate(title=todo["title"], notes=todo.get("notes", ""), from_todo=todo_id))
+                try:
+                    task = add_task(body.project_id, TaskCreate(title=todo["title"], notes=todo.get("notes", ""), from_todo=todo_id))
+                except (ValueError, OSError, KeyError) as error:
+                    conversion_errors.append(f"待办 #{todo_id}：{error}")
+                    continue
+                converted.append(task)
                 ids.append(task["id"])
                 prompt_body.tasks.append(TaskRef(project_id=body.project_id, task_id=task["id"]))
-            full = builder(prompt_body, mutate=False)["prompt"]
+            if not ids:
+                raise ValueError("转换失败：" + "；".join(conversion_errors))
+            full = builder(prompt_body, mutate=False, mode="cli", agent_name=info["agent"])["prompt"]
             update = cli_resume_instruction(project, ids, body.stage)
             paths = [task_path(project, task_id) for task_id in ids]
             before = {path: path.read_bytes() for path in paths}
@@ -2583,8 +2732,582 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
                     reserve_quota_resume(previous, body, info, remaining, quota_chain)
 
             run_id = cli_runs.start(adapter, info["agent_id"], body.stage, body.project_id,
-                                    info["cwd"], ids, decision, full, update, prepare, rollback)
-            return {"run_id": run_id, "tasks": ids, "decision": decision}
+                                    info["cwd"], ids, decision, full, update, prepare, rollback, verify, fallback, retry_launch=retry_launch)
+            if body.replace_schedules:
+                schedules.replace_tasks(body.project_id, ids, body.replace_schedules)
+            return {"run_id": run_id, "tasks": ids, "decision": decision, "converted": converted, "conversion_errors": conversion_errors}
+
+    def resume_tree_owned(project, task_id):
+        root = Path(project["path"]).resolve()
+        tree = root / ".worktrees" / task_id
+        if not tree.is_dir() or tree.is_symlink():
+            return False
+        try:
+            branch = subprocess.run(["git", "-C", str(tree), "branch", "--show-current"],
+                                    capture_output=True, text=True, timeout=4, check=True).stdout.strip()
+            common = subprocess.run(["git", "-C", str(tree), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                                    capture_output=True, text=True, timeout=4, check=True).stdout.strip()
+            return branch == f"agent/{task_id}" and Path(common).resolve() == root / ".git"
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def reserve_quota_resume(previous, body, info, safe, chain=None):
+        with lock, TASK_CHANGES:
+            cfg = cli_settings()
+            agent = next((a for a in cfg.catalog() if a.id == info["agent_id"]), None)
+            if not agent or not agent.quota_auto_resume:
+                return
+            run = cli_runs.get_output(previous)
+            if not run or run["result"] != "failed" or not any(
+                    line.startswith("[quota-exhausted] ") for line in run.get("output", "").splitlines()):
+                return
+            try:
+                quota = agent_quotas.view(agent, home, ttl=quota_ttl(cfg))
+                if agent.quota_auto_refresh and cfg.quota_refresh_mode != "manual":
+                    refresh_quota_quietly([agent], only_stale=False)
+                    quota = agent_quotas.view(agent, home, ttl=quota_ttl(cfg))
+                policy = dict(chain or {"attempt": 0, "mode": agent.quota_retry_mode,
+                    "count": agent.quota_retry_count, "interval": agent.quota_retry_interval,
+                    "deadline": agent.quota_retry_deadline})
+                policy["attempt"] += 1
+                now = schedules.clock()
+                due = None
+                if not chain:
+                    try:
+                        due = datetime.fromisoformat(quota_recovery_due(quota, agent.quota_resume_delay))
+                        if due <= now:
+                            due = None
+                    except ValueError:
+                        pass
+                due = retry_due(policy, now, due)
+                project = project_of(body.project_id)
+                current = {t["id"]: t for t in registry.ordered_tasks(project)}
+                candidates = []
+                owned = {line.removeprefix("[quota-owned] ") for line in run["output"].splitlines()
+                         if line.startswith("[quota-owned] ")}
+                for key in run["tasks"]:
+                    task = current.get(key, {})
+                    if key in safe and task.get("status") in {"todo", "approved"}:
+                        candidates.append(key)
+                    elif key in owned and task.get("status") == "blocked" and task.get("executor", "").casefold() == agent.name.casefold():
+                        if resume_tree_owned(project, key):
+                            candidates.append(key)
+                if not candidates:
+                    return
+                snapshots = {key: [current[key]["status"], current[key].get("updated"), current[key].get("dispatched"),
+                                   hashlib.sha256(task_path(project, key).read_bytes()).hexdigest()] for key in candidates}
+                request = body.model_copy(update={"agent": agent.id, "tasks": candidates,
+                                                "todos": [], "preview_token": "", "accept_directory": True})
+                row = schedules.create(request.model_dump(), due, snapshots, source="quota", previous_run=previous, retry=policy)
+                cli_runs.append_output(previous, f"[schedule] 额度耗尽，预约 {row['due']} · {row['id']}")
+            except (ValueError, OSError) as error:
+                cli_runs.append_output(previous, f"[schedule] 自动续跑未预约：{error}")
+
+    def cycle_quota(agent, cfg, *, force=False):
+        quota = agent_quotas.view(agent, home, ttl=quota_ttl(cfg))
+        automatic = cfg.quota_refresh_mode != "manual" and agent.quota_auto_refresh
+        if force:
+            try:
+                agent_quotas.refresh([agent], home, only_stale=False)
+            except agent_usage.UsageUnavailable as error:
+                return {"status": "failed", "reason": str(error), "windows": []}
+            if agent.id in agent_quotas.paused:
+                return {"status": "failed", "reason": "额度查询已暂停", "windows": []}
+            quota = agent_quotas.view(agent, home, ttl=quota_ttl(cfg))
+        elif automatic and quota["status"] != "ready":
+            refresh_quota_quietly([agent], only_stale=False)
+            quota = agent_quotas.view(agent, home, ttl=quota_ttl(cfg))
+        return quota
+
+    def schedule_prediction(rows, agent, cfg, minutes, target):
+        agents = {a.id: a for a in cfg.catalog()}
+        source = agent_quotas.key(agent)
+        related = [row for row in rows if row["dispatch"]["agent"] in agents
+                   and agent_quotas.key(agents[row["dispatch"]["agent"]]) == source]
+        valid = []
+        for row in related:
+            if row["status"] not in {"pending", "starting"}:
+                continue
+            if row["id"] == "proposed" or row["status"] == "starting":
+                valid.append(row)
+                continue
+            project = project_of(row["dispatch"]["project_id"])
+            current = {task["id"]: task for task in registry.ordered_tasks(project)}
+            if any(key in current and current[key].get("status") not in {"done", "closed", "review"}
+                   and row["snapshots"].get(key, [])[:3] == [current[key].get("status"), current[key].get("updated"), current[key].get("dispatched")]
+                   for key in row["dispatch"]["tasks"]):
+                valid.append(row)
+        return predict_windows(cycle_quota(agent, cfg), agent.quota_cycle_mode,
+                               minutes, target, valid, schedules.clock())
+
+    def validate_predictions(rows, changed_agents):
+        cfg = cli_settings()
+        for agent in cfg.catalog():
+            if agent_quotas.key(agent) not in {agent_quotas.key(a) for a in cfg.catalog() if a.id in changed_agents}:
+                continue
+            cycles = [row["cycle"] for row in rows if row.get("cycle")
+                      and row["status"] == "pending" and row["dispatch"]["agent"] == agent.id
+                      and datetime.fromisoformat(row["due"]) > schedules.clock()]
+            for cycle in cycles:
+                prediction = schedule_prediction(rows, agent, cfg, cycle["minutes"], cycle["target"])
+                if prediction["conflicts"]:
+                    conflict = prediction["conflicts"][0]
+                    raise ValueError(conflict["reason"] + ("；建议目标 " + conflict["next_target"] if conflict.get("next_target") else "；" + conflict.get("suggestion_reason", "请调整预约")))
+
+    def schedule_preview(body):
+        dispatch = CLIDispatch.model_validate(body["dispatch"])
+        if not (dispatch.todos or dispatch.tasks) or (dispatch.todos and dispatch.stage != "planning"):
+            raise ValueError("请选择任务卡或待规划项目待办")
+        cfg = cli_settings()
+        if dispatch.agent not in [choice.agent for choice in cfg.stage_options(dispatch.stage)]:
+            raise ValueError("Agent 未配置到该阶段")
+        agent = next((item for item in cfg.catalog() if item.id == dispatch.agent), None)
+        if agent is None:
+            raise ValueError("未找到指定 Agent")
+        quota = agent_quotas.view(agent, home, ttl=quota_ttl(cfg))
+        due = body.get("due")
+        window_info = None
+        delay = None
+        cycle = None
+        if body.get("target_reset") is not None or body.get("cycle_minutes") is not None:
+            if body.get("due") is not None or body.get("window") is not None:
+                raise ValueError("请选择一种定时方式")
+            if body.get("target_reset") is None or body.get("cycle_minutes") is None:
+                raise ValueError("请选择目标日期时间和额度周期")
+            try:
+                target = schedules.future(body["target_reset"])
+            except ValueError as error:
+                raise ValueError(str(error).replace("预约时间", "目标重置时间")) from None
+            minutes = body["cycle_minutes"]
+            start = cycle_start(target, minutes)
+            try:
+                due = schedules.future(start)
+            except ValueError:
+                raise ValueError("倒推启动时间已过，请重选目标日期时间或周期") from None
+            window = check_cycle_window(cycle_quota(agent, cfg), agent.quota_cycle_mode, minutes, target, prediction=True)
+            cycle = {"target": target, "minutes": minutes, "label": window.get("label", ""),
+                     "mechanism": "first_use", "source": "Agent 配置「已确认首次调用启动额度周期」",
+                     "calls": 1}
+        if body.get("window") is not None:
+            raw_window = body.get("window")
+            raw_delay = body.get("delay")
+            if isinstance(raw_window, bool) or not isinstance(raw_window, int):
+                raise ValueError("请选择额度窗口")
+            if isinstance(raw_delay, bool) or not isinstance(raw_delay, int) or raw_delay <= 0:
+                raise ValueError("延迟须为正整数分钟")
+            if quota["status"] != "ready" and cfg.quota_refresh_mode != "manual" and agent.quota_auto_refresh:
+                try:
+                    agent_quotas.refresh([agent], home)
+                except agent_usage.UsageUnavailable:
+                    pass
+                quota = agent_quotas.view(agent, home, ttl=quota_ttl(cfg))
+            if quota["status"] != "ready":
+                reason = quota.get("reason") or "额度快照不可用"
+                raise ValueError(f"无可靠重置时间（{reason}），请改用固定日期时间")
+            windows = quota.get("windows") or []
+            reset_hint = body.get("reset")
+            selected = next((window for window in windows
+                             if window.get("window_minutes") == raw_window and window.get("reset")
+                             and (not reset_hint or window.get("reset") == reset_hint)), None)
+            if selected is None:
+                selected = next((window for window in windows
+                                 if window.get("window_minutes") == raw_window and window.get("reset")), None)
+            if selected is None:
+                raise ValueError("所选额度窗口不可用，请改用固定日期时间或刷新额度")
+            if not selected.get("reset"):
+                raise ValueError("无可靠重置时间，请改用固定日期时间")
+            delay = raw_delay
+            due = reset_due(selected, delay)
+            window_info = {
+                "window_minutes": selected.get("window_minutes"),
+                "reset": selected.get("reset"),
+                "remaining": selected.get("remaining"),
+                "label": selected.get("label", ""),
+                "delay": delay,
+            }
+        if not due:
+            raise ValueError("请选择预约时间")
+        due = schedules.future(due)
+        project = project_of(dispatch.project_id)
+        current = {task["id"]: task for task in registry.ordered_tasks(project)}
+        accepted, skipped, snapshots = [], [], {}
+        reservations = schedules.read()
+        replacements = set(dispatch.replace_schedules)
+        reserved = {task_id for row in reservations
+                    if row["status"] in {"pending", "starting"} and row["dispatch"]["project_id"] == dispatch.project_id
+                    and not (row["id"] in replacements and row["status"] == "pending" and row["source"] == "manual")
+                    for task_id in row["dispatch"]["tasks"]}
+        for task_id in dict.fromkeys(dispatch.tasks):
+            candidate = dispatch.model_copy(update={"tasks": [task_id], "todos": []})
+            if task_id in current:
+                related = {task_id}
+                pending = [task_id]
+                while pending:
+                    for dep in current.get(pending.pop(), {}).get("waiting_on", []):
+                        if dep in dispatch.tasks and dep not in related:
+                            related.add(dep)
+                            pending.append(dep)
+                candidate = dispatch.model_copy(update={"tasks": [key for key in dispatch.tasks if key in related], "todos": []})
+            try:
+                if task_id in reserved:
+                    raise ValueError("任务已有预约，请先处理原预约")
+                if reserved.intersection(candidate.tasks):
+                    raise ValueError("关联依赖任务已有预约，请先处理原预约")
+                cli_dispatch_preview(candidate)
+                task = current[task_id]
+                if cycle and task["status"] != ("todo" if dispatch.stage == "planning" else "approved"):
+                    required = "待规划" if dispatch.stage == "planning" else "已批准"
+                    raise ValueError(f"倒推首次调用仅支持{required}任务（当前为 {task['status']}）")
+                snapshots[task_id] = [task["status"], task.get("updated"), task.get("dispatched"),
+                                      hashlib.sha256(task_path(project, task_id).read_bytes()).hexdigest()]
+                accepted.append(task_id)
+            except (ValueError, OSError) as error:
+                skipped.append({"id": task_id, "reason": str(error)})
+        changed = True
+        while changed:
+            changed = False
+            for key in list(accepted):
+                missing = [dep for dep in current[key].get("waiting_on", []) if dep not in accepted]
+                if missing:
+                    accepted.remove(key)
+                    snapshots.pop(key, None)
+                    skipped.append({"id": key, "reason": "等待依赖 " + "、".join(missing) + "，请先完成这些依赖任务"})
+                    changed = True
+        accepted = [task["id"] for task in order_execution_batch(
+            [current[key] for key in accepted], strict=True)]
+        accepted_todos = []
+        todo_items = {item["id"]: item for item in read_todos(project["path"]) or []}
+        for key in dict.fromkeys(dispatch.todos):
+            try:
+                cli_dispatch_preview(dispatch.model_copy(update={"tasks": [], "todos": [key]}))
+                accepted_todos.append(key)
+            except (ValueError, OSError) as error:
+                skipped.append({"id": f"待办 #{key}", "reason": str(error)})
+        prediction = None
+        source_agents = {a.id for a in cfg.catalog() if agent_quotas.key(a) == agent_quotas.key(agent)}
+        if cycle or any(row.get("cycle") and row["status"] == "pending" and row["dispatch"]["agent"] in source_agents for row in reservations):
+            if replacements:
+                schedules.replacement_rows(reservations, dispatch.project_id, accepted, replacements)
+            proposed = dict(id="proposed", status="pending", due=due, cycle=cycle,
+                            dispatch=dispatch.model_dump())
+            candidates = [cycle] if cycle else [row["cycle"] for row in reservations
+                          if row.get("cycle") and row["status"] == "pending" and row["dispatch"]["agent"] in source_agents]
+            for candidate in candidates:
+                prediction = schedule_prediction(reservations + [proposed], agent, cfg, candidate["minutes"], candidate["target"])
+                if prediction["conflicts"]:
+                    break
+        return {"prediction": prediction, "dispatch": dispatch.model_copy(update={"tasks": accepted, "todos": accepted_todos,
+                                                         "accept_directory": True}).model_dump(),
+                "todos": [{"id": key, "title": todo_items[key]["title"]} for key in accepted_todos],
+                "due": due, "snapshots": snapshots, "skipped": skipped, "cycle": cycle,
+                "timezone": schedule_timezone(), "quota": schedule_quota_summary(quota),
+                "window": window_info, "delay": delay}
+
+    @app.post("/api/agent-schedules/preview")
+    def preview_schedule(body: dict):
+        with lock, TASK_CHANGES:
+            return schedule_preview(body)
+
+    @app.post("/api/agent-schedules")
+    def create_schedule(body: dict):
+        with lock, TASK_CHANGES:
+            preview = schedule_preview(body)
+            if preview["skipped"]:
+                reasons = "；".join(f"{item['id']}：{item['reason']}" for item in preview["skipped"])
+                prefix = "任务已有预约" if any("已有预约" in item["reason"] for item in preview["skipped"]) else "部分任务无法定时"
+                raise ValueError(f"{prefix}（{reasons}）")
+            if preview.get("prediction") and preview["prediction"]["conflicts"]:
+                conflict = preview["prediction"]["conflicts"][0]
+                raise ValueError(conflict["reason"] + ("；建议目标 " + conflict["next_target"] if conflict.get("next_target") else "；" + conflict.get("suggestion_reason", "请调整预约")))
+            dispatch = preview["dispatch"]
+            if not (dispatch["tasks"] or dispatch["todos"]):
+                raise ValueError("没有合格任务可直接定时，请查看跳过原因")
+            converted = []
+            errors = []
+            for todo in preview.get("todos", []):
+                try:
+                    task = add_task(dispatch["project_id"], TaskCreate(title=todo["title"], from_todo=todo["id"]))
+                    converted.append(task)
+                except (ValueError, OSError, KeyError) as error:
+                    errors.append(f"待办 #{todo['id']}：{error}")
+            dispatch["tasks"] = list(dict.fromkeys(dispatch["tasks"] + [task["id"] for task in converted]))
+            dispatch["todos"] = []
+            if not dispatch["tasks"]:
+                raise ValueError("转换失败：" + "；".join(errors))
+            try:
+                final = schedule_preview({"dispatch": dispatch, "due": preview["due"]})
+                if final["skipped"]:
+                    raise ValueError("；".join(f"{item['id']}：{item['reason']}" for item in final["skipped"]))
+                row = schedules.create(final["dispatch"], final["due"], final["snapshots"],
+                                       source="cycle" if preview["cycle"] else "manual", cycle=preview["cycle"],
+                                       validate=validate_packages, replace=dispatch.get("replace_schedules", []))
+            except (ValueError, OSError) as error:
+                raise ValueError(f"{error}；已转换任务保留：" + "、".join(task["id"] for task in converted)) from error
+            return {**row, "converted": converted, "conversion_errors": errors}
+
+    @app.get("/api/agent-schedules")
+    def list_schedules():
+        with lock, TASK_CHANGES:
+            return {"schedules": [dict(row, model=cli_settings().stage_choice(row["dispatch"]["stage"], row["dispatch"]["agent"]).model or "CLI 默认") for row in schedules.read()]}
+
+    def check_cycle_removal(row, removed):
+        current = {task["id"]: task for task in registry.ordered_tasks(project_of(row["dispatch"]["project_id"]))}
+        members = set(row["dispatch"]["tasks"])
+        remaining = members - removed
+        for key in members:
+            for dep in current.get(key, {}).get("waiting_on", []):
+                if dep in members and (key in remaining) != (dep in remaining):
+                    raise ValueError(f"依赖任务 {key}、{dep} 必须在同一进程")
+
+    @app.patch("/api/agent-schedules/{identifier}")
+    def edit_schedule(identifier: str, body: dict):
+        with lock, TASK_CHANGES:
+            if body.get("due") is not None or body.get("delay") is not None:
+                result = batch_schedules({**body, "items": [{"id": identifier}]})
+                return next(row for row in result["schedules"] if row["id"] == identifier)
+            if body.get("remove"):
+                row = next((row for row in schedules.read() if row["id"] == identifier), None)
+                if row and row.get("cycle"):
+                    check_cycle_removal(row, {body["remove"]})
+            return schedules.edit(identifier, due=body.get("due"), remove=body.get("remove"),
+                                  cancel=bool(body.get("cancel")), delete=bool(body.get("delete")))
+
+    @app.post("/api/agent-schedules/batch")
+    def batch_schedules(body: dict):
+        if not isinstance(body, dict):
+            raise ValueError("请求格式错误")
+        targets = body.get("items")
+        with lock, TASK_CHANGES:
+            due = body.get("due")
+            mode = body.get("mode")
+            if mode not in {None, "fixed", "window", "cycle"}:
+                raise ValueError("无效改期方式")
+            if not isinstance(targets, list) or not targets:
+                raise ValueError("请选择定时任务")
+            found = {row["id"]: row for row in schedules.read()}
+            if body.get("cancel"):
+                removals = {}
+                for item in targets:
+                    if isinstance(item, dict) and item.get("task_id"):
+                        removals.setdefault(item["id"], set()).add(item["task_id"])
+                for key, ids in removals.items():
+                    row = found.get(key)
+                    if row and row.get("cycle"):
+                        check_cycle_removal(row, ids)
+            if due is not None and mode in {None, "cycle"}:
+                for item in targets:
+                    key = item["id"] if isinstance(item, dict) else item
+                    row = found.get(key)
+                    if row and row.get("cycle"):
+                        cfg = cli_settings()
+                        agent = next((a for a in cfg.catalog() if a.id == row["dispatch"]["agent"]), None)
+                        if not agent:
+                            raise ValueError("Agent 已移除")
+                        check_cycle_window(cycle_quota(agent, cfg), agent.quota_cycle_mode, row["cycle"]["minutes"], due, prediction=True)
+                    elif mode == "cycle":
+                        raise ValueError("普通预约请明确改为固定时间或重置后")
+            due_by_id = None
+            if body.get("delay") is not None:
+                found = {row["id"]: row for row in schedules.read()}
+                due_by_id = {}
+                for item in targets:
+                    key = item["id"] if isinstance(item, dict) else item
+                    row = found.get(key)
+                    if not row:
+                        raise ValueError("找不到定时任务")
+                    if isinstance(item, dict) and item.get("task_id"):
+                        raise ValueError("请先拆分任务再改期")
+                    result = schedule_preview({"dispatch": row["dispatch"], "window": body.get("window"), "delay": body["delay"]})
+                    due_by_id[key] = result["due"]
+            return {"schedules": schedules.batch(targets, due=due, due_by_id=due_by_id, mode=mode or ("window" if due_by_id is not None else None),
+                                                 cancel=bool(body.get("cancel")), delete=bool(body.get("delete")),
+                                                 validate=lambda rows: validate_predictions(rows, {found[item["id"] if isinstance(item, dict) else item]["dispatch"]["agent"] for item in targets}) if due is not None or due_by_id is not None else None)}
+
+    def validate_packages(rows, target):
+        dispatch = CLIDispatch.model_validate(target["dispatch"])
+        current = {task["id"]: task for task in registry.ordered_tasks(project_of(dispatch.project_id))}
+        membership = {}
+        for row in rows:
+            if row["status"] not in {"pending", "starting", "missed"} or row["dispatch"]["project_id"] != dispatch.project_id or row["dispatch"]["stage"] != dispatch.stage:
+                continue
+            for key in row["dispatch"]["tasks"]:
+                if key in membership:
+                    raise ValueError(f"{key} 已有预约")
+                membership[key] = row["id"]
+        for key, identifier in membership.items():
+            for dep in dependency_ids(current.get(key, {}).get("depends", "")):
+                if dep in membership and membership[dep] != identifier and current.get(dep, {}).get("status") not in {"review", "done", "closed"}:
+                    raise ValueError(f"依赖任务 {key}、{dep} 必须在同一进程")
+        if target["status"] == "pending" and target["dispatch"]["tasks"]:
+            if target.get("cycle"):
+                cfg = cli_settings()
+                agent = next((a for a in cfg.catalog() if a.id == dispatch.agent), None)
+                if not agent:
+                    raise ValueError("Agent 已移除")
+                cycle = target["cycle"]
+                check_cycle_window(cycle_quota(agent, cfg), agent.quota_cycle_mode, cycle["minutes"], cycle["target"], prediction=True)
+            validate_predictions(rows, {dispatch.agent})
+            for key in dispatch.tasks:
+                task = current.get(key, {})
+                if target.get("cycle") and task.get("status") != ("todo" if dispatch.stage == "planning" else "approved"):
+                    raise ValueError(f"{key} 不符合倒推阶段的任务状态")
+                snap = target["snapshots"].get(key)
+                if not snap or [task.get("status"), task.get("updated"), task.get("dispatched")] != snap[:3]:
+                    raise ValueError(f"{key} 任务数据已变化")
+                if len(snap) > 3 and hashlib.sha256(task_path(project_of(dispatch.project_id), key).read_bytes()).hexdigest() != snap[3]:
+                    raise ValueError(f"{key} 任务卡内容已变化")
+            cli_dispatch_preview(dispatch)
+
+    @app.post("/api/agent-schedules/regroup")
+    def regroup_schedules(body: dict):
+        with lock, TASK_CHANGES:
+            targets = body.get("items", [])
+            destination = body.get("destination")
+            additions = body.get("tasks", [])
+            snapshots = {}
+            if additions:
+                row = next((row for row in schedules.read() if row["id"] == destination), None)
+                if not row:
+                    raise ValueError("找不到目标预约")
+                dispatch = CLIDispatch.model_validate(row["dispatch"])
+                current = {task["id"]: task for task in registry.ordered_tasks(project_of(dispatch.project_id))}
+                for key in additions:
+                    if key not in current:
+                        raise ValueError(f"找不到任务 {key}")
+                    task = current[key]
+                    snapshots[key] = [task["status"], task.get("updated"), task.get("dispatched"),
+                                      hashlib.sha256(task_path(project_of(dispatch.project_id), key).read_bytes()).hexdigest()]
+            return schedules.regroup(targets, destination=destination, due=body.get("due"),
+                                     append=additions, snapshots=snapshots, validate=validate_packages)
+
+    def run_schedule(row):
+        dispatch = CLIDispatch.model_validate(row["dispatch"])
+        project = project_of(dispatch.project_id)
+        if row.get("cycle"):
+            cfg = cli_settings()
+            agent = next((a for a in cfg.catalog() if a.id == dispatch.agent), None)
+            if not agent:
+                raise ValueError("Agent 已移除")
+            cycle = row["cycle"]
+            if any(run.get("agent") == dispatch.agent and run.get("result") in {"running", "unknown"} for run in cli_runs.recent()):
+                raise ValueError("该 Agent 已有运行中的调用，无法核实首次调用条件")
+            check_cycle_window(cycle_quota(agent, cfg, force=True), agent.quota_cycle_mode, cycle["minutes"], cycle["target"], now=schedules.clock())
+        if row["source"] == "quota":
+            cfg = cli_settings()
+            agent = next((a for a in cfg.catalog() if a.id == dispatch.agent), None)
+            if not agent or not agent.quota_auto_resume:
+                raise ValueError("自动续跑已关闭")
+            if agent.quota_auto_refresh and cfg.quota_refresh_mode != "manual":
+                refresh_quota_quietly([agent], only_stale=False)
+            quota = agent_quotas.view(agent, home, ttl=quota_ttl(cfg))
+            if quota["status"] != "ready" or not quota["windows"]:
+                raise ValueError("无法核实额度，请人工改期")
+            exhausted = any(w.get("remaining", 0) <= 0 for w in quota["windows"])
+            if row.get("retry"):
+                retry_due(row["retry"], schedules.clock(), schedules.clock())
+            elif exhausted:
+                raise ValueError("额度仍不足，请人工改期")
+        current = {task["id"]: task for task in registry.ordered_tasks(project)}
+        results, accepted = [], []
+        promoted = {}
+        for task_id in dispatch.tasks:
+            task = current.get(task_id, {})
+            path = None
+            try:
+                snapshot = row["snapshots"][task_id]
+                path = task_path(project, task_id)
+                if [task.get("status"), task.get("updated"), task.get("dispatched")] != snapshot[:3]:
+                    raise ValueError("任务状态或派发记录已变化")
+                if len(snapshot) > 3 and hashlib.sha256(path.read_bytes()).hexdigest() != snapshot[3]:
+                    raise ValueError("任务卡内容已变化")
+                if row.get("cycle") and task.get("status") != ("todo" if dispatch.stage == "planning" else "approved"):
+                    raise ValueError("任务已不符合倒推阶段状态")
+                if row["source"] == "quota" and task.get("status") == "blocked":
+                    if not resume_tree_owned(project, task_id) or task.get("executor", "").casefold() != agent.name.casefold():
+                        raise ValueError("无法核实原工作树和执行者")
+                    if exhausted:
+                        accepted.append(task_id)
+                        continue
+                    original = path.read_text(encoding="utf-8")
+                    updated = append_section(set_field(original, "status", "approved"), "执行记录", "- 额度恢复，按原授权接续原工作树。")
+                    write_atomic(path, updated)
+                    promoted[path] = (original, updated)
+                accepted.append(task_id)
+            except (ValueError, OSError) as error:
+                if path in promoted:
+                    original, updated = promoted.pop(path)
+                    if path.read_text(encoding="utf-8") == updated:
+                        write_atomic(path, original)
+                results.append({"id": task_id, "reason": str(error)})
+        if accepted and row["source"] == "quota" and exhausted:
+            next_policy = {**row["retry"], "attempt": row["retry"]["attempt"] + 1}
+            row["due"] = retry_due(next_policy, schedules.clock())
+            row["retry"] = next_policy
+            row["dispatch"]["tasks"] = accepted
+            row["status"] = "pending"
+            return results + [{"reason": "额度仍不足，等待下次尝试"}]
+        if accepted:
+            changed = True
+            while changed:
+                changed = False
+                for key in list(accepted):
+                    missing = [dep for dep in current[key].get("waiting_on", []) if dep not in accepted]
+                    if missing:
+                        accepted.remove(key)
+                        results.append({"id": key, "reason": "等待依赖 " + "、".join(missing) + "，请先完成这些依赖任务"})
+                        changed = True
+        if accepted:
+            try:
+                if dispatch.agent not in [choice.agent for choice in cli_settings().stage_options(dispatch.stage)]:
+                    raise ValueError("Agent 未配置到该阶段")
+                result = dispatch_cli(dispatch.model_copy(update={"tasks": accepted}), set(), auto_resume=row["source"] not in {"quota", "cycle"} or bool(row.get("retry")), retry_launch=not row.get("cycle"), quota_chain=row.get("retry"))
+            except Exception:
+                for path, (original, updated) in promoted.items():
+                    if path.read_text(encoding="utf-8") == updated:
+                        write_atomic(path, original)
+                raise
+            if row.get("previous_run"):
+                cli_runs.append_output(result["run_id"], "[schedule] 接续运行 " + row["previous_run"])
+                cli_runs.append_output(row["previous_run"], "[schedule] 续跑 " + result["run_id"])
+            results.extend({"id": task_id, "run_id": result["run_id"]} for task_id in accepted)
+        return results
+
+    def verify_cycle_schedules():
+        rows = schedules.read()
+        changed = False
+        for row in rows:
+            if row.get("source") != "cycle" or row["status"] != "finished" or row.get("cycle_result"):
+                continue
+            run_id = next((item.get("run_id") for item in row.get("results", []) if item.get("run_id")), None)
+            if not run_id:
+                continue
+            run = cli_runs.get_output(run_id)
+            if run and run["result"] == "running":
+                continue
+            cfg = cli_settings()
+            agent = next((a for a in cfg.catalog() if a.id == row["dispatch"]["agent"]), None)
+            quota = {}
+            if not agent:
+                row["cycle_result"] = {"status": "unverified", "reason": "Agent 已移除"}
+            else:
+                quota = cycle_quota(agent, cfg, force=True)
+                if quota.get("status") == "loading":
+                    continue
+                row["cycle_result"] = cycle_result(quota, row["cycle"])
+            row["cycle_result"]["verified_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+            row["quota_after"] = schedule_quota_summary(quota) if agent else None
+            changed = True
+        if changed:
+            schedules.save(rows)
+
+    def schedule_loop():
+        while not schedule_stop.wait(1):
+            try:
+                with lock, TASK_CHANGES:
+                    schedules.scan(run_schedule)
+                    verify_cycle_schedules()
+            except Exception:
+                logging.exception("CLI schedule scan failed")
 
     @app.get("/api/agent-dispatch/runs")
     def list_agent_dispatch_runs():

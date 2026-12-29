@@ -17,6 +17,38 @@ const taskColumns = [
 const taskLabels = Object.fromEntries(taskColumns.map(([key, label]) => [key, label]));
 const taskColorOptions = taskColumns.map(([key, label]) => [key, label, "task-" + key])
   .concat([["project-todo", "项目待办", "task-filter-neutral"]]);
+const scheduledTaskStatusLabels = {"scheduled-planning": "定时规划", "scheduled-execution": "定时执行"};
+Object.assign(taskLabels, scheduledTaskStatusLabels);
+const scheduledTaskColorOptions = [
+  ["scheduled-planning", "定时规划", "task-scheduled-planning"],
+  ["scheduled-execution", "定时执行", "task-scheduled-execution"],
+];
+
+function taskActiveSchedule(task) {
+  const schedule = task?.schedule;
+  return schedule && ["pending", "starting", "missed"].includes(schedule.status) ? schedule : null;
+}
+function scheduledTaskStatus(task) {
+  const schedule = taskActiveSchedule(task);
+  if (!schedule) return null;
+  return schedule.stage === "planning" ? "scheduled-planning" : "scheduled-execution";
+}
+function displayedTaskStatus(task) {
+  if (typeof boardDisplayStatus === "function") return boardDisplayStatus(task);
+  if (task?.archived) return "archived";
+  return scheduledTaskStatus(task) || task.status;
+}
+function scheduleStageText(schedule) {
+  return schedule?.stage === "planning" ? "定时规划" : "定时执行";
+}
+function scheduleShortText(iso) {
+  if (typeof formatScheduleShort === "function") return formatScheduleShort(iso);
+  return iso ? new Date(iso).toLocaleString() : "—";
+}
+function scheduleFullText(iso) {
+  if (typeof formatScheduleFull === "function") return formatScheduleFull(iso);
+  return iso ? new Date(iso).toLocaleString() : "—";
+}
 const taskColorKey = "wb-task-status-colors";
 const statusProjectKeys = ["active", "dormant", "archived"];
 const statusProjectLabels = {active: "活动", dormant: "休眠", archived: "存档"};
@@ -2004,18 +2036,7 @@ function taskPanel(task, redraw, {withTitle = false} = {}) {
   let activeSections = [];
   let dismissFeedback;
   if (active) {
-    const heading = withTitle ? el("header", {class: "task-panel-head"}, taskPill(task.status),
-      task.archived ? taskPill("archived") : null,
-      editMode ? inlineTitleInput("任务标题") : el("h3", {}, task.title),
-      el("span", {class: "todo-meta"}, taskDispatchMarker(task))) : null;
-    const depends = editMode ? el("label", {class: "task-depends-input"}, "依赖",
-      editorInput("depends", {placeholder: "任务编号（可选）", "aria-label": "依赖"})) : null;
     const simpleEdit = editMode && task.status === "todo";
-    const meta = el("div", {class: "task-meta"}, el("span", {class: "task-number-group"}, taskNumber(task, true)),
-      withTitle ? el("span", {}, task.project_name) : null,
-      task.author ? el("span", {}, "规划：" + task.author) : null,
-      task.executor ? el("span", {}, "执行：" + task.executor) : null,
-      editMode ? (simpleEdit ? null : depends) : task.depends ? el("span", {}, "依赖：" + task.depends) : null);
     const core = new Map([["目标", "goal"], ["完成标准", "criteria"], ["说明", "notes"]]);
     const shown = [...[...core.keys()].map(name => [name, task.sections[name] || ""]),
       ...Object.entries(task.sections).filter(([name, text]) => text && !["执行总结", "阻塞", "执行记录", "审核意见"].includes(name) && !core.has(name))];
@@ -2178,6 +2199,11 @@ function taskPanel(task, redraw, {withTitle = false} = {}) {
     ...(appendixItems.length ? [{title: "记录与附录", items: appendixItems}] : []),
   ];
 
+  const activeSchedule = typeof taskActiveSchedule === "function" ? taskActiveSchedule(task) : null;
+  const scheduleMeta = activeSchedule ? el("span", {}, "定时：",
+    el("strong", {}, scheduleStageText(activeSchedule) + " · " +
+      (activeSchedule.agent_name || activeSchedule.agent || "") + " · " +
+      scheduleFullText(activeSchedule.due) + (activeSchedule.status === "missed" ? "（已错过）" : ""))) : null;
   const metaStrip = el("div", {class: "task-meta task-meta-strip"},
     withTitle ? el("span", {}, task.project_name) : null,
     taskPlanner(task) ? el("span", {}, "规划：", el("strong", {}, taskPlanner(task))) : null,
@@ -2423,7 +2449,6 @@ async function copyBoardTitles(selected, includeId) {
 }
 function boardTitleMenu(selected) {
   return [
-    ...cliDispatchMenu(selected),
     ...(selected.some(({kind}) => kind === "todo") ? [{label: "移到其他项目…", run: () => openProjectTodoMove(selected)}] : []),
     {label: "复制信息", children: [
       {label: "复制标题", run: () => copyBoardTitles(selected, false)},
@@ -2816,6 +2841,43 @@ function activeCLIRunBadge(task) {
 }
 
 function taskDispatchMarker(task) {
+  const cliBadge = activeCLIRunBadge(task);
+  if (cliBadge) return cliBadge;
+  const schedule = typeof taskActiveSchedule === "function" ? taskActiveSchedule(task) : null;
+  if (schedule) {
+    const missed = schedule.status === "missed";
+    const starting = schedule.status === "starting";
+    const stageText = scheduleStageText(schedule);
+    const agentName = schedule.agent_name || schedule.agent || "";
+    const identity = cliBadgeIdentity(agentName, schedule.model, cliBadgeMode(), "CLI 默认", schedule.effort);
+    const phase = missed ? "已错过" : starting ? "触发中" : stageText;
+    const label = [identity, phase, scheduleShortText(schedule.due)].filter(Boolean).join(" ");
+    const title = [
+      stageText + " · " + cliBadgeIdentity(agentName, schedule.model, "both", "CLI 默认", schedule.effort),
+      "预约触发：" + scheduleFullText(schedule.due),
+      missed ? "已错过触发时间，请手动补跑或改期" : starting ? "正在启动，暂不可修改" : "到点自动派发，服务需保持运行",
+      "点击管理定时任务",
+    ].join("\n");
+    return el("button", {type: "button",
+      class: "task-dispatch-mark is-scheduled" + (schedule.stage === "execution" ? " is-execution" : "") +
+        (missed ? " is-missed" : "") + (starting ? " is-starting" : ""),
+      title, "aria-label": title,
+      onclick: event => {
+        event.preventDefault();
+        event.stopPropagation();
+        if (typeof showDispatchSchedules === "function") action(null, () => showDispatchSchedules(schedule.id));
+      }}, label);
+  }
+  if (task.scheduled_at) {
+    return el("button", {type: "button", class: "task-dispatch-mark is-scheduled",
+      title: new Date(task.scheduled_at).toLocaleString(),
+      onclick: event => {
+        event.preventDefault();
+        event.stopPropagation();
+        if (typeof showDispatchSchedules === "function") action(null, showDispatchSchedules);
+      }}, "定时 " + scheduleShortText(task.scheduled_at));
+  }
+
   if (task.status === "in-progress" && task.updated && Date.now() - Date.parse(task.updated) > 7200000) {
     return el("span", {class: "task-dispatch-mark overdue", title: "超过 2 小时未更新，可中止并重新派发。请先确认执行者已经停止"},
       "可能已中断");
@@ -2836,7 +2898,7 @@ function batchWaitingTasks(tasks) {
   return tasks.filter(task => task.waiting_on?.length && !resolved.has(taskKey(task)));
 }
 function promptDependencyWarnings(tasks, after, cancel) {
-  const waiting = tasks.filter(task => task.waiting_on?.length);
+  const waiting = batchWaitingTasks(tasks);
   return waiting.length ? el("div", {class: "task-prompt-dependencies"},
     notice("以下 " + waiting.length + " 个任务依赖未满足，执行者会跳过", "alert"),
     el("ul", {class: "folder-summary"}, waiting.map(task => el("li", {},
@@ -2846,10 +2908,10 @@ function promptDependencyWarnings(tasks, after, cancel) {
 async function promptResult(title, prompt, target, summary = "", dispatched, taskResults, copyLatest) {
   const area = el("textarea", {class: "prompt-text", readonly: true, "aria-label": "提示词"});
   area.value = prompt;
-  const waiting = title === taskPromptOptions.executor.title ? taskResults.filter(task => task.waiting_on?.length) : [];
+  const waiting = title === taskPromptOptions.executor.title ? batchWaitingTasks(taskResults) : [];
   const count = taskResults.length ? "（" + taskResults.length + " 个任务）" : "";
   const show = () => dialog(title, notice("将提示词粘贴到" + target + "的对话中开始。" + summary),
-    promptDependencyWarnings(waiting, () => showTaskPrompt("executor", taskResults, [], summary), show),
+    waiting.length ? promptDependencyWarnings(taskResults, () => showTaskPrompt("executor", taskResults, [], summary), show) : null,
     area, el("div", {class: "form-actions"}, button("再次复制", event => action(event.currentTarget, copyLatest)), button("完成", () => $("dialog").close(), "primary")));
   const copy = async () => {
     try {

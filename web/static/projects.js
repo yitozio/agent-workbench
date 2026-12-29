@@ -8,7 +8,6 @@ const projectColumns = [
   {key: "name", label: "项目"},
   {key: "source", label: "来源"},
   {key: "activity", label: "最后活动"},
-  {key: "status", label: "状态"},
   {key: "todos", label: "未完成待办"},
   {key: "start", label: "开始"},
   {key: "end", label: "结束"},
@@ -597,36 +596,9 @@ function sourcesPanel() {
     singleProjectsPanel());
 }
 
-function closeProjectsPanel(restoreFocus = false) {
-  const panel = $("projects-view").querySelector(".sources-panel");
-  if (!panel) return false;
-  const trigger = $(panel.classList.contains("states-panel") ? "projects-states" : "projects-sources");
-  if (panel.contains(document.activeElement)) document.activeElement.blur();
-  wb.statesOpen = wb.sourcesOpen = false;
-  trigger.setAttribute("aria-expanded", "false");
-  panel.remove();
-  if (restoreFocus) trigger.focus({preventScroll: true});
-  return true;
-}
-function toggleProjectsPanel(key) {
-  const wasOpen = Boolean(wb[key]);
-  closeMultiFilter();
-  closeProjectsPanel();
-  if (!wasOpen) {
-    wb[key] = true;
-    renderProjects();
-  }
-}
-document.addEventListener("pointerdown", event => {
-  if (typeof view === "undefined" || view !== "projects" || !wb.statesOpen && !wb.sourcesOpen) return;
-  if (event.target.closest(".sources-panel, #projects-states, #projects-sources, .context-menu, dialog")) return;
-  const panel = $("projects-view").querySelector(".sources-panel");
-  if (!panel?.querySelector(".source-row.dragging, .state-tail select")) closeProjectsPanel();
-}, true);
 document.addEventListener("keydown", event => {
   if (event.key !== "Escape" || document.querySelector("dialog[open], .context-menu")) return;
   if (view === "projects" && !openStatePicker) {
-    if (closeProjectsPanel(true)) return;
     if (wb.renaming || event.target.closest("input:not([type=checkbox]), textarea, select, [contenteditable=true]")) return;
     if (!wb.chosen.size) return;
     wb.chosen.clear();
@@ -779,7 +751,9 @@ function renderProjectsSidebar(stateNames, shownStates, counts, redraw) {
 }
 
 function renderProjects() {
-  const gantt = projectList.mode === "gantt";
+  const mode = ["list", "gantt", "sources", "states", "schedules"].includes(projectList.mode) ? projectList.mode : "list";
+  const gantt = mode === "gantt";
+  const isSettings = mode === "sources" || mode === "states" || mode === "schedules";
   const ganttScrollTop = $("project-gantt")?.querySelector(".gantt-scroll").scrollTop || 0;
   const all = wb.projects || [];
   const ids = new Set(all.map(project => project.id));
@@ -845,12 +819,6 @@ function renderProjects() {
   const toolbar = el("div", {class: "mac-toolbar"},
     button("资源管理器配置", event => action(event.currentTarget, openFileManagerSettings)),
     el("label", {class: "mac-search"}, el("span", {"aria-hidden": "true"}, "⌕"), search),
-    segmentedFilter([["list", "列表"], ["gantt", "甘特图"]], projectList.mode, "项目视图", value => {
-      projectList.mode = value;
-      writeStored("wb-projects-view", value);
-      renderProjects();
-      if (value === "gantt") refreshProjectGanttTasks();
-    }),
     gantt ? null : el("span", {class: "projects-group-label"}, "分组"),
     gantt ? null : segmentedFilter([["none", "不分组"], ["state", "按状态"]], projectList.group, "项目管理分组", value => {
       projectList.group = value;
@@ -961,7 +929,6 @@ function renderProjects() {
           "文件读取失败") : null),
       el("span", {class: "mac-muted", title: project.source}, project.source),
       el("span", {class: "mac-muted", title: project.last_activity || ""}, relativeDay(project.last_activity)),
-      el("span", {}, status),
       el("span", {class: "mac-count" + (project.open_todos ? "" : " zero")}, String(project.open_todos || 0)),
       projectDateCell(project, "start"), projectDateCell(project, "end"),
       el("span", {}, note));

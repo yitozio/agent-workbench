@@ -15,9 +15,10 @@ function applyStates(states) {
 
 }
 const taskStates = {"in-progress": "进行中", "handed-off": "已交接", blocked: "阻塞", done: "已完成"};
-const boardTaskOrder = ["review", "blocked", "in-progress", "queued", "approved", "todo", "planning", "draft", "done", "closed"];
+const boardTaskOrder = ["scheduled-planning", "scheduled-execution", "review", "blocked", "in-progress", "queued", "approved", "todo", "planning", "draft", "done", "closed"];
 const boardTaskSortKey = "wb-board-task-sort";
-let boardTaskSort = readStored(boardTaskSortKey, "status") === "manual" ? "manual" : "status";
+let boardTaskSort = ["manual", "scheduled"].includes(readStored(boardTaskSortKey, "status"))
+  ? readStored(boardTaskSortKey, "status") : "status";
 function setBoardTaskSort(value) {
   boardTaskSort = value;
   writeStored(boardTaskSortKey, value);
@@ -36,11 +37,15 @@ const wb = {active: null, board: null, boardLoad: 0, projectsLoad: 0, boardProje
   editing: null};
 
 function readBoardTaskFilter() {
+  const scheduledKeys = ["scheduled-planning", "scheduled-execution"];
   const defaults = [...boardTaskOrder.filter(key => !["done", "closed"].includes(key)), "project-todo"];
   const filters = readStored("wb-board-task-filter", defaults);
-  const previousDefaults = defaults.filter(key => key !== "planning");
-  if (Array.isArray(filters) && filters.length === previousDefaults.length &&
-      previousDefaults.every(key => filters.includes(key))) return defaults;
+  const legacyDefaults = [
+    defaults.filter(key => !scheduledKeys.includes(key)),
+    defaults.filter(key => !scheduledKeys.includes(key) && key !== "planning"),
+  ];
+  if (Array.isArray(filters) && legacyDefaults.some(old =>
+    filters.length === old.length && old.every(key => filters.includes(key)))) return defaults;
   if (!Array.isArray(filters)) return filters;
   const current = filters.filter(key => !["archived", "progress"].includes(key));
   return filters.length && !current.length ? "none" : current;
@@ -1456,11 +1461,13 @@ function boardTaskRow(task, position = 0, {home = false, shared = home} = {}) {
   const open = editorOpen("task", taskKey(task));
   const box = home ? null : boardChoice(task);
   const title = open && wb.editing.mode === "edit" && task.editable && !task.archived ? inlineTitleInput("任务标题") : el("span", {class: "task-row-title", draggable: "true"}, task.title);
+  const displayedStatus = typeof boardDisplayStatus === "function" ? boardDisplayStatus(task) : task.status;
   const row = el("li", {class: "todo-row wb-todo task-row" + (open ? " editing" : ""), tabindex: "0",
     title: [task.title, home ? task.project_name : null, taskBlockInfo(task)?.reason, "单击展开 / 折叠 · 右键更多"].filter(Boolean).join("\n"), "aria-expanded": String(open),
     onkeydown: event => event.target === event.currentTarget && event.key === "Enter" && openTask(task),
     oncontextmenu: event => taskMenu(event, task)}, box,
-  el("span", {class: "task-row-status", draggable: "true"}, taskPill(task.status),
+  el("span", {class: "task-row-status", draggable: "true", title: displayedStatus !== task.status ? "任务卡状态仍为「" + (taskLabels[task.status] || task.status) + "」" : null},
+    taskPill(displayedStatus),
     task.archived ? el("span", {class: "task-archived-mark"}, "已存档") : null),
   el("div", {class: "todo-detail"}, title),
   el("span", {class: "todo-meta task-row-id"}, taskDependencyMarkers(task), taskDispatchMarker(task), taskStallMarker(task),
@@ -1718,7 +1725,6 @@ function renderHome() {
     .sort(compareHomeOutlookTodos);
   const listColors = todoListColors(state.catalog.todo_lists);
   const categoryColors = todoCategoryColors();
-  todayAgenda.clear();
   const quota = $("agent-stats-home");
   $("home-view").replaceChildren(
     el("div", {class: "home-grid"},
@@ -1942,17 +1948,49 @@ function visibleBoardItems(card) {
     const index = boardTaskOrder.indexOf(status);
     return index < 0 ? boardTaskOrder.length : index;
   };
-  const agentTasks = (card.tasks || []).filter(task => enabled(task.status)).sort((a, b) => {
+  const agentTasks = (card.tasks || []).filter(task => enabled(boardDisplayStatus(task))).sort((a, b) => {
     const archivedOrder = Number(Boolean(a.archived)) - Number(Boolean(b.archived));
     if (archivedOrder || a.archived || boardTaskSort === "manual") return archivedOrder;
-    return statusRank(a.status) - statusRank(b.status);
+    if (boardTaskSort === "scheduled") {
+      const left = boardScheduleTime(a);
+      const right = boardScheduleTime(b);
+      if (left !== null || right !== null) {
+        return (left ?? Infinity) - (right ?? Infinity) ||
+          statusRank(boardDisplayStatus(a)) - statusRank(boardDisplayStatus(b));
+      }
+    }
+    return statusRank(boardDisplayStatus(a)) - statusRank(boardDisplayStatus(b));
   });
   const pending = open.length + agentTasks.filter(task => !task.archived && !["done", "closed"].includes(task.status)).length;
   return {open, finished, agentTasks, pending, matched: Boolean(open.length || finished.length || agentTasks.length)};
 }
-function renderBoardItemGroup(status, label, entries, makeRow, groupKeys) {
-  const collapsed = projectGroupIsCollapsed("status", status);
-  const updateCollapsed = value => setProjectGroupsCollapsed("status", [status], value);
+
+function boardDisplayStatus(task) {
+  if (task?.archived) return "archived";
+  const schedule = task?.schedule;
+  if (schedule && ["pending", "starting", "missed"].includes(schedule.status)) {
+    return schedule.stage === "planning" ? "scheduled-planning" : "scheduled-execution";
+  }
+  return task.status;
+}
+
+function boardScheduleTime(task) {
+  const due = task?.schedule?.due || task?.scheduled_at;
+  const time = due ? Date.parse(due) : NaN;
+  return Number.isFinite(time) ? time : null;
+}
+
+function scheduledBoardItems(card) {
+  const agentTasks = (card.tasks || []).filter(task => {
+    const schedule = task?.schedule;
+    return !task.archived && schedule && ["pending", "starting", "missed"].includes(schedule.status);
+  }).sort((a, b) => (boardScheduleTime(a) ?? Infinity) - (boardScheduleTime(b) ?? Infinity));
+  return {open: [], finished: [], agentTasks, pending: agentTasks.length, matched: Boolean(agentTasks.length)};
+}
+
+function renderBoardItemGroup(status, label, entries, makeRow, groupKeys, mode = "status") {
+  const collapsed = projectGroupIsCollapsed(mode, status);
+  const updateCollapsed = value => setProjectGroupsCollapsed(mode, [status], value);
   const keys = entries.map(({kind, item}) => boardItemKey(kind, item));
   const box = el("input", {type: "checkbox", "aria-label": "选择" + label + "组"});
   const selectGroup = (force = false) => {
@@ -1976,7 +2014,7 @@ function renderBoardItemGroup(status, label, entries, makeRow, groupKeys) {
     if (!event.target.closest("button, input, .group-handle")) updateCollapsed(!collapsed);
   }, oncontextmenu: event => {
     showContextMenu(event, [
-      ...groupCollapseMenu("status", groupKeys),
+      ...groupCollapseMenu(mode, groupKeys),
       {label: "选中本组（" + entries.length + "）", run: () => selectGroup(true)},
       ...boardActionMenu(boardBatchActions(entries, {includeStatus: true})),
     ]);
@@ -2255,17 +2293,23 @@ function taggedBoardRow({card, kind, item}, position = 0) {
   return result;
 }
 function crossProjectGroups(cards, items) {
-  const groups = Object.fromEntries([...boardTaskOrder, "project-todo"].map(key => [key, []]));
+  const keys = [...new Set([...boardTaskOrder, "scheduled-planning", "scheduled-execution", "project-todo"])];
+  const groups = Object.fromEntries(keys.map(key => [key, []]));
+  const displayStatus = task => typeof boardDisplayStatus === "function" ? boardDisplayStatus(task) :
+    (task.archived ? "archived" : task.schedule && ["pending", "starting", "missed"].includes(task.schedule.status)
+      ? (task.schedule.stage === "planning" ? "scheduled-planning" : "scheduled-execution") : task.status);
+  const label = key => key === "scheduled-planning" ? "定时规划" : key === "scheduled-execution" ? "定时执行" :
+    (taskLabels[key] || "项目待办");
   for (const card of cards) {
     const {agentTasks, open, finished} = items.get(card.id);
-    for (const item of agentTasks) groups[item.status]?.push({card, kind: "task", item});
+    for (const item of agentTasks) groups[displayStatus(item)]?.push({card, kind: "task", item});
     for (const item of open) groups["project-todo"].push({card, kind: "todo", item});
     for (const item of finished) groups.done.push({card, kind: "todo", item});
   }
   const order = boardGroupsPreference.statusOrder;
   return [...new Set([...order, ...Object.keys(groups)])].filter(key => groups[key]?.length)
     .map(key => ({
-      key, label: taskLabels[key] || "项目待办",
+      key, label: label(key),
       entries: [
         ...sortDisplayedTasks(groups[key].filter(entry => entry.kind === "task"), entry => entry.item),
         ...groups[key].filter(entry => entry.kind === "todo"),
@@ -2417,7 +2461,7 @@ function convertBoardItems(selected, target, control) {
 async function planBoardItems(selected, control, alreadyRunning = false) {
   const plan = async () => {
     const tasks = [], converted = [], errors = [];
-    const eligible = selected.filter(canPlanBoardItem);
+    const eligible = resolveBatchPlanningEntries(selected);
     for (const entry of eligible) {
       try {
         const task = entry.kind === "task" ? entry.item : await createTaskFromTodo(entry.item);
@@ -2439,38 +2483,34 @@ async function planBoardItems(selected, control, alreadyRunning = false) {
 }
 function boardExecutionChoices(selected) {
   const tasks = selected.filter(({kind}) => kind === "task").map(({item}) => item);
+  const batch = resolveBatchExecutionEntries(selected);
   return [
-    {name: "execute", label: taskActionLabels.execute, tasks: orderedApproved(tasks), reason: "只处理待执行任务"},
-    {name: "approveCopy", label: taskActionLabels.approveCopy, tasks: tasks.filter(task => !task.archived &&
-      ["draft", "blocked"].includes(task.status)), reason: "只处理待确认和阻塞任务", approving: true},
-    {name: "repeat", label: taskActionLabels.repeat, tasks: tasks.filter(task => columnOf(task) === "queued"),
+    {name: "execute", label: taskActionLabels.execute, tasks: batch.filter(({item}) => item.status === "approved").map(({item}) => item), reason: "只处理待执行任务"},
+    {name: "approveCopy", label: taskActionLabels.approveCopy, tasks: batch.some(isBatchApproval) ? batch.map(({item}) => item) : [], reason: "只处理可执行或可批准任务", approving: true},
+    {name: "repeat", label: taskActionLabels.repeat, tasks: batch.filter(({item}) => columnOf(item) === "queued").map(({item}) => item),
       reason: "只处理已派发任务"},
   ];
 }
 function boardExecutionChoice(selected) {
   const choices = boardExecutionChoices(selected);
-  return choices.find(choice => choice.tasks.length) || choices[0];
+  return choices.find(choice => choice.approving && choice.tasks.some(task => ["draft", "blocked"].includes(task.status))) || choices.find(choice => choice.tasks.length) || choices[0];
 }
-async function executeBoardItems(selected, control, name = boardExecutionChoice(selected).name) {
-  await action(control, async () => {
+async function executeBoardItems(selected, control, name = boardExecutionChoice(selected).name, alreadyRunning = false) {
+  const execute = async () => {
     const choice = boardExecutionChoices(selected).find(item => item.name === name);
-    const finished = [], errors = [];
+    let finished = choice.tasks, errors = [];
     if (choice.approving) {
-      for (const task of choice.tasks) {
-        try {
-          await changeTask(task, "approve", () => api("/tasks/action", "POST", {...taskRef(task), action: "approve"}));
-          finished.push(task);
-        } catch (error) {
-          errors.push(task.id + "：" + error.message);
-        }
-      }
+      const result = await approveBatchExecution(selected);
+      finished = result.ready.map(({item}) => item);
+      errors = result.errors;
       redrawTasks();
-    } else finished.push(...choice.tasks);
-    const summary = selectionSkipSummary(selected.length - choice.tasks.length, [choice.reason]) +
+    }
+    const summary = selectionSkipSummary(selected.length - finished.length, [choice.reason]) +
       (errors.length ? "，批准失败 " + errors.join("；") : "");
     if (!finished.length) return toast("没有可处理的任务" + summary, "warning");
     await showTaskPrompt("executor", finished, [], summary);
-  });
+  };
+  return alreadyRunning ? execute() : action(control, execute);
 }
 async function applyBoardBatch(selected, eligible, control, operation, {result, reason, select, reveal, undoReturns = false, quiet = false, promptMode} = {}) {
   await action(control, async () => {
@@ -3094,7 +3134,10 @@ function renderBoardFilters() {
   const signature = JSON.stringify(states);
   if (host.dataset.states !== signature) {
     host.dataset.states = signature;
-    const taskOptions = taskColorOptions.filter(([key]) => key !== "archived");
+    const taskOptions = [
+      ...(typeof scheduledTaskColorOptions !== "undefined" ? scheduledTaskColorOptions : []),
+      ...taskColorOptions.filter(([key]) => key !== "archived"),
+    ];
     const [hide, box] = checks("隐藏无匹配项目", wb.hideEmptyBoardProjects, {id: "board-hide-empty"});
     box.addEventListener("change", () => {
       wb.hideEmptyBoardProjects = box.checked;
@@ -3122,8 +3165,6 @@ function renderBoardControls() {
   renderBoardFilters();
   // Prompt buttons only act on the selection; with nothing selected they are hidden (use group titles or the project menu).
   const items = boardSelectedItems();
-  $("board-plan").hidden = $("board-execute").hidden = !items.length;
-  if (!items.length) return;
   const selected = currentTaskSelection();
   const todo = items.filter(canPlanBoardItem).length;
   const execution = boardExecutionChoice(selected.map(item => ({kind: "task", item})));
@@ -3409,12 +3450,16 @@ function renderBoard() {
   if (wb.editing && !editingTask && !editingTodo && !wb.loading) wb.editing = null;
   const layout = wb.layout || {sort: "auto", group: "none", order: []};
   const available = (wb.board || []).filter(card => filterIncludes(wb.boardProjectFilter, card.status));
-  const items = new Map(available.map(card => [card.id, visibleBoardItems(card)]));
   const grouping = boardGroupsPreference.grouping || layout.group;
   const byStatus = grouping === "status";
+  const byScheduled = grouping === "scheduled";
+  const crossGroup = byStatus || byScheduled;
+  const items = new Map(available.map(card => [card.id, byScheduled ? scheduledBoardItems(card) : visibleBoardItems(card)]));
   const hideEmpty = $("board-hide-empty");
-  if (hideEmpty) hideEmpty.disabled = byStatus;
-  const cards = orderedCards(available.filter(card => byStatus || !wb.hideEmptyBoardProjects || items.get(card.id).matched), layout);
+  if (hideEmpty) hideEmpty.disabled = crossGroup;
+  const cards = orderedCards(byScheduled
+    ? available.filter(card => items.get(card.id).matched)
+    : available.filter(card => byStatus || !wb.hideEmptyBoardProjects || items.get(card.id).matched), layout);
   $("view-summary").textContent = wb.board ? "显示 " + cards.length + " 个项目" : "正在读取项目进度…";
   const groups = byStatus ? crossProjectGroups(cards, items) :
     byScheduled ? crossProjectScheduledGroups(cards, items) :
@@ -3514,23 +3559,28 @@ function renderBoard() {
   }
   if (!cards.length) {
     $("board-view").replaceChildren(...top, wb.boardProjectFilter === "none" ? emptyLine("未选择任何项目状态，勾选要显示的项") :
+      byScheduled ? emptyLine("当前筛选下没有定时任务") :
       emptyTaskFilter || emptyLine(wb.loading ? "正在读取项目进度…" : "没有匹配的项目"));
     finishProjectSelectionRender(focusedKey);
     return;
   }
-  if (byStatus) {
-    const states = groups.map(group => {
+  if (crossGroup) {
+    const mode = byScheduled ? "scheduled" : "status";
+    const states = groups.filter(group => byStatus || group.entries.length).map(group => {
       const section = el("ul", {class: "todo-items board-rows board-cross-group board-group", "aria-label": group.label},
         renderBoardItemGroup(group.key, group.label, group.entries,
-          (entry, index) => taggedBoardRow(entry, group.key === "approved" ? index + 1 : 0), collapseKeys));
-      bindGroupDrag(section, group, groups, entry => entry.key, order => {
-        boardGroupsPreference.statusOrder = [...order, ...boardGroupsPreference.statusOrder.filter(key => !order.includes(key))];
-        writeStored("wb-board-status-group-order", boardGroupsPreference.statusOrder);
-        renderBoard();
-      });
+          (entry, index) => taggedBoardRow(entry, group.key === "approved" ? index + 1 : 0), collapseKeys, mode));
+      if (byStatus) {
+        bindGroupDrag(section, group, groups, entry => entry.key, order => {
+          boardGroupsPreference.statusOrder = [...order, ...boardGroupsPreference.statusOrder.filter(key => !order.includes(key))];
+          writeStored("wb-board-status-group-order", boardGroupsPreference.statusOrder);
+          renderBoard();
+        });
+      }
       return section;
     });
-    $("board-view").replaceChildren(...top, ...(states.length ? states : [emptyTaskFilter || emptyLine("没有匹配的任务")]));
+    const empty = byScheduled ? emptyLine("当前筛选下没有定时任务") : emptyTaskFilter || emptyLine("没有匹配的任务");
+    $("board-view").replaceChildren(...top, ...(states.length ? states : [empty]));
     finishProjectSelectionRender(focusedKey);
     return;
   }
@@ -3774,7 +3824,6 @@ async function switchView(name) {
   }
   if ((view === "home" || view === "todo") && name !== view) clearTodoSelection();
   if (view === "projects" && name !== "projects") {
-    closeProjectsPanel();
     const bar = $("project-selection");
     if (bar) {
       bar.hidden = true;
@@ -3830,7 +3879,5 @@ function bindWorkbench() {
   });
   $("board-execute").addEventListener("click", () => openExecutorPrompt());
   bindTasks();
-  $("projects-states").addEventListener("click", () => toggleProjectsPanel("statesOpen"));
-  $("projects-sources").addEventListener("click", () => toggleProjectsPanel("sourcesOpen"));
   $("projects-rescan").addEventListener("click", event => action(event.currentTarget, rescanProjects));
 }
