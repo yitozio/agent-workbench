@@ -48,7 +48,7 @@ function quickTargetSelect(kind, value, attrs) {
 
 function renderQuick() {
   const host = $("quick-capture");
-  const actions = view === "calendar" && calendarMode === "expiries" ? null : $({home: "home-controls", calendar: "calendar-controls", todo: "filters"}[view]);
+  const actions = view === "calendar" && calendarPage === "expiries" ? null : $({home: "home-controls", calendar: "calendar-controls", todo: "filters"}[view]);
   let toggle = $("quick-open");
   if (actions && !toggle) {
     toggle = button("快速录入", () => setQuickOpen(!qc.open), "outline", {id: "quick-open",

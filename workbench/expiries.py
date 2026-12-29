@@ -1,5 +1,6 @@
 """Expiry reminders: things with a validity period (subscriptions, certificates) tracked in the workbench database."""
 import calendar
+import re
 from datetime import date, datetime, timedelta
 
 TABLE = "workbench.expiries"
@@ -13,7 +14,9 @@ CREATE TABLE IF NOT EXISTS {TABLE} (
     duration_days INTEGER NOT NULL DEFAULT 0,
     calc_mode TEXT NOT NULL DEFAULT 'standard',
     remind_days INTEGER NOT NULL DEFAULT 7, repeat TEXT NOT NULL DEFAULT 'none',
-    notes TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'active'
+    notes TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'active',
+    calendar_id TEXT,
+    event_id TEXT
 )
 """
 PERIODS_SCHEMA = f"""
@@ -37,13 +40,16 @@ MIGRATIONS = (
     ("duration_months", "INTEGER NOT NULL DEFAULT 0"),
     ("duration_days", "INTEGER NOT NULL DEFAULT 0"),
     ("calc_mode", "TEXT NOT NULL DEFAULT 'standard'"),
+    ("calendar_id", "TEXT"),
+    ("event_id", "TEXT"),
 )
+SYNC_TARGET_KEY = "expiry_sync_calendar_id"
 REPEATS = {"none": 0, "monthly": 1, "yearly": 12}
 CALC_MODES = ("standard",)
 FIELDS = (
     "title", "start_date", "due_date",
     "duration_years", "duration_months", "duration_days",
-    "calc_mode", "remind_days", "repeat", "notes",
+    "calc_mode", "remind_days", "repeat", "notes", "calendar_id",
 )
 
 
@@ -58,11 +64,21 @@ def ensure_schema(db):
     db.execute(f"CREATE INDEX IF NOT EXISTS workbench.idx_expiry_periods_expiry_id ON expiry_periods(expiry_id, period_no)")
 
 
+DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+DATE_RANGE_ERROR = "日期超出支持范围（0001-01-01 至 9999-12-31）"
+
+
 def parse_day(text, label="到期日"):
+    """Parse a strict four-digit Gregorian date (0001-01-01 through 9999-12-31)."""
+    raw = "" if text is None else str(text).strip()
+    match = DATE_RE.fullmatch(raw)
+    if not match:
+        raise ValueError(f"{label}必须是 0001 至 9999 年的有效 YYYY-MM-DD 日期")
+    year, month, day = (int(part) for part in match.groups())
     try:
-        return date.fromisoformat(str(text))
+        return date(year, month, day)
     except ValueError:
-        raise ValueError(f"{label}必须是 YYYY-MM-DD 格式的有效日期") from None
+        raise ValueError(f"{label}必须是 0001 至 9999 年的有效 YYYY-MM-DD 日期") from None
 
 
 def parse_optional_day(value, label="开始日期"):
@@ -87,6 +103,8 @@ def add_months(day, months):
     index = day.year * 12 + day.month - 1 + months
     year, month = divmod(index, 12)
     month += 1
+    if not 1 <= year <= 9999:
+        raise ValueError(DATE_RANGE_ERROR)
     return date(year, month, min(day.day, calendar.monthrange(year, month)[1]))
 
 
@@ -94,7 +112,11 @@ def add_duration(start_day, years=0, months=0, days=0):
     """Compute due date from ``start_day`` plus Gregorian years/months (month-end clamped) and days."""
     base = parse_day(start_day, "开始日期") if not isinstance(start_day, date) else start_day
     shifted = add_months(base, years * 12 + months)
-    return (shifted + timedelta(days=days)).isoformat()
+    try:
+        result = shifted + timedelta(days=days)
+    except OverflowError:
+        raise ValueError(DATE_RANGE_ERROR) from None
+    return result.isoformat()
 
 
 def next_due(due, repeat):
@@ -103,6 +125,9 @@ def next_due(due, repeat):
 
 def _resolve_dates(start_raw, due_raw, years, months, days):
     start_date = parse_optional_day(start_raw, "开始日期")
+    if start_date and (years or months or days):
+        # Reject durations that would push a computed date outside the supported year range.
+        add_duration(start_date, years, months, days)
     due_text = str(due_raw or "").strip() if due_raw is not None else ""
     if not due_text and start_date and (years or months or days):
         due_date = add_duration(start_date, years, months, days)
@@ -130,11 +155,14 @@ def clean(values):
     months = parse_non_neg_int(values.get("duration_months", 0), "月数")
     days = parse_non_neg_int(values.get("duration_days", 0), "天数", maximum=36600)
     start_date, due_date = _resolve_dates(values.get("start_date"), values.get("due_date"), years, months, days)
+    raw_calendar = values.get("calendar_id")
+    calendar_id = None if raw_calendar is None else str(raw_calendar).strip()
     return dict(
         title=title, start_date=start_date, due_date=due_date,
         duration_years=years, duration_months=months, duration_days=days,
         calc_mode=calc_mode, remind_days=remind, repeat=repeat,
         notes=str(values.get("notes") or "").strip(),
+        calendar_id=calendar_id,
     )
 
 
@@ -347,3 +375,146 @@ def done(db, expiry_id, *, close=False):
     else:
         db.execute(f"UPDATE {TABLE} SET due_date = ? WHERE id = ?", (next_due(row["due_date"], row["repeat"]), expiry_id))
     return get(db, expiry_id)
+
+
+def _writable_calendar(catalog, calendar_id):
+    if not calendar_id:
+        return None
+    for entry in (catalog or {}).get("calendars", []):
+        if entry.get("id") == calendar_id:
+            if entry.get("writable") is False:
+                return None
+            return entry
+    return None
+
+
+def validate_target_calendar(calendar_id, catalog):
+    """Validate that a non-empty calendar_id exists in catalog and is writable."""
+    if not calendar_id:
+        return ""
+    if _writable_calendar(catalog, calendar_id) is None:
+        raise ValueError("所选日历不存在或为只读")
+    return calendar_id
+
+
+def get_sync_target(db):
+    from core import store as core_store
+    return core_store.setting(db, SYNC_TARGET_KEY) or ""
+
+
+def set_sync_target(db, calendar_id, catalog):
+    from core import store as core_store
+    cleaned = validate_target_calendar(str(calendar_id or "").strip(), catalog)
+    core_store.set_setting(db, SYNC_TARGET_KEY, cleaned)
+    return cleaned
+
+
+def _resolve_target_calendar(row, default_calendar_id):
+    raw = row.get("calendar_id")
+    if raw is None:
+        return default_calendar_id or ""
+    return str(raw).strip()
+
+
+def _event_payload(row, calendar_id):
+    due = parse_day(row["due_date"])
+    start_at = due.isoformat() + "T00:00:00"
+    end_at = (due + timedelta(days=1)).isoformat() + "T00:00:00"
+    range_line = f"有效期：{row['start_date']} ~ {row['due_date']}" if row.get("start_date") else f"截止日期：{row['due_date']}"
+    lines = [range_line, f"提前提醒：{row['remind_days']} 天"]
+    note_text = str(row.get("notes") or "").strip()
+    if note_text:
+        lines.append(f"本期备注：{note_text}")
+    return {
+        "kind": "event",
+        "title": f"到期：{row['title']}",
+        "all_day": True,
+        "start_at": start_at,
+        "end_at": end_at,
+        "container_id": calendar_id,
+        "notes": "\n".join(lines),
+    }
+
+
+def _find_event(db, event_id):
+    """Return the linked calendar item, or None when the link points at a deleted/missing record."""
+    from core import store as core_store
+    if not event_id:
+        return None
+    try:
+        return core_store.get_item(db, event_id)
+    except (ValueError, KeyError):
+        return None
+
+
+def sync_event(db, row, catalog, *, default_calendar_id=None, delete_when_disabled=False):
+    """Create, update, replace (on calendar switch), delete, or detach the linked local calendar event."""
+    from core import store as core_store
+    if row["status"] != "active":
+        return "skipped"
+    if default_calendar_id is None:
+        default_calendar_id = get_sync_target(db)
+    target_id = _resolve_target_calendar(row, default_calendar_id)
+    event_id = row.get("event_id")
+    if not target_id:
+        if event_id:
+            if delete_when_disabled:
+                remove_linked_event(db, row)
+                return "deleted"
+            db.execute(f"UPDATE {TABLE} SET event_id = NULL WHERE id = ?", (row["id"],))
+            return "detached"
+        return "skipped"
+    if _writable_calendar(catalog, target_id) is None:
+        return "skipped"
+    payload = _event_payload(row, target_id)
+    existing = _find_event(db, event_id)
+    if event_id and existing is None:
+        # The linked calendar event was permanently deleted: drop the stale link and create a fresh one.
+        db.execute(f"UPDATE {TABLE} SET event_id = NULL WHERE id = ?", (row["id"],))
+        event_id = None
+    if existing and existing.get("sync_state") != "deleted":
+        try:
+            core_store.editable(existing)
+        except ValueError:
+            return "skipped"
+        if existing.get("container_id") != target_id:
+            # Cross-calendar switch: delete old calendar event and recreate in new calendar
+            remove_linked_event(db, row)
+            created = core_store.new_item(db, payload, catalog)
+            db.execute(f"UPDATE {TABLE} SET event_id = ? WHERE id = ?", (created["local_id"], row["id"]))
+            return "replaced"
+        updates = {key: value for key, value in payload.items() if key != "kind"}
+        core_store.edit(db, existing, updates, catalog)
+        return "updated"
+    created = core_store.new_item(db, payload, catalog)
+    db.execute(f"UPDATE {TABLE} SET event_id = ? WHERE id = ?", (created["local_id"], row["id"]))
+    return "created"
+
+
+def remove_linked_event(db, row):
+    """Move linked local calendar event to recycle bin when an expiry is deleted or closed."""
+    from core import store as core_store
+    event_id = row.get("event_id")
+    if not event_id:
+        return False
+    existing = _find_event(db, event_id)
+    removed = False
+    if existing and existing.get("sync_state") != "deleted":
+        try:
+            core_store.delete_item(db, existing)
+            removed = True
+        except ValueError:
+            pass
+    db.execute(f"UPDATE {TABLE} SET event_id = NULL WHERE id = ?", (row["id"],))
+    return removed
+
+
+def sync_all(db, catalog, *, delete_old=False):
+    """Ensure all active expiries have up-to-date linked calendar events."""
+    default_id = get_sync_target(db)
+    counts = {"created": 0, "updated": 0, "replaced": 0, "deleted": 0, "skipped": 0, "detached": 0}
+    rows = db.execute(f"SELECT * FROM {TABLE} WHERE status = 'active' ORDER BY id").fetchall()
+    for row in rows:
+        outcome = sync_event(db, dict(row), catalog, default_calendar_id=default_id, delete_when_disabled=delete_old)
+        counts[outcome] = counts.get(outcome, 0) + 1
+    return {**counts, "calendar_id": default_id}

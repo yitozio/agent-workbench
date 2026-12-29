@@ -1,6 +1,7 @@
 "use strict";
 
 let calendarMode = "week";
+let calendarPage = "calendar";
 const savedCalendarSlot = Number(localStorage.getItem("calendar-slot-minutes"));
 let calendarSlotMinutes = [30, 60, 120].includes(savedCalendarSlot) ? savedCalendarSlot : 60;
 let activeDay;
@@ -11,7 +12,7 @@ let calendarEntries = new Map();
 let calendarColors = new Map();
 let defaultCalendarId = "";
 
-const calendarModes = {day: "日", week: "周", month: "月", expiries: "到期事项"};
+const calendarModes = {day: "日", week: "周", month: "月"};
 const weekdays = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
 const todoPageSize = 30;
 const calendarPalette = [

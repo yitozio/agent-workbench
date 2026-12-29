@@ -78,6 +78,11 @@
 
   <main>
     <section class="page-heading">
+      <div id="projects-subtabs" class="projects-subtabs-bar" hidden></div>
+      <div id="calendar-subtabs" class="calendar-subtabs-bar" role="group" aria-label="日历子标签" hidden>
+        <button type="button" id="calendar-tab-calendar" data-calendar-page="calendar" aria-pressed="true">日历</button>
+        <button type="button" id="calendar-expiries" data-calendar-page="expiries" aria-pressed="false">到期事项</button>
+      </div>
       <p id="view-summary"></p>
       <div id="home-controls" class="view-controls" hidden></div>
       <div id="calendar-controls" class="view-controls">

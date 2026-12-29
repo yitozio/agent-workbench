@@ -622,6 +622,13 @@ class ExpiryValues(BaseModel):
     remind_days: int | None = None
     repeat: str | None = None
     notes: str | None = None
+    calendar_id: str | None = None
+
+
+class ExpirySyncTargetValues(BaseModel):
+    calendar_id: str | None = None
+    sync_all: bool = True
+    delete_old: bool = False
 
 
 class ExpiryRenewValues(BaseModel):
@@ -1616,6 +1623,25 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
             db.execute(f"DELETE FROM {calendar_records.TABLE} WHERE source = ?", (body.source,))
             return {"ok": True}
 
+    @app.get("/api/expiries/sync-target")
+    def get_expiry_sync_target():
+        with store.read(workbench_path=registry.path) as db:
+            return {"calendar_id": expiries.get_sync_target(db)}
+
+    @app.put("/api/expiries/sync-target")
+    def put_expiry_sync_target(body: ExpirySyncTargetValues):
+        with lock, store.transaction(workbench_path=registry.path) as db:
+            catalog = metadata(db)
+            target = expiries.set_sync_target(db, body.calendar_id, catalog)
+            result = expiries.sync_all(db, catalog, delete_old=body.delete_old) if body.sync_all else None
+            return {"calendar_id": target, "sync": result}
+
+    @app.post("/api/expiries/sync-all")
+    def sync_all_expiries():
+        with lock, store.transaction(workbench_path=registry.path) as db:
+            catalog = metadata(db)
+            return expiries.sync_all(db, catalog)
+
     @app.get("/api/expiries")
     def get_expiries(include_done: bool = False):
         with store.read(workbench_path=registry.path) as db:
@@ -1629,28 +1655,59 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
     @app.post("/api/expiries")
     def add_expiry(body: ExpiryValues):
         with lock, store.transaction(workbench_path=registry.path) as db:
-            return expiries.create(db, body.model_dump(exclude_unset=True))
+            catalog = metadata(db)
+            values = body.model_dump(exclude_unset=True)
+            if values.get("calendar_id"):
+                expiries.validate_target_calendar(values["calendar_id"], catalog)
+            item = expiries.create(db, values)
+            expiries.sync_event(db, item, catalog)
+            return expiries.get(db, item["id"])
 
     @app.put("/api/expiries/{expiry_id}")
     def edit_expiry(expiry_id: int, body: ExpiryValues):
         with lock, store.transaction(workbench_path=registry.path) as db:
-            return expiries.update(db, expiry_id, body.model_dump(exclude_unset=True))
+            catalog = metadata(db)
+            values = body.model_dump(exclude_unset=True)
+            if values.get("calendar_id"):
+                expiries.validate_target_calendar(values["calendar_id"], catalog)
+            item = expiries.update(db, expiry_id, values)
+            expiries.sync_event(db, item, catalog)
+            return expiries.get(db, item["id"])
 
     @app.delete("/api/expiries/{expiry_id}")
     def remove_expiry(expiry_id: int):
         with lock, store.transaction(workbench_path=registry.path) as db:
+            item = expiries.get(db, expiry_id)
+            expiries.remove_linked_event(db, item)
             expiries.delete(db, expiry_id)
             return {"ok": True}
 
     @app.post("/api/expiries/{expiry_id}/done")
     def finish_expiry(expiry_id: int, close: bool = False):
         with lock, store.transaction(workbench_path=registry.path) as db:
-            return expiries.done(db, expiry_id, close=close)
+            catalog = metadata(db)
+            before = expiries.get(db, expiry_id)
+            item = expiries.done(db, expiry_id, close=close)
+            if item["status"] == "done":
+                expiries.remove_linked_event(db, item)
+            else:
+                # Cycle advanced: delete previous period reminder and create a fresh one for the new due date
+                expiries.remove_linked_event(db, before)
+                item = expiries.get(db, expiry_id)
+                expiries.sync_event(db, item, catalog)
+            return expiries.get(db, expiry_id)
 
     @app.post("/api/expiries/{expiry_id}/renew")
     def renew_expiry(expiry_id: int, body: ExpiryRenewValues):
         with lock, store.transaction(workbench_path=registry.path) as db:
-            return expiries.renew(db, expiry_id, body.model_dump(exclude_unset=True))
+            catalog = metadata(db)
+            before = expiries.get(db, expiry_id)
+            item = expiries.renew(db, expiry_id, body.model_dump(exclude_unset=True))
+            # Renewal: delete previous period reminder and create a fresh event for the new due date
+            expiries.remove_linked_event(db, before)
+            item = expiries.get(db, expiry_id)
+            expiries.sync_event(db, item, catalog)
+            return expiries.get(db, expiry_id)
 
     @app.put("/api/expiries/{expiry_id}/periods/{period_id}")
     def edit_expiry_period(expiry_id: int, period_id: int, body: ExpiryPeriodValues):

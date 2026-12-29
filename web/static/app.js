@@ -510,8 +510,9 @@ function render() {
     const controls = $(name + "-controls");
     if (controls) controls.hidden = view !== name;
   }
-  $("calendar-sidebar").hidden = view !== "calendar" || calendarMode === "expiries";
-  $("calendar-completions-panel").hidden = view !== "calendar" || ["month", "expiries"].includes(calendarMode);
+  $("calendar-sidebar").hidden = view !== "calendar" || calendarPage !== "calendar";
+  $("calendar-completions-panel").hidden = view !== "calendar" || calendarPage !== "calendar" || calendarMode === "month";
+  $("calendar-subtabs").hidden = view !== "calendar";
   $("todo-sidebar").hidden = view !== "todo";
   $("board-sidebar").hidden = view !== "board";
   $("agent-stats-home").hidden = view !== "home";
@@ -526,7 +527,7 @@ function render() {
     return;
   }
   const calendar = view === "calendar";
-  const expiryPage = calendar && calendarMode === "expiries";
+  const expiryPage = calendar && calendarPage === "expiries";
   $("calendar-completions").hidden = !calendar || expiryPage || calendarMode === "month";
   $("calendar-expiry-view").hidden = !expiryPage;
   $("calendar-date-nav").hidden = $("calendar-today").hidden = expiryPage;
@@ -542,7 +543,8 @@ function render() {
   const contacts = view === "contacts";
   const editing = view === "table";
   const kind = currentKind();
-  $("calendar-view").hidden = $("calendar-controls").hidden = !calendar;
+  $("calendar-view").hidden = !calendar;
+  $("calendar-controls").hidden = !calendar || expiryPage;
   $("todo-view").hidden = !todo;
   $("contacts-view").hidden = $("contact-controls").hidden = !contacts;
   $("connect-contacts").hidden = state.contacts_enabled;
@@ -565,6 +567,8 @@ function render() {
   markActiveNav();
   document.querySelectorAll("[data-mode]").forEach(node =>
     node.setAttribute("aria-pressed", String(node.dataset.mode === calendarMode)));
+  document.querySelectorAll("[data-calendar-page]").forEach(node =>
+    node.setAttribute("aria-pressed", String(node.dataset.calendarPage === calendarPage)));
   document.querySelectorAll("[data-table-kind]").forEach(node =>
     node.setAttribute("aria-pressed", String(node.dataset.tableKind === tableKind)));
   for (const [id, prefix] of [["calendar-prev", "上一"], ["calendar-next", "下一"]]) {
@@ -1977,7 +1981,14 @@ document.querySelectorAll("[data-mode]").forEach(node => node.addEventListener("
   if (!state) return;
   calendarMode = node.dataset.mode;
   render();
-  if (calendarMode === "expiries") refreshExpiries().catch(showError);
+}));
+document.querySelectorAll("[data-calendar-page]").forEach(node => node.addEventListener("click", () => {
+  if (!state) return;
+  const page = node.dataset.calendarPage;
+  if (page === calendarPage) return;
+  calendarPage = page;
+  render();
+  if (calendarPage === "expiries") refreshExpiries().catch(showError);
 }));
 $("calendar-slot-minutes").addEventListener("change", event => {
   calendarSlotMinutes = Number(event.target.value);
@@ -2064,8 +2075,10 @@ document.addEventListener("keydown", event => {
   const mod = macKeys ? event.metaKey : event.ctrlKey;
   if (event.isComposing || event.altKey) return;
   if (mod && !event.shiftKey && event.key.toLowerCase() === "s") {
+    const target = saveTarget(document.activeElement);
+    if (!target) return; // no open dialog/editor owns the shortcut: don't intercept it
     event.preventDefault(); // never the browser's "save page"
-    pressSave(document.activeElement);
+    if (!busy) target.click();
     return;
   }
   if (event.key !== "Enter" || event.shiftKey) return;

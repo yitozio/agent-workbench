@@ -1371,6 +1371,7 @@ async function verifyExpiryPage(browser, url) {
     await once.getByRole("button", {name:"删除", exact:true}).click();
     await page.locator("#confirm-dialog").getByRole("button", {name:"删除", exact:true}).click();
     await once.waitFor({state:"hidden"});
+    await page.locator('[data-calendar-page="calendar"]').click();
     await page.locator('[data-mode="week"]').click();
     await page.locator("#calendar-grid").waitFor();
     console.log("Calendar expiry management page OK");
