@@ -1018,8 +1018,14 @@ function watchReviewLaunch(projectId, initial) {
         watchReviewLaunch(projectId, await api(path + "/retry", "POST"));
       }), "toast-action");
       report(title + job.error, "error", retry);
-    } else if (job?.restart_skipped && ["opened", "done"].includes(job.phase)) {
-      report(title + "工作台不在审核时自动重启，需要时请在项目目录运行 .\\start-workbench.ps1 -Restart");
+    } else if (job?.restart_deferred && ["opened", "done"].includes(job.phase)) {
+      report(title + "检测到服务端更新，当前有 Agent 任务运行中，待完成后请重启工作台", "warning");
+    } else if (job?.restart_manual_hint && ["opened", "done"].includes(job.phase)) {
+      report(title + job.restart_manual_hint, "warning");
+    } else if (job?.auto_restarting && job?.phase === "restarting") {
+      report(title + "检测到服务端更新，正在自动重启工作台…");
+      setTimeout(poll, 1000);
+      return;
     } else if (job?.phase === "opened") {
       report(title + "已打开", "success");
     } else if (job?.phase === "done") {

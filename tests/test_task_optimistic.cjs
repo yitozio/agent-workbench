@@ -3,11 +3,13 @@ const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
+const {installStorage} = require("./vm_storage.cjs");
 
 let drawn = 0;
-const context = vm.createContext({URLSearchParams, addEventListener() {}, localStorage: {getItem: () => null},
+const context = vm.createContext({URLSearchParams, addEventListener() {}, 
   canUnreject: () => false, canRestoreTodo: () => false, view: "board", renderWorkbench: () => { drawn++; },
-  wb: {board: [], active: []}, setTimeout: () => 0, clearTimeout() {}, document: {activeElement: null}});
+  wb: {board: [], active: []}, setTimeout: () => 0, clearTimeout() {}, document: {activeElement: null, createElement: () => ({}), head: {append() {}}}});
+installStorage(context);
 for (const file of ["markdown.js", "tasks.js"]) {
   vm.runInContext(fs.readFileSync(path.join(__dirname, "../web/static", file), "utf8"), context);
 }

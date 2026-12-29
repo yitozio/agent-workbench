@@ -75,9 +75,12 @@ def test_review_directory_uses_current_file_manager(project, tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("event", ["start", "stop", "accept", "reject"])
-def test_self_restart_is_skipped(project, tmp_path, monkeypatch, event):
-    (tmp_path / "start-workbench.ps1").touch()
-    (tmp_path / "README.md").touch()
+def test_self_restart_skipped_when_only_static_changed(project, tmp_path, monkeypatch, event):
+    (tmp_path / "start-workbench.ps1").write_text("# ps", encoding="utf-8")
+    (tmp_path / "README.md").write_text("# readme", encoding="utf-8")
+    static_dir = tmp_path / "web" / "static"
+    static_dir.mkdir(parents=True)
+    (static_dir / "app.js").write_text("console.log(1);", encoding="utf-8")
     launch.save_settings(project, launch.ReviewSettings(
         command=["start-workbench.ps1", "-Restart"],
         stop_url="http://localhost:28766/api/shutdown",
@@ -85,6 +88,8 @@ def test_self_restart_is_skipped(project, tmp_path, monkeypatch, event):
         open=["README.md"],
     ))
     service = launch.ReviewLaunch(tmp_path, "instance", tmp_path / "data")
+    # Modifying frontend static file must NOT change server fingerprint
+    (static_dir / "app.js").write_text("console.log(2);", encoding="utf-8")
     opened, subprocess_calls, requests = [], [], []
     monkeypatch.setattr(launch, "launch_target", opened.append)
     monkeypatch.setattr(launch.subprocess, "run", lambda *args, **kwargs: subprocess_calls.append(args))
@@ -94,10 +99,54 @@ def test_self_restart_is_skipped(project, tmp_path, monkeypatch, event):
     url = "https://example.test/task"
     service.run(service.prepare(project, task(f"- 如何验收：\n  打开：{url}"), event))
     status = service.status(project)
-    assert status["restart_skipped"] is True
+    assert status["restart_needed"] is False
+    assert "restart_skipped" not in status
     assert status["phase"] == ("opened" if event == "start" else "done")
     assert opened == ([tmp_path / "README.md", url] if event == "start" else [])
     assert subprocess_calls == requests == []
+
+
+def test_self_restart_triggers_detached_when_py_changed(project, tmp_path, monkeypatch):
+    (tmp_path / "start-workbench.ps1").write_text("# ps", encoding="utf-8")
+    wb_dir = tmp_path / "workbench"
+    wb_dir.mkdir(parents=True)
+    py_file = wb_dir / "demo.py"
+    py_file.write_text("VALUE = 1\n", encoding="utf-8")
+    launch.save_settings(project, launch.ReviewSettings(command=["start-workbench.ps1", "-Restart"]))
+    service = launch.ReviewLaunch(tmp_path, "instance", tmp_path / "data")
+    # Mutate server Python file so fingerprint changes
+    py_file.write_text("VALUE = 22\n", encoding="utf-8")
+    popen_calls = []
+    monkeypatch.setattr(launch.os, "name", "nt")
+    monkeypatch.setattr(launch.subprocess, "run", lambda cmd, **kwargs: popen_calls.append((cmd, kwargs)))
+    service.run(service.prepare(project, task(""), "accept"))
+    status = service.status(project)
+    assert status["restart_needed"] is True
+    assert status["auto_restarting"] is True
+    assert status["phase"] == "restarting"
+    assert len(popen_calls) == 1
+    cmd, kwargs = popen_calls[0]
+    assert "Win32_Process" in " ".join(cmd)
+    assert "-EncodedCommand" in " ".join(cmd)
+    assert kwargs["check"] is True
+
+
+def test_self_restart_defers_when_cli_running(project, tmp_path, monkeypatch):
+    (tmp_path / "start-workbench.ps1").write_text("# ps", encoding="utf-8")
+    wb_dir = tmp_path / "workbench"
+    wb_dir.mkdir(parents=True)
+    py_file = wb_dir / "demo.py"
+    py_file.write_text("VALUE = 1\n", encoding="utf-8")
+    launch.save_settings(project, launch.ReviewSettings(command=["start-workbench.ps1", "-Restart"]))
+    service = launch.ReviewLaunch(tmp_path, "instance", tmp_path / "data", active_cli_runs=lambda: True)
+    py_file.write_text("VALUE = 999\n", encoding="utf-8")
+    popen_calls = []
+    monkeypatch.setattr(launch.subprocess, "Popen", lambda *args, **kwargs: popen_calls.append(args))
+    service.run(service.prepare(project, task(""), "accept"))
+    status = service.status(project)
+    assert status["restart_needed"] is True
+    assert status["restart_deferred"] is True
+    assert popen_calls == []
 
 
 def test_executor_restart_rule_only_for_workbench(tmp_path):

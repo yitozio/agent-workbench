@@ -672,8 +672,18 @@ def create_app(root=ROOT, connector_factory=None, *, on_exit=None, launcher_id=N
     if watch:
         watch.start()
     auth = {}
+    def has_running_cli_run():
+        try:
+            return cli_runs.has_running()
+        except Exception:
+            return False
+
     review_instance = uuid4().hex
-    review_launch = ReviewLaunch(root, review_instance, home / "data", file_manager=registry.file_manager)
+    review_launch = ReviewLaunch(
+        root, review_instance, home / "data",
+        file_manager=registry.file_manager,
+        active_cli_runs=has_running_cli_run,
+    )
 
     @contextmanager
     def connect(*, include_contacts=None):

@@ -2,8 +2,10 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const {installStorage} = require("./vm_storage.cjs");
 
-const context = vm.createContext({URLSearchParams, addEventListener() {}, localStorage: {getItem: () => null}});
+const context = vm.createContext({URLSearchParams, addEventListener() {}, document: {createElement: () => ({}), head: {append() {}}}});
+installStorage(context);
 for (const file of ["markdown.js", "tasks.js"]) {
   vm.runInContext(fs.readFileSync(path.join(__dirname, "../web/static", file), "utf8"), context);
 }

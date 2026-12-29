@@ -3,6 +3,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
+const {installStorage} = require("./vm_storage.cjs");
 const source = fs.readFileSync(path.join(__dirname, "../web/static/workbench.js"), "utf8");
 
 function fixture(filter) {
@@ -12,8 +13,9 @@ function fixture(filter) {
     taskLabels: {done: "已完成"}, sortDisplayedTasks: entries => entries,
     boardTaskRow: entry => "task:" + entry.id, boardTodoRow: entry => "todo:" + entry.id,
   });
+  installStorage(context);
   for (const [start, end] of [
-    ["visibleBoardItems", "renderBoardItemGroup"], ["boardCardItems", "taggedBoardRow"],
+    ["visibleBoardItems", "renderBoardItemGroup"], ["dependentNeighbors", "taskPackCard"], ["boardCardItems", "taggedBoardRow"],
     ["crossProjectGroups", "projectCard"],
   ]) vm.runInContext(source.slice(source.indexOf("function " + start + "("), source.indexOf("function " + end + "(")), context);
   return context;

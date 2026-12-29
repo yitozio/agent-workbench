@@ -1,4 +1,6 @@
 """Local project settings and background work for review checkout changes."""
+from base64 import b64encode
+from hashlib import sha256
 import json
 import logging
 import os
@@ -22,6 +24,7 @@ log = logging.getLogger(__name__)
 # Pass the helper as source so it can finish after the server exits or after a
 # checkout that does not contain this module. Settings are passed as JSON data.
 RESTART_HELPER = """
+from hashlib import sha256
 import json
 import os
 import subprocess
@@ -243,12 +246,42 @@ def launch_target(target, *, file_manager=None):
         raise ValueError(f"找不到打开项：{target}")
 
 
+def server_code_fingerprint(app_root):
+    """Hash server-side files (excluding web/static/ and docs) to detect whether a restart is needed."""
+    root = Path(app_root).resolve()
+    digest = sha256()
+    files = []
+    for folder in ("core", "connectors", "workbench"):
+        base = root / folder
+        if base.is_dir():
+            for path in base.rglob("*.py"):
+                if "__pycache__" not in path.parts:
+                    files.append(path)
+    web_dir = root / "web"
+    if web_dir.is_dir():
+        files.extend(path for path in web_dir.glob("*.py") if path.is_file())
+    for name in ("pyproject.toml", "uv.lock", "start-workbench.ps1"):
+        candidate = root / name
+        if candidate.is_file():
+            files.append(candidate)
+    for path in sorted(set(files), key=lambda item: str(item.relative_to(root))):
+        rel = str(path.relative_to(root)).replace("\\", "/")
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        digest.update(f"{rel}:{stat.st_size}:{stat.st_mtime_ns}\n".encode("utf-8"))
+    return digest.hexdigest()
+
+
 class ReviewLaunch:
-    def __init__(self, app_root, instance, data_dir, *, file_manager=None):
+    def __init__(self, app_root, instance, data_dir, *, file_manager=None, active_cli_runs=None):
         self.app_root = app_root.resolve()
         self.data_dir = Path(data_dir)
         self.instance = instance
         self.file_manager = file_manager
+        self.active_cli_runs = active_cli_runs
+        self.boot_fingerprint = server_code_fingerprint(self.app_root)
         self.lock = Lock()
         self.jobs = {}
         self.project_locks = {}
@@ -312,7 +345,28 @@ class ReviewLaunch:
             any(arg.casefold() == "-restart" for arg in command)
         )
         if self_restart:
-            status["restart_skipped"] = True
+            current_fingerprint = server_code_fingerprint(self.app_root)
+            if current_fingerprint == self.boot_fingerprint:
+                status["restart_needed"] = False
+            elif self.active_cli_runs and self.active_cli_runs():
+                status["restart_needed"] = True
+                status["restart_deferred"] = True
+            elif os.name != "nt" or not (self.app_root / "start-workbench.ps1").is_file():
+                status["restart_needed"] = True
+                status["restart_manual_hint"] = "检测到服务端更新，请手动重启工作台"
+            else:
+                status["restart_needed"] = True
+                status["auto_restarting"] = True
+                status["phase"] = "restarting"
+                for target in targets:
+                    if cancelled.is_set():
+                        return
+                    if self.file_manager and isinstance(target, Path) and target.is_dir():
+                        launch_target(target, file_manager=self.file_manager())
+                    else:
+                        launch_target(target)
+                self.schedule_self_restart(command, root)
+                return
         else:
             self.prepare_environment(root, command, settings, status, cancelled)
         for target in targets:

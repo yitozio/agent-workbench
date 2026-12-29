@@ -73,6 +73,10 @@
         }
     }
     if (openRunning(0)) WScript.Quit(0);
+    var venvPython = files.BuildPath(project, ".venv\\Scripts\\python.exe");
+    var launchArgs = files.FileExists(venvPython)
+        ? '"' + venvPython + '" -m web.launcher'
+        : "uv run --locked --default-index https://pypi.org/simple python -m web.launcher";
     var command = '"' + shell.ExpandEnvironmentStrings("%ComSpec%") +
         '" /d /c "set PYTHONIOENCODING=utf-8&&uv run --locked --default-index https://pypi.org/simple python -m web.launcher >>"' + log + '" 2>&1"';
     var result = shell.Run(command, 0, true);
